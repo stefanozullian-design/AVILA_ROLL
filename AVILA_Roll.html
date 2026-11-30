@@ -34913,25 +34913,33 @@ function _scHistParse(name, m){
 // Get (or, if `promptIfMissing`, ask the user to pick) the folder this
 // scenario's snapshots live in. Returns null if unavailable/declined/lapsed —
 // callers treat that as "history isn't set up for this scenario" and stay silent.
-async function scEnsureHistoryDir(id, promptIfMissing){
+async function scEnsureHistoryDir(id, promptIfMissing, fresh){
+  // fresh = "Choose / Change folder…": straight to the picker, ignoring the stored link.
+  // A frozen stored link (Chrome 158, see _scFileHang) never answers. When a click is waiting the
+  // probe must give up fast (1.2 s), or the click's ~5 s user activation is gone before the picker
+  // opens and Chrome refuses it silently. Once seen frozen, later saves skip the probe entirely.
   try{
-    if(SC.historyDirs[id]) return SC.historyDirs[id];
-    let h=await scLoadHistoryDirHandle(id);
+    SC._histFrozen=SC._histFrozen||{};
+    if(!fresh && SC.historyDirs[id]) return SC.historyDirs[id];
+    let h=(fresh||SC._histFrozen[id]) ? null : await scLoadHistoryDirHandle(id);
     if(h){
-      // A frozen folder link (see _scFileHang) must not hold up the save or load that asked for a
-      // snapshot: treat it as "history not set up" and say so in the console.
-      let ok=false;
-      try{ ok=await _fsaWithin(_dsEnsureWritePermission(h), 8000); }
-      catch(e){ if(e.message==='FSA_HANG'){ console.warn('SC history: folder link frozen — snapshots off until the folder is chosen again'); return null; } throw e; }
-      if(ok){ SC.historyDirs[id]=h; return h; }
-      if(!promptIfMissing) return null;
+      let perm=null;
+      try{ perm=await _fsaWithin(h.queryPermission({mode:'readwrite'}), promptIfMissing?1200:8000); }
+      catch(e){ if(e.message!=='FSA_HANG') throw e;
+        SC._histFrozen[id]=true; h=null;
+        console.warn('SC history: folder link frozen — snapshots off until the folder is chosen again'); }
+      if(h){
+        if(perm==='granted'){ SC.historyDirs[id]=h; return h; }
+        if(!promptIfMissing) return null;
+        if(await _dsEnsureWritePermission(h)){ SC.historyDirs[id]=h; return h; }
+      }
     }
     if(!promptIfMissing) return null;
     if(!window.showDirectoryPicker){ statMsg('This browser cannot manage version history directly — use Chrome or Edge.'); return null; }
     h=await window.showDirectoryPicker({id:'avila-history-'+id, mode:'readwrite'});
-    SC.historyDirs[id]=h; await scSaveHistoryDirHandle(id,h);
+    SC.historyDirs[id]=h; delete SC._histFrozen[id]; await scSaveHistoryDirHandle(id,h);
     return h;
-  }catch(e){ return null; } // user cancelled the picker, or permission denied
+  }catch(e){ console.warn('SC history folder',e); return null; } // cancelled picker, denied permission
 }
 
 // Write one timestamped snapshot and prune the oldest beyond the retention cap.
@@ -38216,8 +38224,8 @@ function scRenderChangeLog(){
 }
 async function scHistChooseFolder(){
   const id=SC.activeId; if(!id) return;
-  const dir=await scEnsureHistoryDir(id, true);
-  if(dir) await scRenderHistoryList(id);
+  const dir=await scEnsureHistoryDir(id, true, true);   // always the picker — never the stored (maybe frozen) link
+  if(dir){ statMsg('History folder linked ✓ — '+(dir.name||'')); await scRenderHistoryList(id); }
 }
 async function scHistSnapshotNow(){
   const id=SC.activeId; if(!id) return;
@@ -38234,8 +38242,10 @@ async function scRenderHistoryList(id){
   if(!document.getElementById('sc-hist-body')) return; // closed while we awaited
   if(!dir){
     if(folderEl) folderEl.textContent='';
+    const frozen=SC._histFrozen&&SC._histFrozen[id];
     body.innerHTML=`<div style="padding:16px 4px;text-align:center;font-family:var(--mono);font-size:10px;color:var(--text-dim);line-height:1.7">
-      No history folder linked yet for <b style="color:var(--text)">${_scEsc(m.name)}</b>.<br>
+      ${frozen?`The history folder link for <b style="color:var(--text)">${_scEsc(m.name)}</b> froze after a Chrome update (the snapshots on disk are fine) — choose the folder again.<br>`
+              :`No history folder linked yet for <b style="color:var(--text)">${_scEsc(m.name)}</b>.<br>`}
       Pick a folder (e.g. a "History" subfolder next to your scenario file) — from then on, every meaningful save drops a dated copy there that nobody's later edit can ever touch.
       <div style="margin-top:12px"><button class="btn-pri" onclick="scHistChooseFolder()">📂 Choose folder…</button></div>
     </div>`;
