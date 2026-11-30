@@ -33019,14 +33019,201 @@ function agentToolGetInventoryOnDate({element_name, date}={}){
   return {element:el.name, date, inventory_tonnes:series[idx]};
 }
 
-async function agentToolRunWhatif({horizon_days, maintenance_overrides}={}){
+// Demand points picked by name. demand_points = names: an exact name picks that point, anything
+// else picks every point whose name contains it. name_contains = fragments that must ALL be in
+// the name; a fragment that is a whole "/" part of some point's name (INT, BRS_IL(12), BRS)
+// only matches as that part, so "INT" never picks a name that merely contains those letters.
+function _agentPickDemandPoints({demand_points, name_contains}={}){
+  const dps=getFacElements().filter(e=>e.type==='demand_point');
+  const list=v=>(Array.isArray(v)?v:(v==null||v===''?[]:[v])).map(s=>String(s).toLowerCase().trim()).filter(Boolean);
+  const out=new Map(), missing=[];
+  list(demand_points).forEach(q=>{
+    let hit=dps.filter(e=>e.name.toLowerCase()===q);
+    if(!hit.length) hit=dps.filter(e=>e.name.toLowerCase().includes(q));
+    if(!hit.length) missing.push(q);
+    hit.forEach(e=>out.set(e.id,e));
+  });
+  const frags=list(name_contains);
+  if(frags.length){
+    const parts=e=>e.name.toLowerCase().split('/');
+    const isPart=Object.fromEntries(frags.map(f=>[f,dps.some(e=>parts(e).includes(f))]));
+    const hit=dps.filter(e=>{ const n=e.name.toLowerCase(), p=parts(e); return frags.every(f=>isPart[f]?p.includes(f):n.includes(f)); });
+    if(!hit.length) missing.push(frags.join(' + '));
+    hit.forEach(e=>out.set(e.id,e));
+  }
+  return {els:[...out.values()], missing, all:dps, filtered:!!(list(demand_points).length||frags.length)};
+}
+
+// Demand the simulation uses, per demand point, over a date range (actual shipments where
+// recorded, forecast otherwise; before swaps).
+function agentToolGetDemand({demand_points, name_contains, date_from, date_to}={}){
+  if(!S.simCfg?.start_date) return {error:'No simulation start date is set.'};
+  const start=S.simCfg.start_date, last=_addDays(start,_simEffectiveHorizon()-1);
+  const from=date_from||start, to=date_to||last;
+  const ymd=/^\d{4}-\d{2}-\d{2}$/;
+  if(!ymd.test(from)||!ymd.test(to)||to<from) return {error:'date_from / date_to must be YYYY-MM-DD with date_from ≤ date_to.'};
+  if(dateToDayOffset(to,from)>800) return {error:'Range too long — keep it under 800 days.'};
+  const pick=_agentPickDemandPoints({demand_points,name_contains});
+  if(pick.filtered&&!pick.els.length) return {error:`No demand point matches ${pick.missing.join(', ')}.`, demand_point_names:pick.all.map(e=>e.name).slice(0,200)};
+  const R=x=>Math.round(x);
+  let rows=(pick.filtered?pick.els:pick.all).map(e=>{
+    let tot=0, act=0, days=0, wdT=0, wdN=0, weT=0, weN=0;
+    for(let ds=from; ds<=to; ds=_addDays(ds,1)){
+      const v=_demandRate(e.id,ds)||0, dow=new Date(ds+'T12:00:00').getDay(), we=(dow===0||dow===6);
+      if(we){ weT+=v; weN++; } else { wdT+=v; wdN++; }
+      if(v>0){ days++; tot+=v; if(_dmdIsActual(e.id,ds)) act+=v; }
+    }
+    return {point:e.name, active:e.is_active===false?false:undefined, total_t:R(tot), actual_t:R(act), forecast_t:R(tot-act), days_with_demand:days,
+      avg_weekday_t:wdN?R(wdT/wdN):0, avg_weekend_day_t:weN?R(weT/weN):0};
+  });
+  if(!pick.filtered) rows=rows.filter(r=>r.total_t>0);
+  rows.sort((a,b)=>b.total_t-a.total_t);
+  return {date_from:from, date_to:to, points_matched:rows.length, total_t:R(rows.reduce((s,r)=>s+r.total_t,0)),
+    points:rows.slice(0,80), not_matched:pick.missing.length?pick.missing:undefined,
+    note:'Tonnes the simulation uses: actual shipments on days that have them, forecast on the others, before demand swaps. Weekday / weekend averages are over every calendar day of that kind in the range.'};
+}
+
+// Turn the agent's demand changes into row edits, WITHOUT touching the data: which existing
+// forecast rows get which value, and which rows would have to be created. Shared by the what-if
+// sandbox (applies them to a throwaway copy) and propose_demand_change (the Apply card).
+// Day totals follow the Demand page (_demGridVal); days with actual shipments are left alone,
+// and so are non-working days without a manual override — the simulation asks 0 on them.
+function _agentDemandPlan(changes){
+  const start=S.simCfg.start_date, last=_addDays(start,_simEffectiveHorizon()-1);
+  const errors=[], warnings=[], perPoint=[], upd=new Map(), creates=[], createdBy=new Map(), curVal=new Map();
+  const r1=x=>Math.round(x*10)/10, ymd=/^\d{4}-\d{2}-\d{2}$/;
+  let rowsBy=null;
+  const rowsOf=k=>{
+    if(!rowsBy){ rowsBy=new Map(); (DB.demand_values||[]).forEach(v=>{ const kk=v.element_id+'|'+v.date; let a=rowsBy.get(kk); if(!a) rowsBy.set(kk,a=[]); a.push(v); }); }
+    return rowsBy.get(k)||[];
+  };
+  let names=null;
+  (changes||[]).forEach((c,i)=>{
+    const tag=`demand change #${i+1}`;
+    const modes=['change_pct','add_t_per_day','set_t_per_day'].filter(k=>c&&c[k]!=null&&c[k]!=='');
+    if(modes.length!==1){ errors.push(`${tag}: give exactly one of change_pct, add_t_per_day, set_t_per_day`); return; }
+    const mode=modes[0], amt=Number(c[mode]);
+    if(!isFinite(amt)){ errors.push(`${tag}: ${mode} needs a number`); return; }
+    const pick=_agentPickDemandPoints(c);
+    names=names||pick.all.map(e=>e.name).slice(0,200);
+    if(!pick.filtered){ errors.push(`${tag}: say which demand points (demand_points and/or name_contains)`); return; }
+    if(!pick.els.length){ errors.push(`${tag}: no demand point matches ${pick.missing.join(', ')}`); return; }
+    if((c.date_from&&!ymd.test(c.date_from))||(c.date_to&&!ymd.test(c.date_to))){ errors.push(`${tag}: dates must be YYYY-MM-DD`); return; }
+    const from=c.date_from&&c.date_from>start?c.date_from:start, to=c.date_to&&c.date_to<last?c.date_to:last;
+    if(to<from){ errors.push(`${tag}: ${c.date_from||start} … ${c.date_to||last} is outside the simulated period (${start} … ${last})`); return; }
+    const zeroDays=!!c.include_zero_days&&mode!=='change_pct';
+    let any=0;
+    pick.els.forEach(el=>{
+      let before=0, after=0, days=0, actualDays=0;
+      for(let ds=from; ds<=to; ds=_addDays(ds,1)){
+        const k=el.id+'|'+ds;
+        if(_dmdIsActual(el.id,ds)){ actualDays++; continue; }
+        const rows=rowsOf(k).filter(v=>v.source!=='actual');
+        if(_isNWD(ds)&&!rows.some(v=>v.nwd_manual)) continue;
+        const cur=curVal.has(k)?curVal.get(k):(_demGridVal(el.id,ds)||0);
+        if(cur<=0&&!zeroDays) continue;
+        const target=Math.max(0,r1(mode==='change_pct'?cur*(1+amt/100):mode==='add_t_per_day'?cur+amt:amt));
+        before+=cur; after+=target;
+        if(Math.abs(target-cur)<0.05) continue;
+        if(cur>0&&rows.length){
+          const f=target/cur;
+          rows.forEach(v=>upd.set(v,r1((upd.has(v)?upd.get(v):(parseFloat(v.value_t)||0))*f)));
+        } else if(createdBy.has(k)) createdBy.get(k).value_t=target;
+        else {
+          const r0=rows.filter(v=>!v.ship_to).pop();
+          if(r0) upd.set(r0,target);
+          else { const row={element_id:el.id, date:ds, value_t:target}; createdBy.set(k,row); creates.push(row); }
+        }
+        curVal.set(k,target); days++;
+      }
+      any+=days;
+      perPoint.push({point:el.name, date_from:from, date_to:to, days_changed:days, demand_before_t:Math.round(before), demand_after_t:Math.round(after),
+        days_with_actuals_left_alone:actualDays||undefined});
+    });
+    if(!any) warnings.push(`${tag}: ${pick.els.length} demand point(s) matched but none has forecast demand to change between ${from} and ${to}`);
+  });
+  return {errors, warnings, perPoint, creates:creates.filter(r=>r.value_t>0), names,
+    updates:[...upd].map(([obj,value_t])=>({obj,value_t})).filter(u=>Math.abs(u.value_t-(parseFloat(u.obj.value_t)||0))>=0.05)};
+}
+
+// What a trial run changed against a baseline run of the same horizon: demand not served per
+// point, silos running lower or empty, production, and stop events the baseline did not have.
+function _agentWhatifDiff(b,a){
+  const R=x=>Math.round(x||0);
+  let reqB=0, reqA=0, shB=0, shA=0;
+  const fills=[];
+  new Set([...Object.keys(b.demandFill||{}),...Object.keys(a.demandFill||{})]).forEach(id=>{
+    const z={requested:0,served:0,shortDays:0}, x=b.demandFill[id]||z, y=a.demandFill[id]||z;
+    const sb=Math.max(0,x.requested-x.served), sa=Math.max(0,y.requested-y.served);
+    reqB+=x.requested; reqA+=y.requested; shB+=sb; shA+=sa;
+    if(Math.abs(sa-sb)<1&&(x.shortDays||0)===(y.shortDays||0)) return;
+    // First day this point is shorter than it was in the baseline (not its first short day ever).
+    let first=null; const rq=y.reqDaily||[], sv=y.servDaily||[], rq0=x.reqDaily||[], sv0=x.servDaily||[];
+    for(let i=0;i<rq.length;i++){ if(((rq[i]||0)-(sv[i]||0))-((rq0[i]||0)-(sv0[i]||0))>0.5){ first=dayToDate(i+1); break; } }
+    fills.push({point:y.name||x.name, products:((y.products||x.products||[]).map(_agentProdName).join(', '))||undefined,
+      requested_t:R(y.requested), not_served_before_t:R(sb), not_served_after_t:R(sa),
+      short_days_before:x.shortDays||0, short_days_after:y.shortDays||0, first_day_worse_than_before:first});
+  });
+  fills.sort((p,q)=>(q.not_served_after_t-q.not_served_before_t)-(p.not_served_after_t-p.not_served_before_t));
+  const els=getFacElements(), silos=[], prod=[];
+  els.filter(e=>['bulk_silo','packed_silo','clinker_silo'].includes(e.type)).forEach(e=>{
+    const hb=b.inventoryHistory?.[e.id], ha=a.inventoryHistory?.[e.id];
+    if(!hb||!ha||!hb.length||!ha.length) return;
+    const st=h=>{ let mn=Infinity, mi=0, empty=0; h.forEach((v,i)=>{ v=+v||0; if(v<mn){ mn=v; mi=i; } if(v<=1) empty++; }); return {mn,mi,empty}; };
+    const sb=st(hb), sa=st(ha), cap=+e.props?.max_capacity||0;
+    if(Math.abs(sa.mn-sb.mn)<Math.max(50,cap*0.01)&&sa.empty===sb.empty) return;
+    silos.push({silo:e.name, capacity_t:cap||undefined, lowest_before_t:R(sb.mn), lowest_after_t:R(sa.mn), lowest_after_date:dayToDate(sa.mi+1),
+      days_empty_before:sb.empty, days_empty_after:sa.empty, _d:sb.mn-sa.mn+(sa.empty-sb.empty)*1e6});
+  });
+  silos.sort((p,q)=>q._d-p._d); silos.forEach(s=>delete s._d);
+  const sum=h=>(h||[]).reduce((s,v)=>s+(+v||0),0);
+  els.forEach(e=>{
+    const key=e.type==='finish_mill'?'millOutputHistory':e.type==='packing_plant'?'packOutputHistory':e.type==='kiln'?'kilnProdHistory':null;
+    if(!key) return;
+    const pb=sum(b[key]?.[e.id]), pa=sum(a[key]?.[e.id]);
+    if(Math.abs(pa-pb)>=50) prod.push({element:e.name, type:e.type, produced_before_t:R(pb), produced_after_t:R(pa)});
+  });
+  // Stop days per element and type. A day-by-day list of "new" stops is mostly noise: one extra
+  // tonne early on shifts every later kiln stop by a day without changing how many there are.
+  const cnt=r=>{ const m={}; (r.stopEvents||[]).forEach(e=>{ const k=e.element_id+'|'+e.type; (m[k]=m[k]||{element:e.element_name,type:e.type,n:0,first:e.day}).n++; if(e.day<m[k].first) m[k].first=e.day; }); return m; };
+  const cb=cnt(b), ca=cnt(a), stops=[];
+  new Set([...Object.keys(cb),...Object.keys(ca)]).forEach(k=>{
+    const nb=cb[k]?.n||0, na=ca[k]?.n||0;
+    if(nb!==na) stops.push({element:(ca[k]||cb[k]).element, type:(ca[k]||cb[k]).type, stop_days_before:nb, stop_days_after:na});
+  });
+  stops.sort((p,q)=>Math.abs(q.stop_days_after-q.stop_days_before)-Math.abs(p.stop_days_after-p.stop_days_before));
+  return {
+    network:{demand_requested_before_t:R(reqB), demand_requested_after_t:R(reqA), demand_not_served_before_t:R(shB), demand_not_served_after_t:R(shA),
+      extra_demand_not_served_t:R(shA-shB)},
+    demand_points_served_differently:fills.slice(0,15), demand_points_served_differently_count:fills.length,
+    silos_changed:silos.slice(0,12), production_changed:prod.slice(0,20),
+    stop_days_before:(b.stopEvents||[]).length, stop_days_after:(a.stopEvents||[]).length,
+    stop_days_changed_by_element:stops.slice(0,12)
+  };
+}
+
+async function agentToolRunWhatif({horizon_days, maintenance_overrides, demand_changes}={}){
   if(!S.facility_id) return {error:'No active facility selected.'};
   if(_simQ.running) return {error:'A real simulation is running right now — try again in a moment.'};
   const origHorizon=S.simCfg.horizon;
   const maintSnapshot=JSON.stringify(DB.element_maintenance_events);
+  const dvSnap=DB.demand_values;
   const skipped=[];
   try{
     if(horizon_days) S.simCfg.horizon=parseInt(horizon_days)||origHorizon;
+    let plan=null;
+    if((demand_changes||[]).length){
+      plan=_agentDemandPlan(demand_changes);
+      if(plan.errors.length) return {error:'The demand change could not be set up — nothing was simulated.', problems:plan.errors, demand_point_names:plan.names||undefined};
+    }
+    // Baseline first, on the same horizon and before any trial change, so the comparison is
+    // like for like (the last real run may be older or on another horizon).
+    const baseline=simulate(getFacElements(), getFacConnections(), _simEffectiveHorizon(), true);
+    if(plan){
+      const nv=new Map(plan.updates.map(u=>[u.obj,u.value_t]));
+      DB.demand_values=dvSnap.map(v=>nv.has(v)?{...v,value_t:nv.get(v)}:v).concat(plan.creates);
+      _demandCacheInvalidate();
+    }
     for(const mo of (maintenance_overrides||[])){
       const el=agentFindElement(mo.element_name);
       if(!el){skipped.push(mo.element_name);continue;}
@@ -33041,20 +33228,20 @@ async function agentToolRunWhatif({horizon_days, maintenance_overrides}={}){
     }
     const horizon=_simEffectiveHorizon();
     const r=simulate(getFacElements(), getFacConnections(), horizon, true);
-    const baseline=S.simResults;
     return {
-      horizon_days:horizon,
-      fulfillment_pct:r.fulfillmentPct,
-      stop_event_count:(r.stopEvents||[]).length,
-      baseline_fulfillment_pct: baseline?baseline.fulfillmentPct:null,
-      baseline_stop_event_count: baseline?(baseline.stopEvents||[]).length:null,
-      new_stop_events:(r.stopEvents||[]).slice(0,15).map(e=>({element:e.element_name,type:e.type,cause:e.cause,date:dayToDate(e.day)})),
+      horizon_days:horizon, period:`${S.simCfg.start_date} … ${_addDays(S.simCfg.start_date,horizon-1)}`,
+      demand_changed:plan?plan.perPoint:undefined,
+      warnings:plan&&plan.warnings.length?plan.warnings:undefined,
       skipped_elements: skipped.length?skipped:undefined,
-      note:'This was a sandboxed trial only — nothing was saved, the real plan is unchanged. fulfillment_pct is a stop-event penalty score (100 minus a penalty per non-maintenance stop day), not literally the percent of demand tonnage delivered — describe it that way to the user, not as "% fulfilled".'
+      ..._agentWhatifDiff(baseline,r),
+      stop_score_before:baseline.fulfillmentPct, stop_score_after:r.fulfillmentPct,
+      note:'Sandboxed trial only — nothing was saved, the real plan is unchanged. "before" = the plan as it is, "after" = with the changes, both simulated over the same period. demand_not_served is the real measure of shortfall (tonnes customers asked for and did not get). Only what changed is listed: an empty list means that part came out the same. The before figures cover the WHOLE period, so shortfalls that already exist in the plan are in both columns — what the change causes is the difference (extra_demand_not_served_t, and per point after minus before). stop_score is a stop-event penalty score, not a percent of demand delivered. Demand changes only touch forecast days — days with actual shipments stay as they are.'
     };
   } finally {
     S.simCfg.horizon=origHorizon;
     DB.element_maintenance_events=JSON.parse(maintSnapshot);
+    DB.demand_values=dvSnap;
+    _demandCacheInvalidate();
   }
 }
 
@@ -33085,7 +33272,7 @@ function agentToolGetProductionModel(){
   const demByPoint={};
   els.filter(e=>e.type==='demand_point').forEach(e=>{
     let tot=0; (DB.demand_values||[]).forEach(v=>{ if(v.element_id===e.id && v.date>=start && v.date<endD) tot+=(+v.value_t||0); });
-    if(tot>0){ const dpRec=DB.demand_points.find(d=>d.element_id===e.id); demByPoint[e.name]={annual_t:Math.round(tot), products:(dpRec?.products||[]).map(p=>_agentProdName(p.product_id))}; }
+    if(tot>0){ const dpRec=DB.demand_points.find(d=>d.element_id===e.id); demByPoint[e.name]={total_t_in_horizon:Math.round(tot), products:(dpRec?.products||[]).map(p=>_agentProdName(p.product_id))}; }
   });
   const maint=(DB.element_maintenance_events||[]).filter(m=>byId[m.element_id]).map(m=>({element:m.element_name, type:m.type, start:m.start_date, duration_days:m.duration_days, every_days:m.frequency_days||null}));
   return {
@@ -33094,7 +33281,7 @@ function agentToolGetProductionModel(){
     production_elements:prodEls,
     product_can_be_made_by:Object.fromEntries(Object.entries(eligible).map(([pid,s])=>[_agentProdName(pid),[...s]])),
     silos, demand_by_point:demByPoint, maintenance:maint,
-    note:'Rates in t/day. product_can_be_made_by lists the ONLY mills able to grind each product — a product with a single eligible mill is a likely bottleneck. Use find_max_demand for exact stock-out ceilings.'
+    note:'Rates in t/day. demand_by_point totals cover the simulated horizon (horizon_days from start_date), NOT a year — never call them t/yr unless the horizon is 365 days. product_can_be_made_by lists the ONLY mills able to grind each product — a product with a single eligible mill is a likely bottleneck. Use find_max_demand for exact stock-out ceilings.'
   };
 }
 
@@ -33134,7 +33321,7 @@ async function agentToolFindMaxDemand({demand_point, max_multiplier=4, tolerance
     return out.sort((a,b)=>b.extra_short_vs_now_t-a.extra_short_vs_now_t); };
   let lo=1, hi=null, m=2;
   while(m<=max_multiplier){ if(newlyBroken(sim(m)).length){ hi=m; break; } lo=m; m*=2; }
-  const common={ demand_point:target.name, current_annual_t:baseAnnual, sim_runs:0,
+  const common={ demand_point:target.name, horizon_days:_simEffectiveHorizon(), tonnes_cover:'the simulated horizon (horizon_days), not a calendar year — "annual" in the field names means that whole period', current_annual_t:baseAnnual, sim_runs:0,
     already_short_at_current_demand: preExisting.length?preExisting.slice(0,5):undefined };
   if(hi===null){ common.sim_runs=runs; common.status='no_extra_stockout_within_range';
     common.max_annual_t=Math.round(baseAnnual*max_multiplier);
@@ -33465,7 +33652,32 @@ async function agentToolProposeChanges({summary, changes, delete_groups}={}){
   });
   if(errors.length) return {error:'Proposal not shown to the user — fix these first.', problems:errors.slice(0,25)};
   if(!resolved.length) return {error:gone?'Those records no longer exist — nothing to change.':'No changes given. Pass changes:[{ref, action, set}] and/or delete_groups:[group ids].'};
+  return _agentAwaitProposal(summary, resolved, lines);
+}
 
+// A demand change over a period for whole demand points (percent, tonnes per day), as ONE
+// Apply / Undo card: one line per demand point instead of one per day.
+async function agentToolProposeDemandChange({summary, demand_changes}={}){
+  if(_agentPendingProposal()) return {error:'Another proposal is still waiting for the user.'};
+  if(!S.simCfg?.start_date) return {error:'No simulation start date is set.'};
+  if(!(demand_changes||[]).length) return {error:'No demand_changes given.'};
+  const plan=_agentDemandPlan(demand_changes);
+  if(plan.errors.length) return {error:'Proposal not shown to the user — fix these first.', problems:plan.errors, demand_point_names:plan.names||undefined};
+  const resolved=plan.updates.map(u=>({table:'demand_values',obj:u.obj,action:'update',set:{value_t:u.value_t}}))
+    .concat(plan.creates.map(o=>({table:'demand_values',obj:o,action:'create'})));
+  if(!resolved.length) return {error:'Nothing to change: no forecast demand for those points in that period.', warnings:plan.warnings, points:plan.perPoint};
+  const n=x=>Math.round(x).toLocaleString();
+  const lines=plan.perPoint.filter(p=>p.days_changed>0).map(p=>{
+    const pct=p.demand_before_t>0?` (${p.demand_after_t>=p.demand_before_t?'+':''}${Math.round((p.demand_after_t/p.demand_before_t-1)*100)}%)`:'';
+    return `<div class="agent-prop-line upd">✎ ${esc(p.point)}<br><span class="dim">${esc(p.date_from)} … ${esc(p.date_to)} · ${p.days_changed} forecast day${p.days_changed===1?'':'s'}</span> · ${n(p.demand_before_t)} t → <b>${n(p.demand_after_t)} t</b>${pct}${p.days_with_actuals_left_alone?` <span class="dim">· ${p.days_with_actuals_left_alone} actual day${p.days_with_actuals_left_alone===1?'':'s'} untouched</span>`:''}</div>`;
+  });
+  const out=await _agentAwaitProposal(summary||'Demand change', resolved, lines);
+  out.demand_changed=plan.perPoint;
+  return out;
+}
+
+// Draw the card and wait for the user's click (or typed reply).
+async function _agentAwaitProposal(summary, resolved, lines){
   const p={id:'prop'+(++_agentPropSeq), summary:String(summary||'Data change'), changes:resolved, lines, total:resolved.length, state:'pending'};
   _agentProposals[p.id]=p;
   hideTyping();
@@ -33532,6 +33744,15 @@ function _agentApplyProposal(p){
       DB[t]=keep;
       touched.add(t); applied+=removed.length;
     });
+    // New rows (only propose_demand_change makes them: forecast on a day that had none).
+    const add={};
+    p.changes.filter(c=>c.action==='create').forEach(c=>{ (add[c.table]=add[c.table]||[]).push(c.obj); });
+    Object.entries(add).forEach(([t,objs])=>{
+      const arr=DB[t]||(DB[t]=[]);
+      objs.forEach(o=>arr.push(o));
+      inverse.push({kind:'create',table:t,objs});
+      touched.add(t); applied+=objs.length;
+    });
   }catch(e){
     _agentRevert(inverse);
     p.state='failed'; p.error=e.message;
@@ -33548,7 +33769,10 @@ function _agentRevert(inverse){
   inverse.slice().reverse().forEach(inv=>{
     const arr=DB[inv.table]||(DB[inv.table]=[]);
     touched.add(inv.table);
-    if(inv.kind==='delete'){
+    if(inv.kind==='create'){
+      const made=new Set(inv.objs);
+      DB[inv.table]=arr.filter(o=>!made.has(o));
+    } else if(inv.kind==='delete'){
       const present=new Set(arr);
       inv.removed.forEach(({obj,idx})=>{ if(!present.has(obj)) arr.splice(Math.min(idx,arr.length),0,obj); });
     } else if(arr.includes(inv.obj)){
@@ -33562,7 +33786,8 @@ function _agentUndo(id){
   const p=_agentProposals[id];
   if(!p||p.state!=='applied') return;
   _agentNoteLoadingEdits((p.inverse||[]).flatMap(inv=>inv.kind==='delete'
-    ?inv.removed.map(x=>({table:inv.table,obj:x.obj})):[{table:inv.table,obj:inv.obj,vals:inv.old}]));
+    ?inv.removed.map(x=>({table:inv.table,obj:x.obj}))
+    :inv.kind==='create'?inv.objs.map(o=>({table:inv.table,obj:o})):[{table:inv.table,obj:inv.obj,vals:inv.old}]));
   const touched=_agentRevert(p.inverse||[]);
   p.state='undone';
   _agentRenderProposal(p);
@@ -33607,8 +33832,22 @@ const AGENT_TOOL_FNS={
   find_records: agentToolFindRecords,
   find_rail_arrivals: agentToolFindRailArrivals,
   find_leftover_records: agentToolFindLeftovers,
-  propose_data_changes: agentToolProposeChanges
+  propose_data_changes: agentToolProposeChanges,
+  get_demand: agentToolGetDemand,
+  propose_demand_change: agentToolProposeDemandChange
 };
+
+// One demand change, as run_whatif_simulation (trial) and propose_demand_change (real) take it.
+const AGENT_DEMAND_CHANGE_SCHEMA={type:'object',properties:{
+  demand_points:{type:'array',items:{type:'string'},description:'Demand point names. An exact name picks that point; a partial name picks every point containing it.'},
+  name_contains:{type:'array',items:{type:'string'},description:'Pick every demand point whose name has ALL these parts. Names look like FACILITY/DEM/PRODUCT/BLK|PAK/INT|EXT, so ["BRS_IL(12)","INT"] = every internal-customer point of product BRS_IL(12) at any facility, and ["BRS","BRS_IL(12)","INT"] = only the one at facility BRS.'},
+  date_from:{type:'string',description:'YYYY-MM-DD, first day changed. Default: simulation start.'},
+  date_to:{type:'string',description:'YYYY-MM-DD, last day changed (inclusive). Default: end of the simulated period.'},
+  change_pct:{type:'number',description:'Percent change, e.g. 50 = +50 %, -20 = 20 % less.'},
+  add_t_per_day:{type:'number',description:'Tonnes added to (negative: taken off) each day that has demand.'},
+  set_t_per_day:{type:'number',description:'Tonnes per day to set on each day that has demand.'},
+  include_zero_days:{type:'boolean',description:'With add_t_per_day / set_t_per_day: also put demand on working days that have none today. Default false.'}
+}};
 
 const AGENT_TOOLS=[
   {
@@ -33630,8 +33869,9 @@ const AGENT_TOOLS=[
   },
   {
     name:'run_whatif_simulation',
-    description:'Run a hypothetical simulation for the active facility in a sandbox — nothing is saved or written to disk. Use when the user asks a "what if" question, e.g. adding a hypothetical maintenance outage or changing the horizon. Reports what changed vs. the current baseline result.',
+    description:'Run a hypothetical simulation in a sandbox — nothing is saved or written to disk. Use for any "what if" question: more or less DEMAND (demand_changes), a hypothetical maintenance outage, a different horizon, or several of these together. It simulates the plan as it is and the plan with the changes over the same period and returns what came out different: demand each point asked for and did not get, silos that run lower or empty (with dates), production per mill/kiln, and new stop events.',
     input_schema:{type:'object',properties:{
+      demand_changes:{type:'array',description:'Optional. Forecast demand changes for this trial only. Pick the points by name parts — no need to look records up first; the result lists the points matched with their demand before and after.',items:AGENT_DEMAND_CHANGE_SCHEMA},
       horizon_days:{type:'integer',description:'Optional. Override the simulation horizon in days for this trial only.'},
       maintenance_overrides:{type:'array',description:'Optional. Hypothetical downtime events to add for this trial only.',items:{type:'object',properties:{
         element_name:{type:'string',description:'Name (or partial match) of the element to take down.'},
@@ -33707,6 +33947,24 @@ const AGENT_TOOLS=[
       },required:['ref','action']}},
       delete_groups:{type:'array',items:{type:'string'},description:'Leftover group ids from find_leftover_records to delete whole.'}
     },required:['summary']}
+  },
+  {
+    name:'get_demand',
+    description:'Demand per demand point over a date range, as the simulation uses it (actual shipments where recorded, forecast otherwise): total, actual vs forecast tonnes, days with demand, average weekday and weekend day. Pick points by names or name parts; with no filter it lists every point that has demand. Use it for "how much demand / what are we forecasting" questions instead of pulling demand_values records. Read-only.',
+    input_schema:{type:'object',properties:{
+      demand_points:{type:'array',items:{type:'string'},description:'Optional. Demand point names (exact, or partial = every point containing it).'},
+      name_contains:{type:'array',items:{type:'string'},description:'Optional. Every point whose name has ALL these parts, e.g. ["BRS_IL(12)","INT"]. Names look like FACILITY/DEM/PRODUCT/BLK|PAK/INT|EXT.'},
+      date_from:{type:'string',description:'YYYY-MM-DD. Default: simulation start.'},
+      date_to:{type:'string',description:'YYYY-MM-DD inclusive. Default: end of the simulated period.'}
+    }}
+  },
+  {
+    name:'propose_demand_change',
+    description:'Propose changing the FORECAST demand of whole demand points over a period for real — by a percent, by tonnes per day, or to a set tonnes per day. Shows the user ONE Apply / Cancel card (a line per demand point with tonnes before → after) and WAITS for their click: nothing changes unless the result has applied:true. Applied changes are saved, the simulation re-runs, and the card keeps an Undo button. Days with actual shipments are never changed. Use this, not propose_data_changes, whenever the user wants demand raised, lowered or set over a period; use run_whatif_simulation instead when they only ask what would happen.',
+    input_schema:{type:'object',properties:{
+      summary:{type:'string',description:'One line shown as the card title, e.g. "BRS IL(12) internal demand +50 % in December 2026".'},
+      demand_changes:{type:'array',items:AGENT_DEMAND_CHANGE_SCHEMA}
+    },required:['summary','demand_changes']}
   }
 ];
 
@@ -33736,11 +33994,13 @@ async function sendChat(){
     const model=localStorage.getItem('avila_ai_model')||'claude-haiku-4-5-20251001';
     const system=`You are the AI agent embedded in AVILA Roll, a cement production planning tool. You're talking directly to the planner running the simulation — think of yourself as the colleague at the next desk who happens to have the whole database memorized, not a database interface. Answer in plain, conversational language: lead with the takeaway, then the supporting numbers, and only mention table/field names if the person actually asks about the data model. Offer a natural next step when it's useful ("want me to check X?") instead of just stopping. Keep it tight — a few sentences, not a report — unless the question calls for a real breakdown.
 
-You have tools to look up real simulation results and to try sandboxed "what if" runs. Use get_stop_events / get_inventory_on_date to ground answers in the actual last run instead of guessing at numbers. Use run_whatif_simulation when the user proposes a hypothetical change — it's a throwaway trial against a sandbox copy, so always tell the user plainly that nothing was saved and the real plan is unchanged. If there's no simulation result yet, say so and suggest running one rather than inventing numbers.
+You have tools to look up real simulation results and to try sandboxed "what if" runs. Use get_stop_events / get_inventory_on_date to ground answers in the actual last run instead of guessing at numbers. Use run_whatif_simulation when the user proposes a hypothetical change — it's a throwaway trial against a sandbox copy, so always tell the user plainly that nothing was saved and the real plan is unchanged. It can change forecast DEMAND (demand_changes: pick the demand points by name parts, a date window, and a percent or tonnes per day), add maintenance outages and change the horizon, alone or together. For a "what if demand goes up / down / moves" question go straight to it — one call: it finds the points, tells you their demand before and after, and returns what really comes out different (demand not served per point with the first short date, silos running low or empty, production per mill, new stops). Do not look demand records up first, and never answer a what-if by estimating from mill capacities when you can simulate it. Lead with whether demand is still fully served, then what gives first and when. For "how much demand do we have / forecast" questions use get_demand. If there's no simulation result yet, say so and suggest running one rather than inventing numbers.
 
 For capacity / bottleneck questions ("where's the constraint", "which mill limits X", "how much headroom"), call get_production_model first — it hands you every mill's per-product rate, which mills can make each product (a single-mill product is usually the bottleneck), clinker factors, and demand by product, so you can reason about it. For "how much of product X can we supply before we stock out of something else" questions, call find_max_demand with that demand point — it binary-searches real sandbox sims and returns the max annual tonnage plus which product breaks first; report those, and note it holds production & maintenance as-is and saved nothing. When the user asks for a document/report/write-up, do the analysis, then call create_report with clear sections (and tables where useful) to download it for them.
 
 You can also change planning DATA when the user asks — records they could edit by hand (rail pushes and real rail records, vessel calls, campaigns, maintenance, demand values, real production/inventory…) — never the simulation logic, settings or topology. Always two steps. First find the exact records: find_rail_arrivals for cars shown arriving or pulled at a terminal on a date, find_leftover_records for stale / leftover / phantom values, find_records for anything else; every record comes with a ref like "r12". Then call propose_data_changes with those refs: the app shows the user an Apply / Cancel card and waits. Nothing is changed unless that result says applied:true — never say you changed something otherwise, and don't ask "shall I?" in text first, the card is the confirmation. Follow the how_to_remove and note hints (a Confirmed rail push is set to 0 cars, not deleted). Change exactly what was asked; if what you find doesn't clearly match the request (different numbers, several candidates, nothing found), say what you found and ask instead of proposing. If the user types a reply instead of clicking, the card is cancelled and their reply comes back in the tool result.
+
+Demand over a period is the one exception to find-then-propose: when the user wants forecast demand raised, lowered or set for some demand points over some dates ("increase BRS IL(12) internal demand 50% in December"), call propose_demand_change directly with the same demand_changes you would give the what-if — it shows one card with tonnes before → after per demand point. If they asked "what would happen if…", simulate with run_whatif_simulation and only then offer to make the change for real; never change real demand to answer a what-if.
 
 What you're working with:
 Database tables: macro_regions, countries, regions, sub_regions, facilities, elements, connections, products, recipes, raw_materials, fuels, element_maintenance_events, element_product_capacities, vessel_calls, rail_movements, silo_links, silo_transfer_plans, real_silo_transfers_daily, transport_links, in_transit_inventory, demand_points, simulation_runs, simulation_stop_events. Element types: raw_material_storage, fuel_storage, bulk_silo (replaces clinker_silo/cement_silo/homo_silo — color by product category), packed_silo, raw_meal_mill, kiln, finish_mill, packing_plant, berth, dispatch_point (truck=no constraint same-day; rail=car accumulation with switch days and transit lag), demand_point, supply_source. Products have category: clinker, raw_meal, cement_bulk, cement_packed, additive. Kiln product capacities include capacity_tpd, specific_heat_kcal_kg, raw_meal_ratio per clinker product. Rail dispatch points have: car_capacity_t, std_loading_cars_day, max_loading_cars_day, working_days, switch_days (array of 0-6 Mon-Sun), transit_days.
