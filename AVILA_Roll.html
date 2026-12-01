@@ -2421,6 +2421,7 @@ td.camp-drag-cut>div:first-child{opacity:.3}
     <input type="file" id="import-json-input" accept=".json" style="display:none" onchange="importJSON(this)">
     <span style="margin-left:12px;padding:2px 10px;font-family:var(--mono);font-size:8px;font-weight:700;letter-spacing:1px;color:var(--bg);background:var(--text-dim);cursor:pointer;text-transform:uppercase" onclick="document.getElementById('import-json-input').click()">↑ Import JSON</span>
     <span style="margin-left:6px;padding:2px 10px;font-family:var(--mono);font-size:8px;font-weight:700;letter-spacing:1px;color:var(--bg);background:var(--blue);cursor:pointer;text-transform:uppercase" onclick="exportJSON()">↓ Export JSON</span>
+    <span style="margin-left:6px;padding:2px 10px;font-family:var(--mono);font-size:8px;font-weight:700;letter-spacing:1px;color:var(--bg);background:var(--green);cursor:pointer;text-transform:uppercase" onclick="openWeeklyReport()" title="Generate the Monday network briefing — KPIs, inventories, transfers and your observations, as one self-contained HTML file">📋 Weekly Report</span>
     <span style="margin-left:8px;font-family:var(--mono);font-size:8px;color:var(--text-dim);letter-spacing:1px">v0.9.0</span>
   </div>
 </div>
@@ -38640,6 +38641,463 @@ async function scInit(){
     if(ok) return;
   }
   scOpenStartup(false);                                          // ask which scenario
+}
+</script>
+
+<script>
+// ═══════════════════════════════════════════════════════
+// WEEKLY NETWORK REPORT (openWeeklyReport / generateWeeklyReport)
+// One-click Monday briefing: a commentary modal (overall + per facility),
+// a compact KPI snapshot per facility × product, week-over-week deltas from
+// localStorage history, and a fully self-contained HTML file download.
+//
+// Storage:
+//   avila_wr_draft   — the commentary typed in the modal, saved on input so
+//                      closing the modal loses nothing. Cleared on generate.
+//   avila_wr_history — [{week,date,gen,net:{...},fac:{facName:{prodName:{inv,cover,dem7}}}}]
+//                      KPI numbers only (a few KB per week), capped at WR_HISTORY_MAX
+//                      entries so it never threatens the 3MB scenario guard.
+// ═══════════════════════════════════════════════════════
+
+const WR_HISTORY_KEY='avila_wr_history';
+const WR_DRAFT_KEY='avila_wr_draft';
+const WR_HISTORY_MAX=104;           // two years of weeks
+const WR_COVER_WARN_D=5;            // cover below this many days → facility at least "watch"
+const WR_LOOKAHEAD_D=14;            // stockout / below-min / inbound scan window
+
+function _wrFmt(n,dec=0){ if(n==null||isNaN(n)) return '—'; return Number(n).toLocaleString('en-US',{minimumFractionDigits:dec,maximumFractionDigits:dec}); }
+function _wrFacOf(e){ return e.assigned_facility_id||e.facility_id||null; }
+function _wrProdName(pid){ const p=DB.products.find(p=>p.id===pid); return p?p.name:(pid||'—'); }
+function _wrDayIdx(ds){
+  const s=S.simCfg.start_date; if(!s) return -1;
+  return Math.round((new Date(ds+'T00:00:00')-new Date(s+'T00:00:00'))/86400000);
+}
+function _wrInvAt(hist, idx, el){
+  // inventory of one silo at a day index; before the sim start fall back to the
+  // configured starting inventory, past the horizon hold the last simulated value.
+  if(!hist||!hist.length) return _siloStartT(el);
+  if(idx<0) return _siloStartT(el);
+  return hist[Math.min(idx,hist.length-1)];
+}
+
+// ── Snapshot builder ─────────────────────────────────────
+// Everything the report shows, computed once. Facility × product rows cover
+// every silo'd product (cement, clinker if demanded, packed) grouped by the
+// silo's primary product — the same attribution the inventory charts and the
+// BI export use (_buildForecastInventoryDaily).
+function _wrBuildSnapshot(dateStr){
+  const r=S.simResults;
+  const idx0=_wrDayIdx(dateStr);
+  const horizon=(r&&(r.simHorizon||S.simCfg.horizon))||0;
+  const d=new Date(dateStr+'T00:00:00');
+  const week=d.getFullYear()+'-W'+String(_isoWeek(d)).padStart(2,'0');
+  const scen=(typeof SC!=='undefined'&&SC.activeId)?(SC.meta[SC.activeId]?.name||SC.activeId):'(unsaved scenario)';
+
+  const snap={week, date:dateStr, generated:new Date().toISOString(), scenario:scen,
+              horizonShort:(idx0+WR_LOOKAHEAD_D)>horizon, facilities:[], alerts:[], swaps:[],
+              network:{inv_t:0,cap_t:0,dem7_t:0,demPrev7_t:0,transit_t:0,transitN:0,util_num:0,util_den:0}};
+
+  const days7=[...Array(7)].map((_,i)=>_addDays(dateStr,i));
+  const prev7=[...Array(7)].map((_,i)=>_addDays(dateStr,i-7));
+
+  DB.facilities.forEach(fac=>{
+    const els=DB.elements.filter(e=>_wrFacOf(e)===fac.id);
+    const silos=els.filter(e=>(e.type==='bulk_silo'||e.type==='packed_silo')&&getSiloProducts(e).length);
+    const dps=els.filter(e=>e.type==='demand_point');
+    const mills=els.filter(e=>e.type==='finish_mill');
+    if(!silos.length&&!dps.length&&!mills.length) return;   // org-tree placeholder, nothing to report
+
+    // product rows: silos grouped by primary product, plus demand attributed by
+    // each demand point's first product (the convention used across the app)
+    const prodRows={};
+    const row=pid=>prodRows[pid]||(prodRows[pid]={id:pid,name:_wrProdName(pid),inv_t:0,cap_t:0,min_t:0,
+      dem7_t:0,demPrev7_t:0,inbound_t:0,projMin_t:null,stockout:null,silos:[],_daily:new Array(WR_LOOKAHEAD_D).fill(0),_hasSilo:false});
+
+    silos.forEach(s=>{
+      const pid=getSiloProducts(s)[0]; const pr=row(pid); pr._hasSilo=true;
+      const hist=r?r.inventoryHistory[s.id]:null;
+      pr.inv_t+=_wrInvAt(hist,idx0,s);
+      pr.cap_t+=_siloMaxT(s);
+      pr.min_t+=(parseFloat(s.props?.min_level)||0)*(s.type==='packed_silo'?_siloTPP(s):1);
+      pr.silos.push(s.name);
+      for(let i=0;i<WR_LOOKAHEAD_D;i++) pr._daily[i]+=_wrInvAt(hist,idx0+i,s);
+    });
+
+    dps.forEach(dp=>{
+      const pid=getSiloProducts(dp)[0]; if(!pid) return; const pr=row(pid);
+      days7.forEach(ds=>pr.dem7_t+=_demandRate(dp.id,ds));
+      prev7.forEach(ds=>pr.demPrev7_t+=_demandRate(dp.id,ds));
+    });
+
+    // inbound material next 14 days — vessels by arrival, rail by departure+transit,
+    // silo-link transfers by planned rate × overlap days
+    const moves=[];
+    const inWin=ds=>{ const i=_wrDayIdx(ds)-idx0; return i>=0&&i<WR_LOOKAHEAD_D; };
+    (DB.vessel_calls||[]).forEach(v=>{
+      if(v.facility_id!==fac.id||!v.arrival_date||!inWin(v.arrival_date)) return;
+      moves.push({mode:'Vessel',ref:v.name||v.berth_name||'vessel',product:v.cargo_type||'',qty_t:parseFloat(v.quantity_t)||0,date:v.arrival_date,dir:'in',status:v.status||''});
+    });
+    (DB.rail_movements||[]).forEach(m=>{
+      const arr=_addDays(m.departure_date,parseInt(m.transit_days)||0);
+      const qty=parseFloat(m.total_capacity_t)||((parseInt(m.wagon_count)||0)*(parseFloat(m.wagon_capacity_t)||0));
+      if(m.to_facility_id===fac.id&&m.departure_date&&inWin(arr))
+        moves.push({mode:'Rail',ref:m.reference||'rail',product:_wrProdName(m.product_id),qty_t:qty,date:arr,dir:'in',status:m.status||''});
+      if(m.from_facility_id===fac.id&&m.departure_date&&inWin(m.departure_date))
+        moves.push({mode:'Rail',ref:m.reference||'rail',product:_wrProdName(m.product_id),qty_t:qty,date:m.departure_date,dir:'out',status:m.status||''});
+    });
+    (DB.silo_transfer_plans||[]).forEach(t=>{
+      const from=DB.elements.find(e=>e.id===t.from_silo_id), to=DB.elements.find(e=>e.id===t.to_silo_id);
+      if(!from||!to) return;
+      const winEnd=_addDays(dateStr,WR_LOOKAHEAD_D-1);
+      const a=t.start_date>dateStr?t.start_date:dateStr, b=t.end_date<winEnd?t.end_date:winEnd;
+      if(a>b) return;
+      const daysN=Math.round((new Date(b+'T00:00:00')-new Date(a+'T00:00:00'))/86400000)+1;
+      const qty=(parseFloat(t.rate_tpd)||0)*daysN;
+      const link=(DB.silo_links||[]).find(l=>l.id===t.link_id);
+      const pid=link?link.product_id:getSiloProducts(from)[0];
+      if(_wrFacOf(to)===fac.id&&_wrFacOf(from)!==fac.id)
+        moves.push({mode:'Transfer',ref:(link&&link.name)||from.name+' → '+to.name,product:_wrProdName(pid),qty_t:qty,date:a,dir:'in',status:daysN+'d @ '+_wrFmt(t.rate_tpd)+' t/d'});
+      if(_wrFacOf(from)===fac.id&&_wrFacOf(to)!==fac.id)
+        moves.push({mode:'Transfer',ref:(link&&link.name)||from.name+' → '+to.name,product:_wrProdName(pid),qty_t:qty,date:a,dir:'out',status:daysN+'d @ '+_wrFmt(t.rate_tpd)+' t/d'});
+    });
+    moves.sort((a,b)=>a.date<b.date?-1:1);
+    moves.filter(m=>m.dir==='in').forEach(m=>{
+      const pr=Object.values(prodRows).find(p=>p.name===m.product); if(pr) pr.inbound_t+=m.qty_t;
+    });
+
+    // mills: product plan + realised utilisation over the report week
+    const millRows=mills.map(m=>{
+      const caps=(DB.element_product_capacities||[]).filter(c=>c.element_id===m.id);
+      const rated=caps.length?Math.max(...caps.map(c=>parseFloat(c.capacity_tpd)||0)):0;
+      let made=0, prods=new Set();
+      if(r&&r.millOutputHistory&&r.millOutputHistory[m.id]){
+        for(let i=0;i<7;i++){ const k=idx0+i; if(k>=0&&k<r.millOutputHistory[m.id].length) made+=r.millOutputHistory[m.id][k]||0; }
+      }
+      if(r&&r.millProductHistory&&r.millProductHistory[m.id]){
+        for(let i=0;i<7;i++){ const k=idx0+i; const pid=r.millProductHistory[m.id][k]; if(pid) prods.add(_wrProdName(pid)); }
+      }
+      const util=rated>0?made/(rated*7):null;
+      if(rated>0){ snap.network.util_num+=made; snap.network.util_den+=rated*7; }
+      // maintenance in the window (fixed events; recurring expanded by frequency)
+      const outs=[];
+      (DB.element_maintenance_events||[]).filter(ev=>ev.element_id===m.id).forEach(ev=>{
+        const dur=parseInt(ev.duration_days)||1;
+        const push=(from)=>{ const i=_wrDayIdx(from)-idx0; if(i>-dur&&i<WR_LOOKAHEAD_D) outs.push({name:ev.name||'maintenance',from,days:dur}); };
+        if(ev.type==='recurring'&&parseInt(ev.frequency_days)>0){
+          let f=ev.start_date, guard=0;
+          const stop=ev.recurrence_end_date||_addDays(dateStr,WR_LOOKAHEAD_D);
+          while(f<=stop&&guard++<400){ push(f); f=_addDays(f,parseInt(ev.frequency_days)); }
+        } else push(ev.start_date);
+      });
+      return {name:m.name, rated, made, util, products:[...prods], outages:outs};
+    });
+
+    // per-product projections + alerts
+    const products=Object.values(prodRows).sort((a,b)=>a.name.localeCompare(b.name));
+    let status='good';
+    products.forEach(pr=>{
+      if(pr._hasSilo&&r){
+        pr.projMin_t=Math.min(...pr._daily);
+        const avgD=pr.dem7_t/7;
+        if(avgD>0.5){
+          const so=pr._daily.findIndex(v=>v<=Math.max(1,avgD*0.02));
+          if(so>=0){ pr.stockout=_addDays(dateStr,so);
+            snap.alerts.push({sev:'crit',fac:fac.name,text:pr.name+' projected stock-out on '+pr.stockout});
+            status='crit';
+          } else if(pr.min_t>0&&pr.projMin_t<pr.min_t){
+            snap.alerts.push({sev:'warn',fac:fac.name,text:pr.name+' dips below min level within '+WR_LOOKAHEAD_D+' days (low '+_wrFmt(pr.projMin_t)+' t vs min '+_wrFmt(pr.min_t)+' t)'});
+            if(status!=='crit') status='warn';
+          }
+        }
+      }
+      pr.cover_d=(pr.dem7_t>0&&pr._hasSilo)?pr.inv_t/(pr.dem7_t/7):null;
+      if(pr.cover_d!=null&&pr.cover_d<WR_COVER_WARN_D&&status==='good') status='warn';
+      delete pr._daily;
+      snap.network.inv_t+=pr.inv_t; snap.network.cap_t+=pr.cap_t;
+      snap.network.dem7_t+=pr.dem7_t; snap.network.demPrev7_t+=pr.demPrev7_t;
+    });
+
+    // service shortfalls the simulation already measured
+    if(r&&r.demandFill) dps.forEach(dp=>{
+      const df=r.demandFill[dp.id];
+      if(df&&df.shortDays>0){
+        snap.alerts.push({sev:'crit',fac:fac.name,text:dp.name+': demand short on '+df.shortDays+' day(s) over the horizon ('+_wrFmt(df.served)+' of '+_wrFmt(df.requested)+' t served)'});
+        status='crit';
+      }
+    });
+    millRows.forEach(m=>m.outages.forEach(o=>snap.alerts.push({sev:'info',fac:fac.name,text:m.name+' — '+o.name+' from '+o.from+' ('+o.days+'d)'})));
+
+    snap.facilities.push({id:fac.id,name:fac.name,type:fac.type||'',status,products,mills:millRows,moves});
+  });
+
+  // transfers in transit today (network KPI)
+  (DB.rail_movements||[]).forEach(m=>{
+    if(!m.departure_date) return;
+    const arr=_addDays(m.departure_date,parseInt(m.transit_days)||0);
+    if(m.departure_date<=dateStr&&dateStr<arr){ snap.network.transit_t+=parseFloat(m.total_capacity_t)||0; snap.network.transitN++; }
+  });
+  (DB.in_transit_inventory||[]).forEach(t=>{
+    if(t.status==='in_transit'){ snap.network.transit_t+=parseFloat(t.quantity_t)||0; snap.network.transitN++; }
+  });
+  (DB.vessel_calls||[]).forEach(v=>{
+    if(!v.arrival_date) return;
+    const dep=_addDays(v.arrival_date,-(parseInt(v.transit_days)||0));
+    if(parseInt(v.transit_days)>0&&dep<=dateStr&&dateStr<v.arrival_date){ snap.network.transit_t+=parseFloat(v.quantity_t)||0; snap.network.transitN++; }
+  });
+
+  // demand swaps active in the window
+  (DB.demand_substitutions||[]).forEach(s=>{
+    const winEnd=_addDays(dateStr,WR_LOOKAHEAD_D-1);
+    if((s.end_date||'9999')<dateStr||(s.start_date||'0000')>winEnd) return;
+    const dp=DB.elements.find(e=>e.id===s.from_element_id);
+    snap.swaps.push({dp:dp?dp.name:s.from_element_id, fac:dp?(DB.facilities.find(f=>f.id===_wrFacOf(dp))?.name||''):'',
+      to:_wrProdName(s.to_product_id), amount:(s.mode==='percent'?(s.amount+'%'):(_wrFmt(parseFloat(s.amount))+' t/d')),
+      start:s.start_date||'', end:s.end_date||'', notes:s.notes||''});
+  });
+
+  snap.network.cover_d=snap.network.dem7_t>0?snap.network.inv_t/(snap.network.dem7_t/7):null;
+  snap.network.util=snap.network.util_den>0?snap.network.util_num/snap.network.util_den:null;
+  snap.network.alertsN=snap.alerts.filter(a=>a.sev!=='info').length;
+  snap.alerts.sort((a,b)=>({crit:0,warn:1,info:2}[a.sev]-{crit:0,warn:1,info:2}[b.sev]));
+  return snap;
+}
+
+// ── History (week-over-week deltas + trends) ─────────────
+function _wrHistory(){ try{ const h=JSON.parse(localStorage.getItem(WR_HISTORY_KEY)||'[]'); return Array.isArray(h)?h:[]; }catch(e){ return []; } }
+function _wrSaveHistory(snap){
+  const entry={week:snap.week,date:snap.date,gen:snap.generated,
+    net:{inv:Math.round(snap.network.inv_t),cover:snap.network.cover_d!=null?+snap.network.cover_d.toFixed(1):null,
+         dem7:Math.round(snap.network.dem7_t),util:snap.network.util!=null?+snap.network.util.toFixed(3):null,
+         transit:Math.round(snap.network.transit_t),alerts:snap.network.alertsN},
+    fac:{}};
+  snap.facilities.forEach(f=>{ entry.fac[f.name]={status:f.status,prod:{}};
+    f.products.forEach(p=>entry.fac[f.name].prod[p.name]={inv:Math.round(p.inv_t),cover:p.cover_d!=null?+p.cover_d.toFixed(1):null,dem7:Math.round(p.dem7_t)}); });
+  let h=_wrHistory().filter(e=>e.date!==snap.date);   // regenerate same day = replace
+  h.push(entry); h.sort((a,b)=>a.date<b.date?-1:1);
+  if(h.length>WR_HISTORY_MAX) h=h.slice(h.length-WR_HISTORY_MAX);
+  try{ localStorage.setItem(WR_HISTORY_KEY,JSON.stringify(h)); }
+  catch(e){ try{ localStorage.setItem(WR_HISTORY_KEY,JSON.stringify(h.slice(-20))); }catch(e2){ console.warn('WR history save failed',e2); } }
+  return h;
+}
+
+// ── Commentary modal ─────────────────────────────────────
+function _wrDraft(){ try{ return JSON.parse(localStorage.getItem(WR_DRAFT_KEY)||'{}')||{}; }catch(e){ return {}; } }
+function _wrSaveDraft(){
+  const d={overall:document.getElementById('wr-overall')?.value||'',fac:{}};
+  document.querySelectorAll('[data-wr-fac]').forEach(t=>{ if(t.value.trim()) d.fac[t.getAttribute('data-wr-fac')]=t.value; });
+  try{ localStorage.setItem(WR_DRAFT_KEY,JSON.stringify(d)); }catch(e){}
+}
+function openWeeklyReport(){
+  if(!DB.facilities.length){ statMsg('Nothing to report — the scenario has no facilities'); return; }
+  if(!S.simResults){ statMsg('Run the simulation first — the report reads its inventory projection'); return; }
+  const d=_wrDraft();
+  const facs=DB.facilities.filter(f=>DB.elements.some(e=>_wrFacOf(e)===f.id));
+  const facRows=facs.map(f=>`
+    <div class="ff" style="margin-top:8px"><div class="fl">${esc(f.name)} — note (optional)</div>
+      <textarea class="fi" data-wr-fac="${esc(f.id)}" rows="2" oninput="_wrSaveDraft()" placeholder="e.g. mill down Tue–Wed, vessel delayed to Thursday">${esc(d.fac?.[f.id]||'')}</textarea></div>`).join('');
+  showModalContent(`
+    <div class="modal-hdr"><span class="modal-title">📋 Weekly Network Report</span><span class="modal-close" onclick="closeModal()">✕</span></div>
+    <div class="modal-body" style="max-height:70vh;overflow:auto">
+      <div class="fr s2">
+        <div class="ff"><div class="fl">Report date (week of)</div><input class="fi" type="date" id="wr-date" value="${new Date()._ymd()}"></div>
+        <div class="ff"><div class="fl">Scenario</div><input class="fi" value="${esc((typeof SC!=='undefined'&&SC.activeId)?(SC.meta[SC.activeId]?.name||''):'(unsaved)')}" disabled></div>
+      </div>
+      <div class="ff" style="margin-top:8px"><div class="fl">Executive observations (summary page)</div>
+        <textarea class="fi" id="wr-overall" rows="4" oninput="_wrSaveDraft()" placeholder="Main takeaways from the production + commercial meetings…">${esc(d.overall||'')}</textarea></div>
+      ${facRows}
+      <div style="margin-top:10px;font-size:10px;color:var(--text-dim)">KPIs, inventories, transfers and alerts are computed from the current scenario and simulation. Notes you leave empty don't appear in the report. Week-over-week deltas use the last generated report (kept in this browser).</div>
+    </div>
+    <div class="modal-footer" style="display:flex;gap:8px;justify-content:flex-end;padding:10px 14px">
+      <span style="padding:4px 12px;cursor:pointer;font-family:var(--mono);font-size:9px;letter-spacing:1px;text-transform:uppercase;color:var(--text-dim)" onclick="closeModal()">Cancel</span>
+      <span style="padding:4px 14px;cursor:pointer;font-family:var(--mono);font-size:9px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:var(--bg);background:var(--green)" onclick="generateWeeklyReport()">Generate report ↓</span>
+    </div>`);
+}
+
+function generateWeeklyReport(){
+  const dateStr=document.getElementById('wr-date')?.value||new Date()._ymd();
+  _wrSaveDraft();
+  const d=_wrDraft();
+  const comments={overall:d.overall||'',fac:d.fac||{}};
+  let snap;
+  try{ snap=_wrBuildSnapshot(dateStr); }
+  catch(e){ console.error('weekly report',e); statMsg('⚠ Report failed — see console'); return; }
+  const histBefore=_wrHistory().filter(h=>h.date<snap.date);
+  const prev=histBefore.length?histBefore[histBefore.length-1]:null;
+  const hist=_wrSaveHistory(snap);
+  const html=_wrReportHTML(snap,prev,hist,comments);
+  const blob=new Blob([html],{type:'text/html'});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');
+  a.href=url; a.download=`AVILA_Weekly_${snap.date}_${snap.week.replace('-','_')}.html`;
+  a.click(); URL.revokeObjectURL(url);
+  try{ localStorage.removeItem(WR_DRAFT_KEY); }catch(e){}
+  closeModal();
+  statMsg('Weekly report generated ✓ — '+a.download);
+}
+
+// ── Report document ──────────────────────────────────────
+function _wrDelta(cur,prevVal,unit,goodUp){
+  // goodUp: true = up is good (green), false = up is bad, null = neutral
+  if(prevVal==null||cur==null||isNaN(prevVal)) return '';
+  const diff=cur-prevVal;
+  if(Math.abs(diff)<0.05*Math.max(1,Math.abs(prevVal))&&Math.abs(diff)<1) return '<span class="dl dn">◆ unchanged</span>';
+  const up=diff>0, arrow=up?'▲':'▼';
+  const cls=goodUp==null?'dn':((up===goodUp)?'dg':'db');
+  return `<span class="dl ${cls}" title="vs previous report">${arrow} ${diff>0?'+':''}${_wrFmt(diff,unit==='d'?1:0)}${unit==='d'?' d':(unit?' '+unit:'')}</span>`;
+}
+function _wrSpark(vals,w=180,h=40){
+  const v=vals.filter(x=>x!=null); if(v.length<2) return '';
+  const min=Math.min(...v), max=Math.max(...v), span=(max-min)||1;
+  const pts=vals.map((x,i)=>x==null?null:[(i/(vals.length-1))*(w-8)+4, h-6-((x-min)/span)*(h-14)]).filter(Boolean);
+  const path=pts.map((p,i)=>(i?'L':'M')+p[0].toFixed(1)+' '+p[1].toFixed(1)).join(' ');
+  const last=pts[pts.length-1];
+  return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img"><path d="${path}" fill="none" stroke="var(--s1)" stroke-width="2" stroke-linecap="round"/><circle cx="${last[0]}" cy="${last[1]}" r="3.5" fill="var(--s1)"/></svg>`;
+}
+function _wrStatusChip(st){
+  const m={good:['●','On plan','#0aac23',''],warn:['▲','Watch','#b47d00','#fbb315'],crit:['✖','Critical','#dc3c3d','']}[st]||['●','—','#666',''];
+  return `<span class="chip" style="color:${m[2]}"><span aria-hidden="true">${m[0]}</span> ${m[1]}</span>`;
+}
+function _wrBar(val,cap,min){
+  if(!(cap>0)) return '<span class="muted">no silo</span>';
+  const pct=Math.max(0,Math.min(100,val/cap*100));
+  const minPct=min>0?Math.max(0,Math.min(100,min/cap*100)):null;
+  return `<div class="bar" title="${_wrFmt(val)} t of ${_wrFmt(cap)} t capacity${min>0?' · min '+_wrFmt(min)+' t':''}">
+    <div class="bar-f" style="width:${pct.toFixed(1)}%"></div>
+    ${minPct!=null?`<div class="bar-min" style="left:${minPct.toFixed(1)}%"></div>`:''}
+  </div><div class="bar-lb">${_wrFmt(val)} / ${_wrFmt(cap)} t</div>`;
+}
+function _wrNl(s){ return esc(s).replace(/\n/g,'<br>'); }
+
+function _wrReportHTML(snap,prev,hist,comments){
+  const n=snap.network;
+  const pf=prev?prev.net:null;
+  const trendH=hist.slice(-12);
+  const anchor=s=>'fac-'+String(s).toLowerCase().replace(/[^a-z0-9]+/g,'-');
+
+  const kpis=[
+    {l:'Network inventory',v:_wrFmt(n.inv_t)+' t',d:_wrDelta(n.inv_t,pf?.inv,'t',true),s:'of '+_wrFmt(n.cap_t)+' t capacity'},
+    {l:'Days of cover',v:n.cover_d!=null?_wrFmt(n.cover_d,1)+' d':'—',d:_wrDelta(n.cover_d,pf?.cover,'d',true),s:'inventory ÷ avg daily demand'},
+    {l:'Demand, next 7 days',v:_wrFmt(n.dem7_t)+' t',d:_wrDelta(n.dem7_t,pf?.dem7,'t',null),s:'prior week: '+_wrFmt(n.demPrev7_t)+' t'},
+    {l:'In transit today',v:_wrFmt(n.transit_t)+' t',d:'',s:n.transitN+' movement'+(n.transitN===1?'':'s')},
+    {l:'Mill utilisation, 7d',v:n.util!=null?_wrFmt(n.util*100,0)+'%':'—',d:_wrDelta(n.util!=null?n.util*100:null,pf?.util!=null?pf.util*100:null,'pp',null),s:'output ÷ rated capacity'},
+    {l:'Active alerts',v:String(n.alertsN),d:_wrDelta(n.alertsN,pf?.alerts,'',false),s:snap.alerts.filter(a=>a.sev==='crit').length+' critical'}
+  ].map(k=>`<div class="tile"><div class="t-l">${k.l}</div><div class="t-v">${k.v}</div><div class="t-d">${k.d}</div><div class="t-s">${k.s}</div></div>`).join('');
+
+  const strip=snap.facilities.map(f=>`<a class="fs fs-${f.status}" href="#${anchor(f.name)}">${esc(f.name)} ${_wrStatusChip(f.status)}</a>`).join('');
+
+  const alertRows=snap.alerts.length?snap.alerts.map(a=>{
+    const m={crit:['✖','Critical','#dc3c3d'],warn:['▲','Watch','#b47d00'],info:['ℹ','Info','var(--ink2)']}[a.sev];
+    return `<tr><td style="color:${m[2]};white-space:nowrap"><span aria-hidden="true">${m[0]}</span> ${m[1]}</td><td>${esc(a.fac)}</td><td>${esc(a.text)}</td></tr>`;
+  }).join(''):'<tr><td colspan="3" class="muted">No alerts — network on plan.</td></tr>';
+
+  const trends=trendH.length>=2?`
+    <section class="cards2">
+      <div class="card"><h3>Network inventory, last ${trendH.length} reports</h3>${_wrSpark(trendH.map(h=>h.net.inv))}
+        <div class="spark-lb"><span>${esc(trendH[0].date)}</span><span><b>${_wrFmt(trendH[trendH.length-1].net.inv)}</b> t</span></div></div>
+      <div class="card"><h3>Weekly demand, last ${trendH.length} reports</h3>${_wrSpark(trendH.map(h=>h.net.dem7))}
+        <div class="spark-lb"><span>${esc(trendH[0].date)}</span><span><b>${_wrFmt(trendH[trendH.length-1].net.dem7)}</b> t</span></div></div>
+    </section>`:'';
+
+  const facSections=snap.facilities.map(f=>{
+    const pfFac=prev?.fac?.[f.name]?.prod||{};
+    const prodRows=f.products.map(p=>{
+      const pp=pfFac[p.name]||{};
+      return `<tr>
+        <td class="pn">${esc(p.name)}</td>
+        <td class="barcell">${_wrBar(p.inv_t,p.cap_t,p.min_t)}</td>
+        <td class="num">${p.cover_d!=null?_wrFmt(p.cover_d,1)+' d':'—'} ${_wrDelta(p.cover_d,pp.cover,'d',true)}</td>
+        <td class="num">${_wrFmt(p.dem7_t)} t ${_wrDelta(p.dem7_t,pp.dem7,'t',null)}</td>
+        <td class="num">${p.inbound_t>0?_wrFmt(p.inbound_t)+' t':'—'}</td>
+        <td class="num">${p.projMin_t!=null?((p.stockout?'<span class="bad">':'')+_wrFmt(p.projMin_t)+' t'+(p.stockout?' · out '+p.stockout+'</span>':'')):'—'}</td>
+      </tr>`;
+    }).join('')||'<tr><td colspan="6" class="muted">No silo’d products at this facility.</td></tr>';
+
+    const millRows=f.mills.map(m=>`<tr>
+      <td>${esc(m.name)}</td><td>${esc(m.products.join(', ')||'idle')}</td>
+      <td class="num">${m.util!=null?_wrFmt(m.util*100)+'%':'—'}</td>
+      <td class="num">${_wrFmt(m.made)} t</td>
+      <td>${m.outages.length?m.outages.map(o=>esc(o.name)+' '+o.from+' ('+o.days+'d)').join('; '):'—'}</td></tr>`).join('');
+
+    const moveRows=f.moves.map(m=>`<tr>
+      <td>${m.dir==='in'?'⟵ In':'⟶ Out'}</td><td>${m.date}</td><td>${esc(m.mode)}</td>
+      <td>${esc(m.ref)}</td><td>${esc(m.product)}</td><td class="num">${_wrFmt(m.qty_t)} t</td><td>${esc(m.status)}</td></tr>`).join('');
+
+    const note=comments.fac[f.id];
+    return `<section class="fac" id="${anchor(f.name)}">
+      <h2>${esc(f.name)} ${_wrStatusChip(f.status)} <span class="ftype">${esc(f.type)}</span></h2>
+      ${note?`<div class="note"><b>Note:</b> ${_wrNl(note)}</div>`:''}
+      <table><thead><tr><th>Product</th><th>Inventory vs capacity</th><th>Cover</th><th>Demand 7d</th><th>Inbound 14d</th><th>Low point 14d</th></tr></thead><tbody>${prodRows}</tbody></table>
+      ${millRows?`<h4>Production</h4><table><thead><tr><th>Mill</th><th>Running</th><th>Util 7d</th><th>Output 7d</th><th>Maintenance next 14d</th></tr></thead><tbody>${millRows}</tbody></table>`:''}
+      ${moveRows?`<h4>Movements next 14 days</h4><table><thead><tr><th></th><th>Date</th><th>Mode</th><th>Reference</th><th>Product</th><th>Qty</th><th>Status</th></tr></thead><tbody>${moveRows}</tbody></table>`:''}
+    </section>`;
+  }).join('');
+
+  const swaps=snap.swaps.length?`<section class="card"><h3>Demand swaps active</h3>
+    <table><thead><tr><th>Demand point</th><th>Facility</th><th>Covered by</th><th>Amount</th><th>From</th><th>To</th><th>Notes</th></tr></thead>
+    <tbody>${snap.swaps.map(s=>`<tr><td>${esc(s.dp)}</td><td>${esc(s.fac)}</td><td>${esc(s.to)}</td><td>${esc(s.amount)}</td><td>${s.start}</td><td>${s.end}</td><td>${esc(s.notes)}</td></tr>`).join('')}</tbody></table></section>`:'';
+
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AVILA Weekly — ${esc(snap.week)}</title>
+<style>
+:root{color-scheme:light dark;
+  --page:#f9f9f9;--surf:#ffffff;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;
+  --s1:#257de0;--good:#0aac23;--warnbg:#fbb315;--crit:#dc3c3d;--dgood:#006c10;--border:rgba(11,11,11,.10)}
+@media(prefers-color-scheme:dark){:root{
+  --page:#0b0b0b;--surf:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
+  --s1:#338ced;--dgood:#53c556;--border:rgba(255,255,255,.10)}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;padding:24px 16px}
+.wrap{max-width:1060px;margin:0 auto}
+header{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 16px;margin-bottom:6px}
+header h1{font-size:22px;margin:0}
+.meta{color:var(--ink2);font-size:12px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:16px 0}
+.tile{background:var(--surf);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
+.t-l{font-size:11px;color:var(--ink2);text-transform:uppercase;letter-spacing:.4px}
+.t-v{font-size:24px;font-weight:650;margin:2px 0}
+.t-d{min-height:18px}.t-s{font-size:11px;color:var(--ink2)}
+.dl{font-size:12px;font-weight:600}.dg{color:var(--dgood)}.db{color:var(--crit)}.dn{color:var(--ink2)}
+.strip{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 16px}
+.fs{background:var(--surf);border:1px solid var(--border);border-radius:999px;padding:4px 12px;font-size:12px;text-decoration:none;color:var(--ink)}
+.chip{font-size:11px;font-weight:700;white-space:nowrap}
+.card,.obs{background:var(--surf);border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin:12px 0}
+.cards2{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin:12px 0}
+.cards2 .card{margin:0}
+.spark-lb{display:flex;justify-content:space-between;font-size:11px;color:var(--ink2)}
+h2{font-size:17px;margin:0 0 6px}h3{font-size:13px;margin:0 0 8px;color:var(--ink2);text-transform:uppercase;letter-spacing:.4px}
+h4{font-size:12px;margin:14px 0 4px;color:var(--ink2);text-transform:uppercase;letter-spacing:.4px}
+.ftype{font-size:11px;color:var(--ink2);font-weight:400;text-transform:capitalize}
+.fac{background:var(--surf);border:1px solid var(--border);border-radius:10px;padding:16px;margin:14px 0}
+.note{background:var(--page);border-left:3px solid var(--s1);border-radius:4px;padding:8px 10px;margin:8px 0;font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{color:var(--ink2);font-weight:600;text-align:left;border-bottom:1px solid var(--axis);padding:5px 8px;font-size:11px;text-transform:uppercase;letter-spacing:.3px}
+td{border-bottom:1px solid var(--grid);padding:6px 8px;vertical-align:middle}
+tr:last-child td{border-bottom:none}
+.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.pn{font-weight:600;white-space:nowrap}
+.muted{color:var(--ink2)}
+.bad{color:var(--crit);font-weight:700}
+.barcell{min-width:170px}
+.bar{position:relative;height:10px;background:var(--grid);border-radius:4px;overflow:visible}
+.bar-f{height:10px;background:var(--s1);border-radius:4px;min-width:2px}
+.bar-min{position:absolute;top:-2px;width:2px;height:14px;background:var(--ink)}
+.bar-lb{font-size:10.5px;color:var(--ink2);margin-top:2px;font-variant-numeric:tabular-nums}
+footer{color:var(--ink2);font-size:11px;margin:22px 0 4px;text-align:center}
+@media print{body{background:#fff;color:#191919;padding:0}.fac{break-inside:avoid;border-color:#ddd}.strip a{text-decoration:none}:root{--page:#fff;--surf:#fff;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--axis:#c2c2c2;--s1:#257de0;--border:#ddd}}
+</style></head><body><div class="wrap">
+<header><h1>AVILA Network — Weekly Report</h1>
+  <span class="meta">Week ${esc(snap.week)} · as of <b>${esc(snap.date)}</b> · scenario “${esc(snap.scenario)}”${prev?` · compared with ${esc(prev.date)}`:' · first report, no prior week to compare'}</span></header>
+${snap.horizonShort?'<div class="note">⚠ The simulation horizon ends inside the 14-day window — projections near the end hold the last simulated value.</div>':''}
+<div class="kpis">${kpis}</div>
+<div class="strip">${strip}</div>
+${comments.overall?`<section class="obs"><h3>Observations</h3><div>${_wrNl(comments.overall)}</div></section>`:''}
+<section class="card"><h3>Alerts</h3><table><thead><tr><th style="width:90px">Severity</th><th style="width:120px">Facility</th><th>Detail</th></tr></thead><tbody>${alertRows}</tbody></table></section>
+${trends}
+${swaps}
+${facSections}
+<footer>Generated by AVILA Roll · ${esc(snap.generated.slice(0,16).replace('T',' '))} UTC · internal — contains operational data</footer>
+</div></body></html>`;
 }
 </script>
 
