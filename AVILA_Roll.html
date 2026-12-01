@@ -3169,6 +3169,11 @@ const DB = {
   // demand point, so two demand points of the same material can differ.
   demand_substitutions: [], // { id, from_element_id (demand point), to_product_id, mode:'percent'|'tonnage', amount, start_date, end_date, notes }
 
+  // Weekly report history — one compact KPI snapshot per generated Monday report
+  // (see WEEKLY NETWORK REPORT at the end of the file). Saved with the scenario, so
+  // week-over-week deltas and trend sparklines follow the file across computers.
+  weekly_report_history: [], // { week:'2026-W49', date, gen, net:{inv,cover,dem7,util,transit,alerts}, fac:{facName:{status,prod:{prodName:{inv,cover,dem7}}}} }
+
   // Simulation rules — natural language rules interpreted by Claude, stored as structured constraints
   simulation_rules: [], // { id, name, facility_ids[], element_ids[], natural_text, structured:{type,params}, date_from, date_to, status:'active'|'disabled'|'conflicted', conflict_ids:[], created_at }
 
@@ -4848,6 +4853,12 @@ function _slDropForSilos(ids){
 function _slResetIfAbsent(savedDB){
   if(!savedDB||savedDB.silo_links!==undefined) return;
   ['silo_links','silo_transfer_plans','real_silo_transfers_daily'].forEach(k=>{ DB[k]=[]; });
+}
+// Same rule for the weekly report history: a file that predates the feature must
+// not inherit the previous scenario's reports.
+function _wrResetIfAbsent(savedDB){
+  if(!savedDB||savedDB.weekly_report_history!==undefined) return;
+  DB.weekly_report_history=[];
 }
 // The silo under a canvas point (a drop target), or null.
 function _slSiloAt(x,y){
@@ -23648,6 +23659,7 @@ function importJSON(input){
       // pages below (and the next typed demand cell) would still read the pre-import values.
       _demandCacheInvalidate();
       _slResetIfAbsent(saved.DB);
+      _wrResetIfAbsent(saved.DB);
       _campTidyAfterLoad();
       if(saved.simCfg) Object.assign(S.simCfg,saved.simCfg);
       if(saved.counter) S.elCounter=saved.counter;
@@ -35378,6 +35390,7 @@ async function scLoadScenario(id, opts){
   const _sameScenario = !!(opts.guard && SC.activeId===id && !cacheOfOther);
   Object.keys(DB).forEach(t=>{ if(saved.DB[t]!==undefined) DB[t]=saved.DB[t]; });
   if(!_sameScenario) _slResetIfAbsent(saved.DB);
+  if(!_sameScenario) _wrResetIfAbsent(saved.DB);
   // Reset before assigning: a flag the previous scenario carried (e.g. role:'planning') must not leak.
   Object.keys(S.simCfg).forEach(k=>{ delete S.simCfg[k]; }); Object.assign(S.simCfg, SIMCFG_DEFAULTS(), saved.simCfg||{});
   if(saved.counter) S.elCounter=saved.counter;
@@ -38555,6 +38568,7 @@ async function scRestoreSnapshot(id, name){
     if(_scIsSalesPayload(payload)) throw new Error('that snapshot was written by the Avila Sales page — it is not a version of this scenario');
     _mgApplyPayloadToApp(payload);
     _slResetIfAbsent(payload.DB); // a restore goes back to that version — silo tables included
+    _wrResetIfAbsent(payload.DB);
     await scManualSave(); // pushes the restored state back into the live file (merge-aware) + snapshots it
     closeModal();
     statMsg('Restored ✓ — '+name);
@@ -38654,9 +38668,10 @@ async function scInit(){
 // Storage:
 //   avila_wr_draft   — the commentary typed in the modal, saved on input so
 //                      closing the modal loses nothing. Cleared on generate.
-//   avila_wr_history — [{week,date,gen,net:{...},fac:{facName:{prodName:{inv,cover,dem7}}}}]
-//                      KPI numbers only (a few KB per week), capped at WR_HISTORY_MAX
-//                      entries so it never threatens the 3MB scenario guard.
+// History lives in DB.weekly_report_history — saved with the scenario, so deltas
+// and trends follow the file across computers. KPI numbers only (a few KB per
+// week), capped at WR_HISTORY_MAX. History kept by earlier builds in this
+// browser's localStorage (avila_wr_history) is migrated in on first use.
 // ═══════════════════════════════════════════════════════
 
 const WR_HISTORY_KEY='avila_wr_history';
@@ -38863,7 +38878,19 @@ function _wrBuildSnapshot(dateStr){
 }
 
 // ── History (week-over-week deltas + trends) ─────────────
-function _wrHistory(){ try{ const h=JSON.parse(localStorage.getItem(WR_HISTORY_KEY)||'[]'); return Array.isArray(h)?h:[]; }catch(e){ return []; } }
+function _wrHistory(){ _wrMigrateLS(); if(!Array.isArray(DB.weekly_report_history)) DB.weekly_report_history=[]; return DB.weekly_report_history; }
+function _wrMigrateLS(){
+  // One-time move of history that earlier builds kept in this browser's
+  // localStorage into the scenario itself.
+  let old=null; try{ old=JSON.parse(localStorage.getItem(WR_HISTORY_KEY)||'null'); }catch(e){}
+  if(Array.isArray(old)&&old.length){
+    if(!Array.isArray(DB.weekly_report_history)) DB.weekly_report_history=[];
+    const have=new Set(DB.weekly_report_history.map(e=>e&&e.date));
+    let added=0; old.forEach(e=>{ if(e&&e.date&&!have.has(e.date)){ DB.weekly_report_history.push(e); added++; } });
+    if(added){ DB.weekly_report_history.sort((a,b)=>a.date<b.date?-1:1); if(typeof autoSave==='function') autoSave(); }
+  }
+  try{ localStorage.removeItem(WR_HISTORY_KEY); }catch(e){}
+}
 function _wrSaveHistory(snap){
   const entry={week:snap.week,date:snap.date,gen:snap.generated,
     net:{inv:Math.round(snap.network.inv_t),cover:snap.network.cover_d!=null?+snap.network.cover_d.toFixed(1):null,
@@ -38875,8 +38902,8 @@ function _wrSaveHistory(snap){
   let h=_wrHistory().filter(e=>e.date!==snap.date);   // regenerate same day = replace
   h.push(entry); h.sort((a,b)=>a.date<b.date?-1:1);
   if(h.length>WR_HISTORY_MAX) h=h.slice(h.length-WR_HISTORY_MAX);
-  try{ localStorage.setItem(WR_HISTORY_KEY,JSON.stringify(h)); }
-  catch(e){ try{ localStorage.setItem(WR_HISTORY_KEY,JSON.stringify(h.slice(-20))); }catch(e2){ console.warn('WR history save failed',e2); } }
+  DB.weekly_report_history=h;                          // persisted with the scenario (scBuildPayload)
+  if(typeof autoSave==='function') autoSave();
   return h;
 }
 
@@ -38905,7 +38932,7 @@ function openWeeklyReport(){
       <div class="ff" style="margin-top:8px"><div class="fl">Executive observations (summary page)</div>
         <textarea class="fi" id="wr-overall" rows="4" oninput="_wrSaveDraft()" placeholder="Main takeaways from the production + commercial meetings…">${esc(d.overall||'')}</textarea></div>
       ${facRows}
-      <div style="margin-top:10px;font-size:10px;color:var(--text-dim)">KPIs, inventories, transfers and alerts are computed from the current scenario and simulation. Notes you leave empty don't appear in the report. Week-over-week deltas use the last generated report (kept in this browser).</div>
+      <div style="margin-top:10px;font-size:10px;color:var(--text-dim)">KPIs, inventories, transfers and alerts are computed from the current scenario and simulation. Notes you leave empty don't appear in the report. Week-over-week deltas use the last generated report (saved with the scenario).</div>
     </div>
     <div class="modal-footer" style="display:flex;gap:8px;justify-content:flex-end;padding:10px 14px">
       <span style="padding:4px 12px;cursor:pointer;font-family:var(--mono);font-size:9px;letter-spacing:1px;text-transform:uppercase;color:var(--text-dim)" onclick="closeModal()">Cancel</span>
