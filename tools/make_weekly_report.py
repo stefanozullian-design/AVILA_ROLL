@@ -2,20 +2,17 @@
 
     python tools/make_weekly_report.py path/to/AVILA_Roll_BRS_2026-12-02.json [out.html] [--regions NFL,SFL]
 
-Writes one self-contained HTML file: for each sub-region, one US Letter page per plant (inventory,
-production, rail out, demand) and one page for its terminals (arrivals, inventory and demand).
+Writes one self-contained HTML file: for each sub-region, a summary table (real and forecast demand by
+product and channel, inventory at four dates), one US Letter page per plant (inventory, production,
+rail out, demand) and one page for its terminals (arrivals, inventory and demand).
 The left of every chart is real (last 7 days), the right is the saved simulation (next 14 days),
 so save the scenario after running the simulation. The report date is the scenario's export date.
-Monday notes are optional. Pass --notes notes.txt, a text file with one block per page: a line
-with the page in square brackets, [BRS] for a plant or [NFL terminals] for a region's terminals,
-then the note. A page with no note shows no note box and gives the space to its charts.
 NEVER commit the scenario or the report: both hold plant data and the repo is public. By default the
 report is written next to the scenario file.
 """
 import argparse,collections,datetime as dt,json,os,re,sys
 ap=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument('scenario'); ap.add_argument('out',nargs='?'); ap.add_argument('--regions',default='NFL,SFL',help='sub-region names, comma separated')
-ap.add_argument('--notes',help='optional text file with the Monday notes; see the top of this file')
 ap.add_argument('--fragment',action='store_true',help='write the page body only, without the <html> wrapper')
 A=ap.parse_args(); src=A.scenario
 P=json.load(open(src,encoding='utf-8'));DB=P['DB'];SR=P['simResults']
@@ -63,7 +60,11 @@ for eid,d in SR['demandFill'].items():
     parts=e['name'].split('/'); ch=parts[-1]
     pid=(d.get('products') or [None])[0]
     DPS.append({'id':eid,'fac':facof(e),'pid':pid,'ch':ch,'req':d['reqDaily'],'srv':d['servDaily'],'name':e['name']})
-g=lambda a,i:num(a[i]) if i<len(a) else 0.0
+ALLDPS=[]   # every demand point, active or not: the summary table still shows what a closed channel shipped
+for eid,d in SR['demandFill'].items():
+    e=EL.get(eid)
+    if e: ALLDPS.append({'fac':facof(e),'pid':(d.get('products') or [None])[0],'ch':e['name'].split('/')[-1],'req':d['reqDaily']})
+g=lambda a,i:num(a[i]) if 0<=i<len(a) else 0.0
 def wk_avg(rows,i0,i1):
     days=[i for i in range(i0,i1+1) if not offday(i)]
     return sum(sum(g(r['req'],i) for r in rows) for i in days)/max(1,len(days))
@@ -227,28 +228,55 @@ def terminal(fname):
     return {'name':fname,'desc':FAC[fid].get('notes') or '','inv':G,'arr':arr,'status':min((x['status'] for x in G),key=lambda s:R[s]) if G else 'good',
             'stock':sum(x['now'] for x in G),'dem7':sum(x['dem7'] for x in G),'arr7':sum(x['arr7'] for x in G),'uns':sum(x['uns'] for x in G)}
 
+def summary(fid):
+    """Rows of the summary table for one facility: demand per product and channel, and the product's inventory."""
+    mstart=idx(ASOF.replace(day=1)); mend=idx((ASOF.replace(day=28)+dt.timedelta(days=4)).replace(day=1))-1
+    wds=[i for i in range(NOW,-1,-1) if not offday(i)]
+    s30=wds[29] if len(wds)>=30 else 0; s10=wds[9] if len(wds)>=10 else 0
+    nfwd=sum(1 for i in range(NOW+1,mend+1) if not offday(i)) or 1
+    def met(rows):
+        tot=lambda a,b:sum(g(r['req'],i) for r in rows for i in range(max(a,0),b+1))
+        mtd=tot(mstart,NOW); f=tot(NOW+1,mend)
+        return {'mtd':round(mtd),'r30':round(tot(NOW-29,NOW)),'wd30':round(tot(s30,NOW)/30),'wd10':round(tot(s10,NOW)/10),'tpd':round(f/nfwd),'eom':round(mtd+f)}
+    silos=collections.OrderedDict()
+    for e in DB['elements']:
+        if facof(e)==fid and active(e) and e['type'] in('bulk_silo','packed_silo') and silo_products(e): silos.setdefault(silo_products(e)[0],[]).append(e)
+    dps=[d for d in ALLDPS if d['fac']==fid and d['pid']]
+    rows=[]
+    for pid in list(silos)+[d['pid'] for d in dps if d['pid'] not in silos]:
+        if any(r['pid']==pid for r in rows): continue
+        mine=[d for d in dps if d['pid']==pid]; r={'pid':pid,'label':plabel(pid),'col':col(pid),**met(mine),'ch':[]}
+        for ch in sorted({d['ch'] for d in mine},key=lambda c:({'EXT':0,'INT':1,'IND':2}.get(c,3),c)):
+            m=met([d for d in mine if d['ch']==ch])
+            if any(m.values()): r['ch'].append({'name':ch,**m})
+        if pid in silos:
+            ss=silos[pid]; inv=lambda i:round(sum(num(hist('inventoryHistory',x['id'],i)) for x in ss))
+            r['inv']=[inv(NOW-7),inv(NOW),inv(NOW+7),inv(NOW+15)]; r['spark']=[inv(i) for i in range(NOW-7,NOW+16)]
+            r['cap']=round(sum(num((x.get('props') or {}).get('max_capacity')) for x in ss))
+            r['floor']=round(sum(num((x.get('props') or {}).get('min_level')) if x['type']=='packed_silo' else num((x.get('props') or {}).get('critical_floor_pct'))/100*num((x.get('props') or {}).get('max_capacity')) for x in ss))
+        if 'inv' in r and max(r['spark'])>0 or r['ch']: rows.append(r)
+    order={'clinker':0,'cement_bulk':1,'cement_packed':2,'additive':3}
+    rows.sort(key=lambda r:(order.get(PR.get(r['pid'],{}).get('category'),4),-r['r30'],-r.get('cap',0)))
+    for r in rows: del r['pid']
+    return rows
 OUT=[]
 for region in REGIONS:
     COLMAP.clear()
     facs=[f for f in DB['facilities'] if SUB.get(f.get('sub_region_id'))==region and f.get('status','active')=='active']
     if not facs: print('no facilities in sub-region',region,file=sys.stderr); continue
-    OUT.append({'region':region,'plants':[plant(f['name']) for f in facs if f['type']=='plant'],'terms':[terminal(f['name']) for f in facs if f['type']=='terminal']})
+    reg={'region':region,'plants':[plant(f['name']) for f in facs if f['type']=='plant'],'terms':[terminal(f['name']) for f in facs if f['type']=='terminal']}
+    reg['summary']=[{'name':f['name'],'type':f['type'],'rows':summary(f['id'])} for f in sorted(facs,key=lambda f:f['type']!='plant') if f['type'] in('plant','terminal')]
+    OUT.append(reg)
 lastprod=max((r['date'][:10] for r in DB['real_production_daily'] if num(r.get('volume_t'))>0),default='')
 DATA={'asof':ASOF.isoformat(),'asofLabel':f"{DOW[ASOF.weekday()]} {ASOF.day} {MON[ASOF.month-1]} {ASOF.year}",'week':ASOF.isocalendar()[1],
+ 'month':MON[ASOF.month-1],
  'days':[{'d':date(i).day,'w':DOW[date(i).weekday()],'off':offday(i),'lab':dlab(i)} for i in IDX],'nk':NK,
  'scenario':P.get('_facility',''),'simRun':((DB.get('simulation_runs') or [{}])[-1].get('run_at') or '')[:16].replace('T',' '),
  'fresh':{'production':lastprod,'shipments':max((r['date'][:10] for r in DB.get('real_shipments_daily',[])),default=''),'inventory':max((r['date'][:10] for r in DB.get('real_inventory_daily',[])),default='')},
- 'regions':OUT,'notes':{}}
-if A.notes:
-    key=None
-    for line in open(A.notes,encoding='utf-8').read().splitlines():
-        m=re.match(r'^\s*\[(.+?)\]\s*$',line)
-        if m: key=m.group(1).strip(); DATA['notes'][key]=''
-        elif key is not None: DATA['notes'][key]+=line+'\n'
-    DATA['notes']={k:v.strip() for k,v in DATA['notes'].items() if v.strip()}
+ 'regions':OUT}
 tpl=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'weekly_report_template.html'),encoding='utf-8').read()
 html=tpl.replace('/*DATA*/',json.dumps(DATA,separators=(',',':')).replace('</','<\\/'))
 if not A.fragment: html='<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<style>body{margin:0}[hidden]{display:none!important}</style></head><body>\n'+html+'\n</body></html>\n'
 out=A.out or os.path.join(os.path.dirname(os.path.abspath(src)),f"AVILA_Weekly_{ASOF.isoformat()}.html")
 open(out,'w',encoding='utf-8').write(html)
-print(f"Weekly report written: {out}  ({len(html)//1024} KB, {sum(len(r['plants'])+(1 if r['terms'] else 0) for r in OUT)} pages, as of {ASOF})")
+print(f"Weekly report written: {out}  ({len(html)//1024} KB, {sum(1+len(r['plants'])+(1 if r['terms'] else 0) for r in OUT)} pages, as of {ASOF})")
