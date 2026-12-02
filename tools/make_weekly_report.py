@@ -6,12 +6,16 @@ Writes one self-contained HTML file: for each sub-region, one US Letter page per
 production, rail out, demand) and one page for its terminals (arrivals, inventory and demand).
 The left of every chart is real (last 7 days), the right is the saved simulation (next 14 days),
 so save the scenario after running the simulation. The report date is the scenario's export date.
+Monday notes are optional. Pass --notes notes.txt, a text file with one block per page: a line
+with the page in square brackets, [BRS] for a plant or [NFL terminals] for a region's terminals,
+then the note. A page with no note shows no note box and gives the space to its charts.
 NEVER commit the scenario or the report: both hold plant data and the repo is public. By default the
 report is written next to the scenario file.
 """
 import argparse,collections,datetime as dt,json,os,re,sys
 ap=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument('scenario'); ap.add_argument('out',nargs='?'); ap.add_argument('--regions',default='NFL,SFL',help='sub-region names, comma separated')
+ap.add_argument('--notes',help='optional text file with the Monday notes; see the top of this file')
 ap.add_argument('--fragment',action='store_true',help='write the page body only, without the <html> wrapper')
 A=ap.parse_args(); src=A.scenario
 P=json.load(open(src,encoding='utf-8'));DB=P['DB'];SR=P['simResults']
@@ -234,7 +238,14 @@ DATA={'asof':ASOF.isoformat(),'asofLabel':f"{DOW[ASOF.weekday()]} {ASOF.day} {MO
  'days':[{'d':date(i).day,'w':DOW[date(i).weekday()],'off':offday(i),'lab':dlab(i)} for i in IDX],'nk':NK,
  'scenario':P.get('_facility',''),'simRun':((DB.get('simulation_runs') or [{}])[-1].get('run_at') or '')[:16].replace('T',' '),
  'fresh':{'production':lastprod,'shipments':max((r['date'][:10] for r in DB.get('real_shipments_daily',[])),default=''),'inventory':max((r['date'][:10] for r in DB.get('real_inventory_daily',[])),default='')},
- 'regions':OUT}
+ 'regions':OUT,'notes':{}}
+if A.notes:
+    key=None
+    for line in open(A.notes,encoding='utf-8').read().splitlines():
+        m=re.match(r'^\s*\[(.+?)\]\s*$',line)
+        if m: key=m.group(1).strip(); DATA['notes'][key]=''
+        elif key is not None: DATA['notes'][key]+=line+'\n'
+    DATA['notes']={k:v.strip() for k,v in DATA['notes'].items() if v.strip()}
 tpl=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'weekly_report_template.html'),encoding='utf-8').read()
 html=tpl.replace('/*DATA*/',json.dumps(DATA,separators=(',',':')).replace('</','<\\/'))
 if not A.fragment: html='<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<style>body{margin:0}[hidden]{display:none!important}</style></head><body>\n'+html+'\n</body></html>\n'
