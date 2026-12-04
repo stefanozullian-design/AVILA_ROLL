@@ -11035,7 +11035,9 @@ function _renderSupplyViewInner(wrap){
         const fallbackCap=(_capsByEl.get(el.id)||[]).find(c=>c.product_id===managerCampaign.product_id);
         const fbRate=_isPackingRow(fallbackCap)?_packLineCapT(fallbackCap):(parseFloat(fallbackCap?.capacity_tpd)||0);
         const rate=campRate||fbRate;
-        const out=_simOut(el,dayIdx);
+        const out=(el.type==='kiln'&&hasSim&&r?.kilnProdHistory?.[el.id]?.[dayIdx]!==undefined)
+          ? r.kilnProdHistory[el.id][dayIdx]
+          : _simOut(el,dayIdx);
         return {product_id:managerCampaign.product_id, capacity_tpd:out!==undefined?out:rate, planned_tpd:rate, isCampaign:true};
       }
       // __down_pm__ → the product the sim picked, at the ~50% it actually ran, still TAGGED
@@ -19694,8 +19696,13 @@ function simulate(elements, connections, horizon, includeProposed=false){
         }
       }
 
+      // ── MANAGER CAMPAIGN OVERRIDE (kilns) ─────────────
+      // A non-downtime campaign locks the kiln to its product at rate_tpd (or that
+      // product's rated capacity when no rate is given) — same rule as finish mills.
+      const _kCampRun=(_kCamp&&!DOWNTIME_PRODUCTS[_kCamp.product_id])?_kCamp:null;
+
       const caps=capMap[el.id]||[];
-      if(!caps.length){ s.status='idle'; recK(0); return; }
+      if(!caps.length&&!_kCampRun){ s.status='idle'; recK(0); return; }
 
       const totalCap=caps.reduce((a,c)=>a+(parseFloat(c.capacity_tpd)||0),0);
       const rate=s.status==='rampup'?totalCap*(s._rampPct||1):totalCap;
@@ -19772,7 +19779,11 @@ function simulate(elements, connections, horizon, includeProposed=false){
 
       // Distribute production to downstream clinker silos by product (record actual produced)
       let _kProd=0;
-      caps.forEach(cap=>{
+      const effCaps=_kCampRun
+        ? [{product_id:_kCampRun.product_id,
+            capacity_tpd:parseFloat(_kCampRun.rate_tpd)||parseFloat((caps.find(c=>c.product_id===_kCampRun.product_id)||{}).capacity_tpd)||0}]
+        : caps;
+      effCaps.forEach(cap=>{
         const capRate=parseFloat(cap.capacity_tpd)||0;
         const kilnRate=s.status==='rampup'?capRate*(s._rampPct||1):capRate;
         const silo=downClk.find(cs=>getSiloProducts(cs).includes(cap.product_id));
