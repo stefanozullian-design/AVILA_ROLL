@@ -367,6 +367,8 @@ body.sp-hide-chart #sp-chart-card{display:none!important;}
 .sp-mv-btn{background:none;border:1px solid transparent;font-size:10px;padding:0 3px;cursor:pointer;margin-right:5px;border-radius:2px;opacity:.18;vertical-align:middle;line-height:12px;color:var(--blue);font-family:var(--mono);}
 tr:hover .sp-mv-btn{opacity:.6;}
 .sp-mv-btn:hover{opacity:1;border-color:var(--blue);}
+.sp-src-flag{background:rgba(var(--amber-rgb),.12);border:1px solid rgba(var(--amber-rgb),.5);color:var(--amber);font:700 8px/12px var(--mono);padding:0 4px;margin-right:5px;border-radius:2px;cursor:pointer;vertical-align:middle;}
+.sp-src-flag:hover{background:rgba(var(--amber-rgb),.25);}
 .sp-mv-btn.on{opacity:1;border-color:var(--blue);background:rgba(var(--blue-rgb,80,140,255),.12);}
 .sp-row-sel td{background:rgba(var(--blue-rgb),.06)!important;}
 .sp-row-sel td.td-lbl{color:var(--blue)!important;background:rgba(var(--blue-rgb),.1)!important;}
@@ -3822,7 +3824,7 @@ function spRenderTable(skipThead=false){
     const rowAttrs=`onclick="spRowClick('${key}')" style="cursor:pointer"`;
     h+=`<tr class="${cls}" data-sp-key="${key}" data-sp-depth="${depth}" ${rowAttrs}>
       <td class="td-lbl" style="border-right:2px solid var(--border2);padding-left:${indent}px${depth>=2?';font-size:7px':''}">
-        ${toggle}${fbBtn(node.dpElIds,node.name)}${pmRowBtn(node)}${strong?'<strong>':''}${esc(node.name)}${strong?'</strong>':''}
+        ${toggle}${fbBtn(node.dpElIds,node.name)}${pmRowBtn(node)}${srcRowBadge(node)}${strong?'<strong>':''}${esc(node.name)}${strong?'</strong>':''}
       </td>${renderCells(node)}</tr>`;
     if(hasKids&&!col) node.childList.forEach(renderNode);
   };
@@ -6279,6 +6281,83 @@ function pmRowBtn(node){
   return `<button class="sp-mv-btn${hits.size?' on':''}" onclick="event.stopPropagation();pmOpen(${arg})" title="${spEsc(tip)}">${PM_ICON}${hits.size>1?hits.size:''}</button>`;
 }
 
+// ═══ SOURCING CHECK — internal customers picking up farther than the closest source ═══
+// Avila Roll publishes cat.sourcing from Configuration › Locations: road miles from each source to
+// each located internal plant (keyed on the Sold-To = 4-digit SAP plant code), which product families
+// each source shipped recently, and its product-family table. A Sold-To is flagged when, over the
+// last SRC_WEEKS weeks, at least SRC_WEEKS × min_t (Roll's weekly threshold) of a family came from a
+// source more than extra_mi farther than the closest source shipping that family. Distance only —
+// whether the closer source had stock is on the weekly report's sourcing page. The ▲ flag on a
+// Sold-To row and the list in Pickup Moves open a move pre-filled to that closest source.
+const SRC_WEEKS=4;
+function srcAutoFamily(p){ return String(p||'').toUpperCase().replace(/^[A-Z]+_/,'').replace(/\(.*?\)/g,'').trim()||String(p||''); }
+// Same rule as Roll's geoFamKey: product segment → family (table, else the automatic guess) + presentation
+function srcFamKey(name,S){
+  const s=String(name||'').split('/'), prod=s.length>=4?s[2]:(s[0]||''), pres=s.length>=4?s[3]:'';
+  return ((S.fams&&S.fams[prod])||srcAutoFamily(prod))+(pres?' '+pres:'');
+}
+function srcFlags(){
+  const S=RC.cat&&RC.cat.sourcing; if(!S||!S.plants) return [];
+  const rows=DB.real_shipments_daily||[], last=spLastReal();
+  const memo=[RC.cat.publishedAt,rows.length,last].join('|');
+  if(SP._srcMemo&&SP._srcMemo.k===memo) return SP._srcMemo.v;
+  const d=new Date(last+'T12:00:00'); d.setDate(d.getDate()-(7*SRC_WEEKS-1)); const from=_fltD(d);
+  const g=new Map();
+  rows.forEach(r=>{ if(r.date<from||r.date>last) return;
+    const so=spSoldToKey(r), pm=S.plants[so]; if(!pm||pm[r.origin]==null) return;
+    const fk=srcFamKey(r.product,S), key=so+'|'+fk, t=parseFloat(r.volume)||0;
+    let x=g.get(key); if(!x){ x={so,name:spSoldToName(r),fk,by:{},prod:{}}; g.set(key,x); }
+    x.by[r.origin]=(x.by[r.origin]||0)+t; const pp=x.prod[r.origin]=x.prod[r.origin]||{}; pp[r.product]=(pp[r.product]||0)+t; });
+  const out=[], minT=(+S.min_t||0)*SRC_WEEKS, ext=+S.extra_mi||0;
+  const ch=n=>String(n||'').split('/').map(s=>s.trim()).filter(Boolean).pop()||'';
+  g.forEach(x=>{
+    const pm=S.plants[x.so], c=Object.keys(pm).filter(a=>(S.stocks[a]||[]).includes(x.fk)).sort((a,b)=>pm[a]-pm[b]);
+    if(!c.length) return; const best=c[0];
+    Object.entries(x.by).forEach(([o,t])=>{
+      const extra=pm[o]-pm[best]; if(extra<=ext||t<minT) return;
+      const topProd=Object.entries(x.prod[o]).sort((a,b)=>b[1]-a[1])[0][0];
+      const fromDp=(spRowInfo({product:topProd})||{}).dp||null, fch=ch(fromDp&&fromDp.name);
+      const toDp=(RC.cat.dps||[]).filter(dp=>String(dp.name||'').split('/')[0].trim()===best&&srcFamKey(dp.name,S)===x.fk)
+        .sort((a,b)=>(ch(a.name)===fch?0:1)-(ch(b.name)===fch?0:1))[0]||null;
+      out.push({so:x.so,name:x.name,fk:x.fk,t:Math.round(t),from:o,fromMi:pm[o],to:best,toMi:pm[best],extra,
+        fromDp:fromDp?fromDp.element_id:null,toDp:toDp?toDp.element_id:null});
+    }); });
+  out.sort((a,b)=>b.t*b.extra-a.t*a.extra);
+  out.forEach((f,i)=>f.i=i);
+  SP._srcMemo={k:memo,v:out}; return out;
+}
+function srcTip(f){ return `${f.fk}: ${f.t.toLocaleString()} t from ${f.from} (${f.fromMi} mi) in the last ${SRC_WEEKS} weeks — ${f.to} is ${f.extra} mi closer (${f.toMi} mi)`; }
+// ▲ flag on a Sold-To row (the row itself, not the rows below it)
+function srcRowBadge(node){
+  if(!node||!node.path||!node.path.length) return '';
+  const p=node.path[node.path.length-1]; if(p.dim!=='soldTo') return '';
+  const fl=srcFlags().filter(f=>f.so===String(p.value)); if(!fl.length) return '';
+  const tip=fl.map(srcTip).join('\n')+'\nDistance only — the weekly report says whether the closer source had stock.\nClick to set up a pickup move to the closest source.';
+  return `<button class="sp-src-flag" onclick="event.stopPropagation();srcSetUp(${fl[0].i})" title="${spEsc(tip)}">▲ ${spEsc(fl[0].to)}${fl.length>1?' +'+(fl.length-1):''}</button>`;
+}
+function srcSetUp(i){
+  const f=srcFlags()[i]; if(!f) return;
+  pmOpen({soldTo:f.so, from:f.fromDp, to:f.toDp, reason:`Closest source ${f.to} — ${f.extra} mi closer than ${f.from}`});
+  if(!f.toDp) statMsg(`No ${f.fk} demand point at ${f.to} in this Roll scenario — pick the destination by hand`,'var(--amber)');
+}
+// The list at the top of the Pickup Moves window
+function srcModalSec(){
+  const S=RC.cat&&RC.cat.sourcing;
+  const head=`<div style="font-weight:700;color:var(--amber);margin-bottom:4px">▲ Internal plants picking up farther than the closest source <span style="color:var(--text-dim);font-weight:400">· last ${SRC_WEEKS} weeks</span></div>`;
+  if(!S) return `<div style="color:var(--text-dim);margin-bottom:12px">${head}No location data from Roll yet — open this scenario in Avila Roll (Configuration › Locations) and save once.</div>`;
+  const fl=srcFlags();
+  if(!fl.length) return `<div style="color:var(--text-dim);margin-bottom:12px">${head}None — every internal plant picks up at its closest source (±${S.extra_mi} mi).</div>`;
+  const fmt=v=>Math.round(v).toLocaleString();
+  return `<div style="margin-bottom:12px">${head}<table style="width:100%;border-collapse:collapse">
+    <tbody>${fl.map(f=>`<tr style="border-bottom:1px solid var(--border)">
+      <td style="padding:4px 7px"><b>${spEsc(f.name||f.so)}</b> <span style="color:var(--text-dim)">${spEsc(f.so)} · ${spEsc(f.fk)}</span></td>
+      <td style="padding:4px 7px;text-align:right;white-space:nowrap">${fmt(f.t)} t</td>
+      <td style="padding:4px 7px;white-space:nowrap"><span style="color:var(--green)">${spEsc(f.from)} ${f.fromMi} mi</span> → <span style="color:var(--amber)">${spEsc(f.to)} ${f.toMi} mi</span></td>
+      <td style="padding:4px 7px;text-align:right;white-space:nowrap"><b>+${f.extra} mi</b></td>
+      <td style="padding:4px 7px;text-align:right"><button class="tb-btn sec" style="padding:2px 7px" onclick="srcSetUp(${f.i})">Set up move</button></td></tr>`).join('')}</tbody></table>
+    <div style="color:var(--text-dim);font-size:8px;margin-top:3px">Distance only (road miles from Roll's Locations, estimated unless entered) — check the weekly report for whether the closer source had stock.</div></div>`;
+}
+
 // ── Manager ──
 function pmOpen(seed, editId){
   if(!RC.cat){ statMsg('Pick the Avila Roll scenario at the top first — moves need its demand points','var(--amber)'); return; }
@@ -6287,7 +6366,7 @@ function pmOpen(seed, editId){
   const today=spLastReal();
   const addD=(ds,n)=>{ const d=new Date(ds+'T12:00:00'); d.setDate(d.getDate()+n); return _fltD(d); };
   SP._mvForm = ed ? {editId:ed.id, sold_to:String(ed.sold_to), ship_to_name:ed.ship_to_name||'', from:ed.from_element_id, to:ed.to_element_id, pct:ed.pct, start:ed.start_date, end:ed.end_date, reason:ed.reason||''}
-    : {editId:null, sold_to:seed?.soldTo!=null?String(seed.soldTo):'', ship_to_name:seed?.shipTo||'', from:seed?.from||'', to:'', pct:100, start:addD(today,1), end:addD(today,42), reason:''};
+    : {editId:null, sold_to:seed?.soldTo!=null?String(seed.soldTo):'', ship_to_name:seed?.shipTo||'', from:seed?.from||'', to:seed?.to||'', pct:100, start:addD(today,1), end:addD(today,42), reason:seed?.reason||''};
   pmRender();
 }
 function pmSet(k,v){ const F=SP._mvForm; if(!F) return; F[k]=v;
@@ -6340,6 +6419,7 @@ function pmRender(){
     <div class="modal-hdr"><span class="modal-title">${PM_ICON} Pickup Moves</span><span class="modal-close" onclick="closeModal()">✕</span></div>
     <div class="modal-body" style="font-family:var(--mono);font-size:9px;max-height:70vh;overflow:auto">
       <div style="color:var(--text-dim);margin-bottom:10px;line-height:1.5">Send a customer to pick up at <b>another origin</b> for a while. Each day, the customer's own forecast on the <b>from</b> demand point moves to the <b>to</b> demand point (its material is the to point's product). The Sales forecast stays as it is; <b>↑ Push Forecast to Roll</b> sends every move as a demand swap, shown in Roll as DEMAND MOVED OUT / IN. Days with actuals are never moved.</div>
+      ${F.editId?'':srcModalSec()}
       <table style="width:100%;border-collapse:collapse;margin-bottom:12px">
         <thead><tr style="color:var(--text-dim);font-size:8px;text-transform:uppercase;letter-spacing:1px;border-bottom:1px solid var(--border2)">
           <th style="text-align:left;padding:5px 7px">Customer</th><th style="text-align:left;padding:5px 7px">From</th><th style="text-align:left;padding:5px 7px">To</th><th style="text-align:left;padding:5px 7px">Dates</th><th style="text-align:right;padding:5px 7px">Moved (forecast)</th><th></th></tr></thead>

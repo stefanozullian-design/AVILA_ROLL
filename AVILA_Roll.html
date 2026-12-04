@@ -2940,6 +2940,7 @@ function _rollPublishCatalog(){
       famOf:PRODUCT_FAMILY_OF, famLabels:PRODUCT_FAMILY_LABELS, catLabels:SUP_CAT_LABELS,
       facilities:DB.facilities.map(f=>({id:f.id,name:f.name,type:f.type||'plant',sub_region_id:f.sub_region_id||null})),
       sub_regions:(DB.sub_regions||[]).map(x=>({id:x.id,name:x.name})),
+      sourcing:(typeof geoCatalogBlock==='function')?(()=>{ try{ return geoCatalogBlock(); }catch(e){ console.warn('sourcing catalog',e); return null; } })():null,
       sales_moves:(DB.demand_substitutions||[]).filter(x=>x.source==='sales'&&x.sales_move_id).map(x=>({id:x.sales_move_id,sig:x.sales_sig||'',label:String(x.notes||'').replace(/^Sales: /,'')})),
       nwd:(DB.non_working_days||[]).filter(n=>n&&n.date).map(n=>({date:n.date,reason:n.reason||''})),
       products:(DB.products||[]).map(p=>({id:p.id,name:p.name,category:p.category||'',facility_id:p.facility_id||null})),
@@ -38842,6 +38843,41 @@ function geoSourcingCheck(dateStr,overrides){
     unlocated:Object.values(unlocated).sort((a,b)=>b.t-a.t),unknownSrc,settings:st,
     sources:srcs.map(s=>({abbr:s.abbr,lat:s.lat,lon:s.lon,name:s.name})),
     sites:Object.values(sites).filter(j=>Object.values(groups).some(g=>g.code===j.code)).map(j=>({code:j.code,name:j.name,lat:j.lat,lon:j.lon}))};
+}
+
+// ── For the Sales page (published with the scenario catalog, see _rollPublishCatalog) ──
+// Road miles from every active source to every located internal plant (Sold-To) that received
+// shipments in the last 90 days, which product families each source shipped within the stock
+// lookback, and the family table. Sales Detail flags internal customers with it and pre-fills a
+// pickup move to the closest source. Kept small: the catalog lives in localStorage.
+let _geoCatMemo=null;
+function geoCatalogBlock(){
+  const ships=DB.real_shipments_daily||[]; if(!ships.length) return null;
+  geoEnsure();
+  const st=geoSettings(), last=ships.reduce((m,r)=>r.date>m?r.date:m,'');
+  const memo=JSON.stringify([ships.length,last,DB.geo_sources,st,DB.sourcing_families,DB.distance_overrides,
+    DB.geo_jobsites.length,DB.geo_jobsites.reduce((a,j)=>a+(+j.lat||0)+(+j.lon||0)+(j.active===false?1:0),0),
+    (typeof XLMAP!=='undefined'&&XLMAP)?XLMAP.class_rules:null]);
+  if(_geoCatMemo&&_geoCatMemo.k===memo) return _geoCatMemo.v;
+  const since=_addDays(last,-89), stockFrom=_addDays(last,-(st.lookback_days||28)+1);
+  const srcs=DB.geo_sources.filter(s=>s.active!==false&&_geoHasXY(s)).map(s=>({...s,lat:+s.lat,lon:+s.lon}));
+  const srcCodes=new Set(DB.geo_sources.map(s=>String(s.code)));
+  const sites=Object.fromEntries(DB.geo_jobsites.filter(j=>j.active!==false&&_geoHasXY(j)).map(j=>[String(j.code),{...j,lat:+j.lat,lon:+j.lon}]));
+  const plants={}, stocks={}, isInt={};
+  ships.forEach(r=>{
+    if(r.date>=stockFrom) (stocks[r.origin]=stocks[r.origin]||new Set()).add(geoFamKey(r.product));
+    if(r.date<since) return;
+    const k=geoPlantCode(r); if(plants[k]||!sites[k]||srcCodes.has(k)) return;
+    if(isInt[k]===undefined) isInt[k]=geoIsInternal(r);
+    if(isInt[k]) plants[k]=Object.fromEntries(srcs.map(s=>[s.abbr,geoMiles(s,sites[k]).mi]));
+  });
+  const v={asof:last,extra_mi:st.extra_mi,min_t:st.min_t,
+    sources:srcs.map(s=>s.abbr),
+    stocks:Object.fromEntries(Object.entries(stocks).filter(([a])=>srcs.some(s=>s.abbr===a)).map(([a,set])=>[a,[...set].sort()])),
+    fams:Object.fromEntries((DB.sourcing_families||[]).filter(f=>String(f.family||'').trim()).map(f=>[f.product,f.family.trim().toUpperCase()])),
+    plants};
+  _geoCatMemo={k:memo,v};
+  return v;
 }
 
 // ── Map (shared by the Locations tab and the weekly report) ────────────
