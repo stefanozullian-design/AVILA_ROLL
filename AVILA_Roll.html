@@ -1337,6 +1337,7 @@ select.fi{appearance:none;cursor:pointer;background-image:url("data:image/svg+xm
 #cfgpanel-view .modal-footer{border-top:1px solid var(--border);padding:12px 16px;display:flex;gap:8px;justify-content:flex-end;flex-shrink:0;}
 #cfgpanel-view #cfg-panel-demandmap{flex:1;max-height:none!important;}
 #cfgpanel-view #cfg-panel-plan{flex:1;max-height:none!important;}
+#cfgpanel-view #cfg-panel-geo{flex:1;max-height:none!important;}
 /* Simulation Rules — rulebook by area + your rules */
 #cfg-panel-rules{display:flex;flex-direction:column;max-height:72vh;}
 #cfgpanel-view #cfg-panel-rules{flex:1;max-height:none;min-height:0;}
@@ -3169,6 +3170,15 @@ const DB = {
   // demand point, so two demand points of the same material can differ.
   demand_substitutions: [], // { id, from_element_id (demand point), to_product_id, mode:'percent'|'tonnage', amount, start_date, end_date, notes }
 
+  // Locations (Configuration › Locations) — where shipping sources and internal plants are,
+  // for the Network Sourcing Check page of the weekly report. Seeded from the geocoded plant
+  // list on first use (see LOCATIONS & NETWORK SOURCING CHECK near the end of the file).
+  geo_sources:        [], // { abbr (shipment origin), code, name, lat, lon, active }
+  geo_jobsites:       [], // { code (4-digit SAP plant = internal Ship-To), name, city, lat, lon, precision, active }
+  sourcing_families:  [], // { product (e.g. BRS_IL(12)), family (e.g. IL) } — products that can replace each other
+  distance_overrides: [], // { abbr, code, miles } — real road miles where the estimate is wrong
+  sourcing_settings:  [], // [{ id:'default', road_factor, min_t, extra_mi, classes, lookback_days }]
+
   // Simulation rules — natural language rules interpreted by Claude, stored as structured constraints
   simulation_rules: [], // { id, name, facility_ids[], element_ids[], natural_text, structured:{type,params}, date_from, date_to, status:'active'|'disabled'|'conflicted', conflict_ids:[], created_at }
 
@@ -4846,6 +4856,9 @@ function _slDropForSilos(ids){
 // links of the scenario open before it (the loaders only replace tables the file carries). Keyed
 // on silo_links alone — a compact cache can lack only the daily actuals, and must not wipe them.
 function _slResetIfAbsent(savedDB){
+  // Locations follow the same rule: a file without them goes back to the seeded list
+  if(savedDB&&savedDB.geo_sources===undefined)
+    ['geo_sources','geo_jobsites','sourcing_families','distance_overrides','sourcing_settings'].forEach(k=>{ DB[k]=[]; });
   if(!savedDB||savedDB.silo_links!==undefined) return;
   ['silo_links','silo_transfer_plans','real_silo_transfers_daily'].forEach(k=>{ DB[k]=[]; });
 }
@@ -26653,6 +26666,7 @@ function simCfgHTML(){
     <button style="${tabSty(false)}" id="cfg-tab-datasources" onclick="_cfgTab('datasources')">Data Sources</button>
     <button style="${tabSty(false)}" id="cfg-tab-demandmap" onclick="_cfgTab('demandmap')">Demand Mapping</button>
     <button style="${tabSty(false)}" id="cfg-tab-plan" onclick="_cfgTab('plan')">Budget Planning</button>
+    <button style="${tabSty(false)}" id="cfg-tab-geo" onclick="_cfgTab('geo')">Locations</button>
     <button style="${tabSty(false)}" id="cfg-tab-ai" onclick="_cfgTab('ai')">AI Agent</button>
   </div>
 
@@ -26726,6 +26740,9 @@ function simCfgHTML(){
     ${planPanelHTML()}
   </div>
 
+ <!-- LOCATIONS PANEL (rendered when opened — see geoRender) -->
+  <div id="cfg-panel-geo" style="display:none;max-height:480px;overflow-y:auto"></div>
+
   <!-- AI AGENT PANEL -->
   <div id="cfg-panel-ai" style="display:none;max-height:480px;overflow-y:auto">
     ${aiCfgPanelHTML()}
@@ -26748,6 +26765,8 @@ function _cfgTab(tab){
   if(tab==='demandmap'&&typeof _xlSaveRules==='function') _xlSaveRules(false,'open');
   document.getElementById('cfg-panel-plan').style.display=tab==='plan'?'':'none';
   if(tab==='plan') planRender();
+  document.getElementById('cfg-panel-geo').style.display=tab==='geo'?'':'none';
+  if(tab==='geo') geoRender();
   document.getElementById('cfg-panel-ai').style.display=tab==='ai'?'':'none';
   const tabStyActive=`padding:7px 16px;font-family:var(--mono);font-size:10px;cursor:pointer;border:none;background:transparent;border-bottom:2px solid var(--green);color:var(--green);letter-spacing:.5px;text-transform:uppercase`;
   const tabStyInactive=`padding:7px 16px;font-family:var(--mono);font-size:10px;cursor:pointer;border:none;background:transparent;border-bottom:2px solid transparent;color:var(--text-dim);letter-spacing:.5px;text-transform:uppercase`;
@@ -26756,6 +26775,7 @@ function _cfgTab(tab){
   document.getElementById('cfg-tab-datasources').style.cssText=tab==='datasources'?tabStyActive:tabStyInactive;
   document.getElementById('cfg-tab-demandmap').style.cssText=tab==='demandmap'?tabStyActive:tabStyInactive;
   document.getElementById('cfg-tab-plan').style.cssText=tab==='plan'?tabStyActive:tabStyInactive;
+  document.getElementById('cfg-tab-geo').style.cssText=tab==='geo'?tabStyActive:tabStyInactive;
   document.getElementById('cfg-tab-ai').style.cssText=tab==='ai'?tabStyActive:tabStyInactive;
 }
 
@@ -32033,7 +32053,8 @@ function switchTopSection(section){
       {label:'Simulation Rules',view:'cfgpanel',tab:'rules'},
       {label:'Data Sources',view:'cfgpanel',tab:'datasources'},
       {label:'Demand Mapping',view:'cfgpanel',tab:'demandmap'},
-      {label:'Budget Planning',view:'cfgpanel',tab:'plan'}
+      {label:'Budget Planning',view:'cfgpanel',tab:'plan'},
+      {label:'Locations',view:'cfgpanel',tab:'geo'}
     ]
   };
   const items=tabs[section]||[];
@@ -34455,6 +34476,11 @@ const _MG_KEYS = {
   real_rail_daily:       r=>['rr', r.date, r.facility_id, r.product_id, r.type, r.dispatch_id??'', r.dest_facility_id??''].join('|'),
   real_shipping_daily:   r=>['rsh', r.date, r.facility_id, r.product_id].join('|'),
   real_unloading_daily:  r=>['ru', r.date, r.facility_id, r.berth_id, r.product_id, r.mode].join('|'),
+  geo_sources:           r=>['gs', r.abbr].join('|'),
+  geo_jobsites:          r=>['gj', r.code].join('|'),
+  sourcing_families:     r=>['sf', r.product].join('|'),
+  distance_overrides:    r=>['do', r.abbr, r.code].join('|'),
+  sourcing_settings:     r=>['ss', r.id].join('|'),
 };
 function _mgStr(x){ return JSON.stringify(x===undefined?null:x); }
 function _mgRowKey(table, row){
@@ -36122,6 +36148,7 @@ const AC_TABLE_FUNC={
   demand_values:'demand', monthly_demand:'demand', demand_forecasts:'demand', demand_substitutions:'demand', forecast_commitments:'demand',
   plan_settings:'demand', plan_versions:'demand', plan_lines:'demand', alloc_keys:'demand', norm_rules:'demand', plan_demand:'demand', plan_imports:'demand', plan_yields:'demand',
   real_inventory_daily:'inventory', actual_inventory:'inventory',
+  geo_sources:'topology', geo_jobsites:'topology', sourcing_families:'topology', distance_overrides:'topology', sourcing_settings:'topology',
   production_campaigns:'production', production_schedule:'production', mill_policies:'production', mill_product_focus:'production',
   element_maintenance_events:'production', non_working_days:'production',
   real_production_daily:'real', real_shipments_daily:'real', real_shipments_meta:'real', real_transfers_daily:'real', real_transfers_file_daily:'real', real_transfers_file_meta:'real',
@@ -38456,7 +38483,8 @@ const _CL_TABLE_LABEL={elements:'topology items', connections:'connections', fac
   demand_values:'demand values', production_campaigns:'production campaigns', vessel_calls:'vessel calls', vessel_campaigns:'vessel campaigns', vessel_sof:'SOF statements',
   rail_movements:'rail movements', rail_loading_plan:'rail loading plan', silo_links:'silo links', silo_transfer_plans:'silo transfers', topo_labels:'canvas labels',
   mill_policies:'mill policies', element_maintenance_events:'maintenance events', demand_substitutions:'demand swaps',
-  plan_versions:'budget versions', plan_lines:'budget lines', alloc_keys:'allocation keys', norm_rules:'normalisation rules', plan_demand:'budget demand', plan_imports:'budget imports', plan_yields:'budget yields', plan_settings:'budget settings', [CL_CFG]:'settings'};
+  plan_versions:'budget versions', plan_lines:'budget lines', alloc_keys:'allocation keys', norm_rules:'normalisation rules', plan_demand:'budget demand', plan_imports:'budget imports', plan_yields:'budget yields', plan_settings:'budget settings',
+  geo_sources:'source locations', geo_jobsites:'plant locations', sourcing_families:'product families', distance_overrides:'road-mile overrides', sourcing_settings:'sourcing settings', [CL_CFG]:'settings'};
 function _clSummary(n){
   return Object.entries(n||{}).map(([t,[a,m,d]])=>{
     const parts=[]; if(a) parts.push('+'+a); if(m) parts.push('~'+m); if(d) parts.push('−'+d);
@@ -38641,6 +38669,399 @@ async function scInit(){
     if(ok) return;
   }
   scOpenStartup(false);                                          // ask which scenario
+}
+
+const GEO_SEED_SOURCES=[{"abbr":"BRS","code":"4802","name":"CEM - Brooksville South Plant","lat":28.5799,"lon":-82.4301,"active":true},{"abbr":"JAX","code":"4805","name":"CEM - Jacksonville Terminal","lat":30.3202,"lon":-81.7558,"active":true},{"abbr":"MIA","code":"4808","name":"CEM - Miami Plant","lat":25.8037,"lon":-80.4048,"active":true},{"abbr":"PEV","code":"4809","name":"CEM - Port Everglades Terminal","lat":26.089,"lon":-80.1244,"active":true},{"abbr":"WPB","code":"4810","name":"CEM - WPB Riviera Terminal","lat":26.7718,"lon":-80.055,"active":true},{"abbr":"ORL","code":"4922","name":"CEM - Orlando Terminal","lat":28.6145,"lon":-81.4258,"active":true},{"abbr":"SUT","code":"4930","name":"CEM - Sutton Tampa Terminal","lat":27.9064,"lon":-82.4227,"active":true},{"abbr":"TITAN S","code":"9026","name":"CEM - Titan Miami Trading","lat":25.8854,"lon":-80.3833,"active":false},{"abbr":"TITAN N","code":"9084","name":"CEM - Titan America Tampa Trad","lat":27.9134,"lon":-82.4373,"active":false}];
+const GEO_SEED_SITES=[["1030","Spring Hill County Line Rd RM","Spring Hill",28.4337,-82.5108,"S"],["1033","Land O'Lakes Ehren Cut Off RM","Land O Lakes",28.3095,-82.4228,"S"],["1034","Crystal River Readymix","Inglis",29.014,-82.6833,"G"],["1035","Parrish RM","Parrish",27.5874,-82.4234,"A"],["1036","Tampa Berth 150 Readymix","Tampa",27.9262,-82.4221,"S"],["1037","Odessa RM","Odessa",28.1943,-82.6209,"S"],["1038","Portable #1 - Orlando RM","Ocala",29.1306,-82.1184,"A"],["1039","Tampa Recker  RM Portable #2","Auburndale",28.0513,-81.8073,"S"],["1040","TCPB Readymix Portable #3","Port Saint Lucie",27.3343,-80.3882,"A"],["1041","Logistics Parkway Portable","Winter Haven",28.0378,-81.7762,"A"],["1047","RM Purchased Concrete - TPV","Okeechobee",27.2526,-80.836,"S"],["1048","Jacksonville Portable RM #2","Jacksonville",30.4455,-81.6223,"S"],["1049","Midtown Miami","Miami",25.7966,-80.2224,"S"],["1050","Princeton FL Readymix","Homestead",25.5454,-80.4048,"S"],["1051","South Dade (Miami FL) Readymix","Miami",25.6807,-80.4796,"S"],["1052","South Miami (Miami FL)Readymix","Miami",25.7292,-80.3109,"S"],["1053","Sweetwater (Miami FL) Readymix","Miami",25.8037,-80.4048,"A"],["1055","Downtown (Miami FL) Readymix","Miami",25.7906,-80.1947,"S"],["1057","North Miami Readymix","North Miami",25.9105,-80.1591,"S"],["1058","Pennsuco (Miami FL) Readymix","Medley",25.8935,-80.3879,"S"],["1059","CX1 FP North","Fort Pierce",27.3746,-80.3855,"S"],["1060","CX1 FP South","West Palm Beach",26.8009,-80.0746,"S"],["1061","CX1 Brevard North","Titusville",28.6153,-80.8112,"S"],["1062","Kennedy Treasure Coast","Malabar",27.9536,-80.5392,"S"],["1063","CX1 Miami Mobile Mix","Homestead",25.5454,-80.4048,"A"],["1064","CX1 Dade East","North Miami",25.9105,-80.1591,"S"],["1065","Pembroke Pines FL Readymix","Pembroke Pines",26.0078,-80.3786,"S"],["1068","South FT. Lauderdale FL RM","Fort Lauderdale",26.0835,-80.1388,"S"],["1069","Sunrise (FT. Lauderdale FL) RM","Fort Lauderdale",26.1381,-80.1385,"S"],["1070","Oakland Park FL (N.Ft.Laud)RM","Fort Lauderdale",26.1831,-80.1549,"S"],["1071","Pompano Beach FL (N.Pompano)RM","Pompano Beach",26.2603,-80.1383,"S"],["1072","West Boca (Boca Raton FL) RM","Boca Raton",26.3619,-80.0872,"A"],["1073","Kennedy Miami Readymix","Medley",25.8935,-80.3879,"S"],["1074","Palm Beach Internal Haulers","Jupiter",26.9264,-80.1437,"S"],["1075","Miami Internal Haulers","Pompano Beach",26.2603,-80.1383,"S"],["1076","Bay Crete Readymix","Temple Terrace",28.0591,-82.3749,"S"],["1077","Southwest Internal Haulers","Sarasota",27.2747,-82.481,"S"],["1078","Glades Concrete Readymix","Naples",26.2945,-81.7944,"S"],["1081","Delray Beach FL Readymix","Delray Beach",26.4613,-80.0919,"S"],["1082","Lake Worth FL Readymix","Lake Worth Beach",26.6242,-80.0698,"S"],["1083","Belle Glade FL Readymix","Belle Glade",26.6825,-80.6841,"S"],["1084","State Rd 80 (WPB FL) RM","West Palm Beach",26.6803,-80.1927,"S"],["1085","Riviera Beach FL (Warehouse)BM","Riviera Beach",26.7676,-80.0815,"S"],["1086","West Palm Beach FL Readymix","West Palm Beach",26.7199,-80.0564,"S"],["1087","Indiantown FL Readymix","Indiantown",27.0298,-80.4841,"A"],["1088","Lake Park FL Readymix","West Palm Beach",26.8009,-80.0746,"S"],["1089","Jupiter FL Readymix","Jupiter",26.9248,-80.1443,"A"],["1090","Stuart FL Readymix","Stuart",27.1107,-80.2643,"A"],["1091","East FT. Pierce FL Readymix","Fort Pierce",27.443,-80.3249,"S"],["1092","West FT. Pierce FL Readymix","Fort Pierce",27.3746,-80.3855,"S"],["1095","North Vero R/M","Vero Beach",27.6898,-80.4173,"S"],["1097","Readymix - Weems Road","Tallahassee",30.4555,-84.2225,"S"],["1106","Lake Wales SR 60 RM","Lake Wales",27.9014,-81.5062,"S"],["1107","Tampa Internal Haulers","Lakeland",27.9729,-81.9896,"S"],["1108","CX1 Treasure Coast Mobile Mix","Palm Bay",28.0563,-80.5898,"S"],["1111","Melbourne FL Readymix","Melbourne",28.1478,-80.6386,"S"],["1112","Cocoa FL Readymix","Cocoa",28.4075,-80.7634,"S"],["1114","Titusville FL Readymix","Titusville",28.6153,-80.8112,"S"],["1115","New Smyrna Beach FL Readymix","New Smyrna Beach",29.0182,-80.9236,"S"],["1116","Daytona Beach FL Readymix","South Daytona",29.1569,-80.9946,"S"],["1117","Ormond Beach FL Readymix","Ormond Beach",29.2821,-81.0641,"S"],["1119","Bunnell FL Readymix North","Bunnell",29.5106,-81.2738,"S"],["1120","Regency Park Readymix","Orlando",28.403,-81.3827,"S"],["1121","Davenport FL Readymix","Davenport",28.1863,-81.5903,"S"],["1122","West Orange FL Readymix","Winter Garden",28.385,-81.6407,"S"],["1123","Clermont FL Readymix","Clermont",28.525,-81.6918,"S"],["1124","Wildwood FL Readymix","Wildwood",28.8984,-82.0357,"S"],["1125","St. Cloud Readymix","Saint Cloud",28.2399,-81.256,"S"],["1127","Kennedy Orlando Readymix","Orlando",28.6015,-81.2164,"S"],["1128","East Orlando (Orlando FL) RM","Orlando",28.4628,-81.2739,"S"],["1129","Orlando (Orlando FL) Readymix","Orlando",28.5166,-81.3835,"S"],["1130","Orlando Atlanta Ave R/M","Orlando",28.5253,-81.3832,"S"],["1131","Winter Park FL Readymix","Winter Park",28.6034,-81.2991,"S"],["1132","Lockhart (Orlando FL) Readymix","Orlando",28.6145,-81.4258,"S"],["1133","Sanford FL Readymix","Sanford",28.7866,-81.291,"S"],["1134","DeLand FL Readymix","Deland",29.0336,-81.3201,"S"],["1135","Bushnell FL (Kennedy) Readymix","Bushnell",28.6501,-82.0727,"S"],["1136","Okahumpka FL (Leesburg) RM","Okahumpka",28.7283,-81.8964,"S"],["1138","Ocala FL Readymix","Ocala",29.1614,-82.1548,"A"],["1139","Gainesville North RM","Gainesville",29.7033,-82.3323,"S"],["1140","Palmetto FL Readymix","Palmetto",27.5194,-82.57,"S"],["1142","Zephyrhills Copeland Dr RM","Zephyrhills",28.2132,-82.1676,"S"],["1144","Plant City Hwy 92 RM","Plant City",28.0213,-82.0908,"S"],["1145","Lakeland Maine Ave RM","Lakeland",28.0442,-81.9225,"A"],["1148","Brooksville Cobb Rd RM","Brooksville",28.5759,-82.4209,"S"],["1150","Baymeadows (Jacksonville FL)RM","Jacksonville",30.2367,-81.5948,"S"],["1151","Marietta (Jacksonville FL) RM","Jacksonville",30.3201,-81.7622,"S"],["1152","Orange Park (Jacksonville) RM","Jacksonville",30.1932,-81.7112,"S"],["1153","Eastport (Jacksonville FL) RM","Jacksonville",30.4455,-81.6223,"S"],["1154","Jacksonville Internal Haulers","Jacksonville",30.2367,-81.5948,"S"],["1155","Ocala West R/M","Ocala",29.166,-82.2187,"S"],["1156","St. Augustine, FL Readymix","Saint Augustine",30.0085,-81.3921,"S"],["1158","Jacksonville Portable RM","Jacksonville",30.4455,-81.6223,"A"],["1159","Jacksonville Brick-St. August.","Saint Augustine",30.0085,-81.3921,"S"],["1160","South Jacksonville - R/M,B/M","Jacksonville",30.1406,-81.5258,"S"],["1161","Doctors Inlet R/M","Middleburg",30.0973,-81.7658,"G"],["1162","Navarre Readymix","Navarre",30.4536,-86.8668,"S"],["1171","Zephyrhills FL Ready","Zephyrhills",28.2893,-82.1835,"A"],["1172","Hudson NY Ave RM","Hudson",28.3752,-82.6735,"S"],["1173","Lecanto FL Readymix","Lecanto",28.8167,-82.4876,"S"],["1175","Sweetwater (Miami FL) Block","Miami",25.8037,-80.4048,"A"],["1176","Pennsuco (Miami FL) Block","Medley",25.8935,-80.3879,"S"],["1178","Block - Pompano Block","Pompano Beach",26.2603,-80.1383,"S"],["1179","Riviera Beach FL Block (#2)","Riviera Beach",26.7676,-80.0815,"S"],["1180","Delray Beach FL Block","Delray Beach",26.4613,-80.0919,"S"],["1181","Belle Glade FL Block","Belle Glade",26.6825,-80.6841,"S"],["1182","Riviera Beach FL Block","Riviera Beach",26.7676,-80.0815,"S"],["1183","Ft. Pierce FL (West) Block","Fort Pierce",27.3746,-80.3855,"S"],["1184","Hudson Building Materials","Hudson",28.4027,-82.6572,"S"],["1188","Bushnell Block","Bushnell",28.6501,-82.0727,"S"],["1189","Bushnell Block #2","Bushnell",28.6501,-82.0727,"S"],["1190","Cocoa FL Block","Cocoa",28.4075,-80.7634,"S"],["1191","South Daytona FL (Daytona) BLK","South Daytona",29.1569,-80.9946,"S"],["1192","Davenport-Block Manufactur(#2)","Davenport",28.1863,-81.5903,"S"],["1193","Davenport -Block Manufacturing","Davenport",28.1863,-81.5903,"S"],["1194","Leesburg FL Block","Okahumpka",28.7283,-81.8964,"S"],["1196","Winter Park FL Block","Winter Park",28.6034,-81.2991,"S"],["1197","Sanford FL Block","Sanford",28.7866,-81.291,"S"],["1200","Palmetto FL Block","Palmetto",27.5194,-82.57,"S"],["1202","Bunnell FL Block","Bunnell",29.5106,-81.2738,"S"],["1204","South Jacksonville - Block Man","Jacksonville",30.1406,-81.5258,"S"],["1206","Ehren Cutoff Block Mfg","Land O Lakes",28.3095,-82.4228,"S"],["1207","Zephyrhills Copeland Dr Block","Zephyrhills",28.2132,-82.1676,"S"],["1209","Ft. Pierce FL (West) Block(#2)","Fort Pierce",27.3746,-80.3855,"S"],["1210","Spring Hill Block #1","Spring Hill",28.4337,-82.5108,"S"],["1211","Spring Hill Block #2","Spring Hill",28.4337,-82.5108,"S"],["1245","FL Aggregates Internal Trading","West Palm Beach",26.6958,-80.0721,"S"],["1246","Aggregate - Palmetto Terminal","Palmetto",27.5264,-82.5441,"S"],["1248","Aggregate-Big Bend Terminal","Gibsonton",27.8035,-82.3796,"S"],["1249","Aggregate-ST Augustine Term","Saint Augustine",29.8719,-81.3347,"S"],["1250","Aggregate-Ocala Terminal","Ocala",29.1681,-82.1418,"S"],["1252","Aggregate-Lakeland Terminal","Lakeland",28.0315,-82.0151,"S"],["1284","Gypsum Supply - Melbourne","Melbourne",28.1478,-80.6386,"S"],["1293","Aggregate-Belleview Emerald Te","Ocala",29.0796,-81.9913,"S"],["1294","Aggregate-Oneco Sarasota Termi","Bradenton",27.4468,-82.5419,"S"],["1295","Aggregate-Granite Wildwood Ter","Wildwood",28.8984,-82.0353,"A"],["1296","Aggregate-Transcor Tampa Termi","Tampa",27.9622,-82.3956,"S"],["1297","Aggregate - Granite MMM Tampa","Tampa",27.919,-82.4404,"S"],["1301","Aggregate - Granite Debary Ter","Debary",28.8639,-81.3267,"S"],["1302","Aggregate - Immokalee Sand OH","Immokalee",26.5069,-81.5181,"S"],["1303","Aggregate - Glades Terminal","Fort Pierce",27.3898,-80.3755,"S"],["1304","Aggregate - Granite Auburndale","Winter Haven",28.0378,-81.7762,"S"],["1305","Aggregate - 4 Corners SandMine","Clermont",28.3755,-81.761,"A"],["1306","Aggregate - Hastings Distribut","Hastings",29.6574,-81.3071,"S"],["1307","Aggregate-Tampa Berth 150","Tampa",27.9262,-82.4221,"S"],["1308","Aggregate-Granite Pompano","Pompano Beach",26.253,-80.1392,"A"],["1309","Aggregate-W Ft Pierce Granite","Fort Pierce",27.378,-80.3821,"S"],["1311","Aggregate-Davenport Sand Plant","Davenport",28.1548,-81.6041,"A"],["1312","Aggregate-Lake Wales Sand Plt","Lake Wales",27.9014,-81.5062,"S"],["1314","Aggregate-Jacksonville Warehse","Jacksonville",30.345,-81.6455,"S"],["1315","Aggregate-Miami Warehouse","Miami",25.8418,-80.3141,"A"],["1316","Aggregate-Palmdale Sand Mine","Palmdale",26.9152,-81.264,"G"],["1317","Aggregate-Alico Quarry","Fort Myers",26.4869,-81.725,"A"],["1318","Aggregate-Gator Sand Mine","Davenport",28.3173,-81.7168,"A"],["1319","Aggregate-Alico North","Fort Myers",26.4932,-81.7458,"S"],["1320","Aggregate-Rockledge Terminal","Rockledge",28.3174,-80.7123,"A"],["1321","Aggregate-Riviera Terminal","Riviera Beach",26.7699,-80.0783,"S"],["1322","Aggregate-Ormond Bch Terminal","Ormond Beach",29.331,-81.1282,"S"],["1323","Aggregate - W Ft Pierce Agg","Fort Pierce",27.378,-80.3821,"S"],["1324","Aggregate-West Palm Beach","West Palm Beach",26.7117,-80.0586,"A"],["1325","Aggregate-Krome Quarry","Miami",25.6807,-80.4796,"S"],["1326","Aggregate-Tampa Cone Rd Termin","Tampa",27.9925,-82.4018,"S"],["1327","Aggregate-SCL Quarry","Miami",25.8037,-80.4048,"A"],["1328","Aggregate-FEC Quarry","Medley",25.8964,-80.3965,"S"],["1329","Aggregate-Largo Terminal","Largo",27.898,-82.7651,"S"],["1331","Aggregate-City Point","Cocoa",28.4075,-80.7635,"S"],["1332","Aggregate-Baymeadows","Jacksonville",30.2367,-81.5948,"S"],["1333","Aggregate-474 Sand Mine","Clermont",28.3755,-81.761,"S"],["1336","Aggregate-Granite City Point","Cocoa",28.4075,-80.7635,"S"],["1337","Aggregate-Granite Baymeadows","Jacksonville",30.2367,-81.5948,"S"],["1338","Aggregate-Granite Ormond","Ormond Beach",29.331,-81.1282,"S"],["1339","Aggregate-Tampa Pendola Term","Tampa",27.9008,-82.4272,"S"],["1342","Aggregate-Dames Point Terminal","Jacksonville",30.3922,-81.561,"S"],["1347","Aggregate-Jacksonville","Jacksonville",30.343,-81.6442,"S"],["1348","Aggregate-Granite Riviera","Riviera Beach",26.7699,-80.0783,"S"],["1349","Aggregate-Hogan Island Quarry","Naples",26.2363,-81.7498,"A"],["1350","Aggregate - Immokalee Sand","Immokalee",26.5069,-81.5181,"S"],["1361","Aggregate-Wildwood Terminal","Wildwood",28.8984,-82.0353,"A"],["1362","Aggregate-New Smyrna Distrib","New Smyrna Beach",29.0185,-80.9283,"S"],["1363","Aggregate - Granite New Smyrna","New Smyrna Beach",29.0185,-80.9283,"S"],["1364","Aggregate-Granite Brooksville","Brooksville",28.5909,-82.4343,"S"],["1425","Brooksville Limerock","Brooksville",28.5909,-82.4343,"S"],["1426","Brooksville Aggregates","Brooksville",28.5909,-82.4343,"S"],["1427","Brooksville Recycled Concrete","Brooksville",28.5101,-82.4201,"S"],["1428","St. Catherine Road Base","Bushnell",28.6501,-82.0727,"A"],["1429","Center Hill Road Base","Center Hill",28.65,-82.0078,"S"],["1431","Tulley Durarock","Clermont",28.525,-81.6918,"S"],["1433","Tri-State - (Old)Moved to 7115","Brooksville",28.576,-82.4209,"S"],["1520","Newline Transport - Plant City","Plant City",27.9873,-82.1685,"S"],["1594","Agg Trading - Rockledge Term","Rockledge",28.3174,-80.7123,"S"],["1595","Agg Trading - FEC Quarry","Medley",25.8964,-80.3965,"S"],["1596","Agg Trading-FEC Terminal","West Palm Beach",26.7117,-80.0586,"A"],["1597","Agg Trading-W. Ft. Pierce Term","Fort Pierce",27.3808,-80.381,"A"],["1598","Agg Trading-City Point Termina","Cocoa",28.4075,-80.7635,"S"],["1599","Agg Trading-Baymeadows Termina","Jacksonville",30.2367,-81.5948,"S"],["1615","Orlando - Pipe","Apopka",28.6396,-81.468,"S"],["1616","Ft. Myers - Pipe","Fort Myers",26.6402,-81.8117,"S"],["1618","Miami - Pipe","Medley",25.8854,-80.3833,"A"],["1782","Newline Transport-US Brokerage","Temple Terrace",28.0591,-82.3749,"S"],["4000","Aggregate-Inglis Quarry","Inglis",29.014,-82.6833,"G"],["4001","Aggregate-Bronson Sand Mine","Polk City",28.3421,-81.8289,"S"],["4003","Aggregate-Card Sound","Florida City",25.389,-80.4462,"G"],["4007","Eustis RM/BM","Eustis",28.8401,-81.6922,"S"],["4008","Gainesville South RM","Gainesville",29.6436,-82.3309,"S"],["4009","Leesburg RM","Leesburg",28.7976,-81.8956,"S"],["4010","Ocala RM/BM","Ocala",29.1614,-82.1548,"A"],["4011","Lecanto RM","Lecanto",28.8162,-82.4905,"S"],["4012","Daytona RM/BM","Daytona Beach",29.23,-81.037,"S"],["4015","Valkaria RM","Malabar",27.9536,-80.5392,"S"],["4016","Card Sound RM/BM","Florida City",25.389,-80.4462,"G"],["4017","Tavernier RM","Tavernier",25.0162,-80.512,"A"],["4018","Marathon Key RM/BM","Marathon",24.7314,-81.0392,"A"],["4019","Rockland Key RM/BM","Key West",24.5897,-81.6823,"S"],["4022","Eustis Block","Eustis",28.8401,-81.6922,"S"],["4023","Ocala North Block","Ocala",29.1614,-82.1548,"A"],["4024","Daytona Block","Daytona Beach",29.23,-81.037,"S"],["4026","Card Sound Block","Florida City",25.389,-80.4462,"G"],["4027","Kissimmee Smith St RM","Kissimmee",28.3176,-81.3997,"S"],["4028","Lockhart Clark St RM","Apopka",28.631,-81.4689,"S"],["4029","Sanford Lk Mary Rd RM","Sanford",28.7903,-81.2934,"S"],["4032","Orlando Internal Haulers","Winter Garden",28.5698,-81.5711,"S"],["4033","Orange City RM","Orange City",28.9627,-81.27,"S"],["4036","Davenport Lem Carnes RM","Davenport",28.1548,-81.6041,"A"],["4037","Davenport Hwy17/92 RM","Davenport",28.12,-81.6179,"S"],["4038","Four Corners Block","Davenport",28.3173,-81.7168,"A"],["4039","Lakeland RM","Lakeland",28.0416,-81.9107,"S"],["4041","Mulberry RM","Mulberry",27.9,-81.991,"S"],["4042","Auburndale RM","Auburndale",28.0513,-81.8073,"S"],["4046","Sebring RM/BM","Sebring",27.4316,-81.4245,"S"],["4047","Largo 20th Ave RM","Largo",27.8982,-82.7658,"S"],["4048","Largo Lake Ave RM/BM","Largo",27.8965,-82.7707,"S"],["4049","St. Petersburg 24th St RM","Saint Petersburg",27.7646,-82.6658,"S"],["4050","St Petersburg 22nd St RM","Saint Petersburg",27.7874,-82.6632,"S"],["4051","Oldsmar RM","Oldsmar",28.0415,-82.6637,"A"],["4052","Spring Hill RM","Spring Hill",28.4337,-82.5108,"A"],["4053","Shady Hills RM","Hudson",28.3747,-82.6778,"A"],["4054","Zephyrhills Wire Rd R","Zephyrhills",28.2901,-82.1841,"S"],["4056","Land O'Lakes Dale Mabry RM","Lutz",28.1823,-82.4678,"S"],["4057","Tampa 34th Street RM","Tampa",27.9491,-82.424,"S"],["4058","Tampa 78th Street RM","Riverview",27.8799,-82.3691,"S"],["4059","Tampa Waters Ave RM/BM","Tampa",28.0341,-82.5333,"S"],["4061","Tampa Big Bend/Ruskin RM","Gibsonton",27.7926,-82.3843,"S"],["4062","Tampa 56th Street RM","Tampa",28.007,-82.3946,"S"],["4063","Bradenton 15th St RM","Bradenton",27.462,-82.5466,"S"],["4065","Sarasota Central South RM","Sarasota",27.3454,-82.5426,"S"],["4066","Ellenton RM","Palmetto",27.5286,-82.5918,"S"],["4067","Sarasota McIntosh RM/BM","Sarasota",27.2747,-82.481,"S"],["4069","Venice Minerals RM","Nokomis",27.1567,-82.3869,"S"],["4070","Tampa Waters Ave Block","Tampa",28.0341,-82.5333,"S"],["4071","Largo Lake Ave Block","Largo",27.8965,-82.7707,"S"],["4072","Sarasota McIntosh Block","Sarasota",27.2747,-82.481,"S"],["4073","Sarasota Architectural Block","Sarasota",27.2747,-82.481,"S"],["4075","La Belle RM","Labelle",26.7469,-81.4262,"S"],["4076","Fort Myers RM","Fort Myers",26.6382,-81.8298,"S"],["4077","Gator Road RM","Fort Myers",26.4979,-81.8253,"S"],["4079","East Naples RM","Naples",26.2363,-81.7498,"A"],["4080","Readymix - Moore Haven RM","Moore Haven",26.8221,-81.1071,"G"],["4082","Port Charlotte RM/BM","Port Charlotte",27.0167,-82.1311,"S"],["4083","Prospect Avenue RM","Naples",26.1569,-81.7621,"S"],["4084","Punta Gorda RM","Punta Gorda",26.8841,-82.0137,"S"],["4086","Naples Wiggins Pass RM/BM","Naples",26.2945,-81.7944,"S"],["4087","Alico Road RM/BM","Fort Myers",26.4744,-81.7103,"S"],["4089","Naples Block Plant #1","Naples",26.2945,-81.7944,"S"],["4090","Naples Block Plant #2","Naples",26.2945,-81.7944,"S"],["4091","Port Charlotte Block","Port Charlotte",27.0167,-82.1311,"S"],["4095","Four Corners RM","Davenport",28.3173,-81.7168,"A"],["4099","Aggregate - Granite Davenport","Davenport",28.1548,-81.6041,"A"],["4592","TRANS - ADMIX - Brooksville","Brooksville",28.576,-82.4209,"S"],["4593","Transport Florida Mt - Jackson","Jacksonville",30.47,-81.7786,"S"],["4594","Transport Florida Mtl - Tampa","Gibsonton",27.8408,-82.3816,"S"],["4679","Lakewood Ranch RM","Bradenton",27.4544,-82.5443,"A"],["4688","West Building Materials","Sarasota",27.2747,-82.481,"S"],["4689","South Building Materials","Delray Beach",26.4613,-80.0919,"S"],["4690","Central North Building Mat","Wildwood",28.8984,-82.0357,"S"],["4992","VAPS - St. Augustine Mfg","Saint Augustine",30.0085,-81.3921,"S"],["5023","MRT - Riviera Terminal","Riviera Beach",26.7662,-80.0815,"S"],["5024","MRT - TECO Plant TP","Apollo Beach",27.7943,-82.3971,"G"],["5052","MRT Slag - Sutton Tampa Termin","Tampa",27.9064,-82.4227,"S"],["5054","MRT Slag - Port Everglades Ter","Fort Lauderdale",26.089,-80.1244,"S"],["5056","MRT SLAG - WPB Terminal","Riviera Beach",26.7718,-80.055,"S"],["5099","OPEN PLANT","Tampa",27.9267,-82.3948,"A"],["5104","LAND - Century AGG","Century",30.9782,-87.2489,"S"],["5179","Readymix - Niceville","Niceville",30.463,-86.3879,"S"],["5180","Readymix - Ft Walton","Fort Walton Beach",30.4493,-86.6252,"S"],["5182","Readymix - Crestview","Crestview",30.706,-86.595,"S"],["5183","Readymix - Freeport","Freeport",30.4897,-86.1412,"S"],["5184","Readymix - Seagrove","Santa Rosa Beach",30.3654,-86.102,"S"],["5186","Readymix - Marianna","Marianna",30.7709,-85.2292,"S"],["5188","Readymix - Panama City Bch #1","Panama City Beach",30.2064,-85.8303,"S"],["5189","Readymix - Panama City Bch #2","Panama City Beach",30.2066,-85.8303,"S"],["5190","Readymix - Port St Joe","Port Saint Joe",29.8163,-85.2889,"S"],["5191","Readymix - Panama City Main","Panama City",30.175,-85.6397,"A"],["5196","Readymix - Panama City Ashley","Panama City Beach",30.24,-85.9066,"S"],["5207","Readymix - Bayou Chico","Pensacola",30.4066,-87.2106,"A"],["5210","Readymix - Cantonment (DUAL A)","Cantonment",30.5585,-87.2843,"G"],["5212","Readymix - Gulf Breeze","Gulf Breeze",30.3948,-87.0356,"S"],["5213","Readymix - Westside","Pensacola",30.3507,-87.3861,"S"],["5214","Readymix - Milton","Milton",30.5856,-87.0627,"S"],["5215","Readymix - Navarre","Navarre",30.4331,-86.8683,"S"],["5221","LAND - Pensacola RM","Pensacola",30.5625,-87.2832,"S"],["5223","LAND - Gulf Breeze RM","Gulf Breeze",30.395,-87.0356,"S"],["5225","LAND - Pensacola Wetlands RM","Pensacola",30.3507,-87.3861,"S"],["5905","Agg - Mossy Head Plant","Defuniak Springs",30.7376,-86.3652,"S"],["5907","Agg - Sandhills I Plant","Panama City",30.1683,-85.6237,"A"],["5908","Agg - Sandhills II Plant","Chipley",30.46,-85.6788,"S"],["5909","Agg - Callaway Sand Plant","Panama City",30.1683,-85.6237,"A"],["5910","Agg - Port St Joe Terminal","Port Saint Joe",29.8163,-85.2889,"A"],["5911","Agg - St Joe Sand Plant","Panama City Beach",30.2684,-85.8812,"A"],["5912","Agg - Freeport Terminal","Freeport",30.4887,-86.1415,"S"],["5914","Agg - West Bay Terminal","Panama City Beach",30.2968,-85.8557,"S"],["7103","TRANS - CEM Brooksville","Brooksville",28.576,-82.4209,"S"],["7104","TRANS - CEM Dade City","Dade City",28.3029,-82.1478,"S"],["7105","TRANS - CEM Miami","Miami",25.8106,-80.4172,"S"],["7107","TRANS - CEM  Jacksonville","Jacksonville",30.47,-81.7786,"S"],["7108","TRANS - CEM Port Canaveral","Cape Canaveral",28.4115,-80.6176,"S"],["7109","TRANS - CEM Port Everglades","Fort Lauderdale",26.089,-80.1244,"S"],["7115","TRANS - AGG Brooksville","Brooksville",28.576,-82.4209,"S"],["7116","TRANS - AGG Davenport","Davenport",28.1548,-81.6041,"A"],["7117","TRANS - AGG Alico","Fort Myers",26.4932,-81.7458,"S"],["7118","TRANS - AGG FEC","Medley",25.8854,-80.3833,"A"],["7119","TRANS - AGG Jacksonville","Jacksonville",30.2367,-81.5948,"S"],["7121","TRANS - Agg Lake Wales","Lake Wales",27.9014,-81.5062,"S"],["7125","Newline Apopka Hydro","Apopka",28.6396,-81.468,"S"],["7133","Newline Miami","Miami",25.8106,-80.4172,"S"],["7134","Newline Miami Hydro","Medley",25.8854,-80.3833,"A"],["7136","Newline transport Orlando","Orlando",28.6145,-81.4258,"S"],["7137","Newline  Jacksonville","Jacksonville",30.47,-81.7786,"S"],["7138","Newline Plant City - Tampa","Plant City",27.9873,-82.1685,"S"],["7139","Newline Tampa","Gibsonton",27.8408,-82.3816,"S"],["7142","Newline Winter Haven","Winter Haven",28.0378,-81.7762,"A"],["7163","Newline Ft. Myers","Fort Myers",26.4932,-81.7458,"S"],["7164","TRANS - CEM Ft. Myers","Fort Myers",26.4932,-81.7458,"S"],["7187","TRANS - Tampa Aggregate Term O","Tampa",27.9262,-82.4221,"S"],["8800","OPEN PLANT","Quincy",30.4819,-84.659,"G"],["8801","OPEN PLANT","Midway",30.4835,-84.4259,"G"],["8802","OPEN PLANT","Perry",30.0976,-83.5827,"A"],["8803","OPEN PLANT","Florida City",25.5618,-80.4619,"A"],["8804","OPEN PLANT","Crystal River",28.9605,-82.6309,"S"],["8805","OPEN PLANT","Davenport",28.3173,-81.7168,"S"],["8806","OPEN PLANT","Moore Haven",26.8154,-81.2952,"G"],["8807","OPEN PLANT","Lamont",30.1487,-83.9531,"S"],["8808","OPEN PLANT","Loxahatchee",26.6855,-80.3678,"S"],["8809","OPEN PLANT","Quincy",30.4736,-84.6557,"G"],["8810","OPEN PLANT","Medley",25.8854,-80.3833,"A"],["8812","OPEN PLANT","Keystone Heights",29.827,-81.9693,"G"],["8813","OPEN PLANT","Melrose",29.7259,-81.9437,"S"],["8814","OPEN PLANT","Fort Myers",26.4932,-81.719,"S"],["8815","OPEN PLANT","Miami",25.7968,-80.3924,"S"],["8816","OPEN PLANT","Tampa",27.9008,-82.4278,"S"],["8817","OPEN PLANT","Moore Haven",26.813,-81.2786,"G"],["8926","Admixtures - Brooksville Plant","Brooksville",28.5652,-82.4191,"A"],["8934","Admixtures - W Ft Pierce - Trm","Fort Pierce",27.3746,-80.3855,"S"],["8945","Admixtures - Plant City Shp Ad","Plant City",28.0213,-82.0908,"S"],["9125","Brooksville Power Plant","Brooksville",28.5799,-82.4301,"S"],["9295","MRT Slag - Lehigh Ft. Lauderda","Fort Lauderdale",26.091,-80.1243,"S"],["9296","MRT Slag - Lehigh Canaveral TP","Cape Canaveral",28.4138,-80.613,"S"],["9297","MRT Slag - Argos Tampa TPV","Tampa",27.9208,-82.441,"S"],["9298","MRT Slag - Lehigh Jacksonville","Jacksonville",30.3257,-81.6299,"S"],["9385","RMFlyAsh-ECO-FL-Buzzi Milton","Milton",30.5856,-87.0627,"S"],["9387","RMFlyAsh-ECO-FL-Seminole Palat","Palatka",29.7509,-81.6414,"S"],["9450","RMFlyAsh - Jacksonville Stg Tm","Jacksonville",30.3202,-81.7558,"S"],["9451","RMFlyAsh - Tampa Sutton Stg Tm","Tampa",27.9064,-82.4227,"S"],["9452","RMFlyAsh - Eco Materials TPV","Cocoa",28.3504,-80.7314,"S"],["9453","RMFlyAsh - Tampa TVP","Tampa",27.9622,-82.3956,"S"],["9456","RMFlyAsh-Palmetto Virtual Term","Palmetto",27.6346,-82.5571,"S"],["9457","RMFlyAsh – BO Punta Gorda TPV","Punta Gorda",26.8415,-81.8946,"A"],["9458","RMFlyAsh - BO Mulberry TPV","Bartow",27.8653,-81.9302,"G"],["9459","RMFlyAsh - Seminole TPV","Palatka",29.7509,-81.6414,"S"],["9460","RMFlyAsh - Lockhart  TPV","Orlando",28.6145,-81.4258,"S"],["9462","RMFlyAsh - ST Titan TPV","Tampa",27.9134,-82.4373,"S"],["9464","RMFlyAsh - BO Miami TPV","Miami",25.7118,-80.4796,"S"],["9465","RMFlyAsh - ST Crystal Rive TPV","Crystal River",28.9592,-82.6838,"S"],["9466","RMFlyash - Lehigh Jax TPV","Jacksonville",30.3257,-81.6299,"S"],["9467","RMFlyAsh - Lakeland TPV","Lakeland",28.043,-81.9541,"S"],["9468","RMFlyAsh - HW Orlando TPV","Orlando",28.4938,-81.1584,"S"],["9469","RMFlyAsh - ST TECO TPV","Apollo Beach",27.7943,-82.3971,"G"],["9500","Miami","Medley",25.8854,-80.3833,"A"],["9501","Ft Myers","Fort Myers",26.6402,-81.8117,"S"],["9502","Orlando","Apopka",28.6396,-81.468,"S"],["9503","Jacksonville Market","Jacksonville",30.1406,-81.5258,"S"],["9789","Odessa","Odessa",28.1943,-82.6209,"S"],["9795","Central North","Sarasota",27.3469,-82.5426,"S"],["9796","Lena Rd","Bradenton",27.4544,-82.5443,"A"],["9801","Test Cement W/Quarry 110","Brooksville",28.651,-82.447,"S"],["9802","Test Cement W/O Quarry 210","Brooksville",28.5799,-82.4301,"S"],["9803","Test Quarry 310","Brooksville",28.5909,-82.4343,"S"],["9804","Test Terminal W/Bagging 410","Jacksonville",30.3202,-81.7558,"S"],["9805","Test Terminal Deep No Bag 510","Riviera Beach",26.7718,-80.055,"S"],["9807","Largo","Largo",27.8965,-82.7707,"S"],["9875","Aggregate-Inglis Quarry","Inglis",29.1419,-82.6378,"G"],["9876","Davenport Lem Carnes RM","Davenport",28.1548,-81.6041,"A"],["9877","Spring Hill RM","Spring Hill",28.4337,-82.5108,"A"],["A250","Aggregate-Ocala Terminal","Ocala",29.1681,-82.1418,"S"],["C003","Crystal River Tax Location","Crystal River",28.887,-82.584,"A"],["C006","Walton Tax Location","None",30.4892,-86.1414,"A"]]; // [code,name,city,lat,lon,precision S=street A=approx G=general]
+const GEO_PATHS={"fl":"M-7724.9,-3037.8L-7724.0,-3041.2L-7720.9,-3044.3L-7719.6,-3047.8L-7719.9,-3054.6L-7717.7,-3064.1L-7718.9,-3067.2L-7731.6,-3079.6L-7734.7,-3086.1L-7735.3,-3092.9L-7734.1,-3100.1L-7705.5,-3100.1L-7677.0,-3100.1L-7648.4,-3100.1L-7619.9,-3100.1L-7591.3,-3100.1L-7562.7,-3100.1L-7534.2,-3100.1L-7505.7,-3100.2L-7502.1,-3092.3L-7495.1,-3075.9L-7494.8,-3072.1L-7486.5,-3071.5L-7472.5,-3070.6L-7458.4,-3069.6L-7444.3,-3068.7L-7430.2,-3067.8L-7416.2,-3066.8L-7402.1,-3065.9L-7388.0,-3065.0L-7373.9,-3064.0L-7359.9,-3063.1L-7345.8,-3062.2L-7331.7,-3061.2L-7317.6,-3060.3L-7303.6,-3059.4L-7289.5,-3058.4L-7275.4,-3057.5L-7261.4,-3056.6L-7261.3,-3053.3L-7259.0,-3048.1L-7258.4,-3042.2L-7257.3,-3039.3L-7254.5,-3037.6L-7250.1,-3037.1L-7245.6,-3040.5L-7242.8,-3047.8L-7242.1,-3056.0L-7243.8,-3065.3L-7243.5,-3073.2L-7241.3,-3077.8L-7238.7,-3078.9L-7236.4,-3081.4L-7234.5,-3082.0L-7229.6,-3080.6L-7211.3,-3074.0L-7196.4,-3073.1L-7192.2,-3064.1L-7185.9,-3027.0L-7181.6,-3014.1L-7173.9,-2979.4L-7161.1,-2945.7L-7143.0,-2905.0L-7113.4,-2855.6L-7109.9,-2848.6L-7113.7,-2842.6L-7114.9,-2836.5L-7115.2,-2827.2L-7114.2,-2818.1L-7110.7,-2807.0L-7103.9,-2790.1L-7107.7,-2793.4L-7117.4,-2817.8L-7118.6,-2832.0L-7117.2,-2852.3L-7119.5,-2851.8L-7121.3,-2845.2L-7122.3,-2837.5L-7124.8,-2834.5L-7128.2,-2846.3L-7128.0,-2851.6L-7124.4,-2857.9L-7125.4,-2860.1L-7131.2,-2863.3L-7132.4,-2868.3L-7131.7,-2873.2L-7135.0,-2875.9L-7137.6,-2875.8L-7135.8,-2863.6L-7133.1,-2856.1L-7129.7,-2838.1L-7124.2,-2827.2L-7121.0,-2818.1L-7083.5,-2720.7L-7074.7,-2708.3L-7071.4,-2699.4L-7068.0,-2680.8L-7067.2,-2656.9L-7073.3,-2613.2L-7074.7,-2583.4L-7075.6,-2584.3L-7076.2,-2587.4L-7077.6,-2587.8L-7082.9,-2574.2L-7090.1,-2561.9L-7092.5,-2542.7L-7096.0,-2533.1L-7106.4,-2523.0L-7112.8,-2523.2L-7128.6,-2515.6L-7139.7,-2517.6L-7152.9,-2513.3L-7161.6,-2513.8L-7166.7,-2522.9L-7165.9,-2526.9L-7163.9,-2531.0L-7160.5,-2531.9L-7148.8,-2522.4L-7146.6,-2526.4L-7150.1,-2531.2L-7156.9,-2533.8L-7161.9,-2536.7L-7171.9,-2558.3L-7182.3,-2573.2L-7184.1,-2583.1L-7202.0,-2589.2L-7215.1,-2598.3L-7223.5,-2614.6L-7228.4,-2643.5L-7234.1,-2646.7L-7236.5,-2649.0L-7230.9,-2659.7L-7225.0,-2668.7L-7229.7,-2666.5L-7233.2,-2663.1L-7237.5,-2655.2L-7240.7,-2654.0L-7243.7,-2655.2L-7247.0,-2670.4L-7246.1,-2689.2L-7241.3,-2696.2L-7248.6,-2696.3L-7256.2,-2693.7L-7255.1,-2687.4L-7256.1,-2684.0L-7261.6,-2684.9L-7265.8,-2687.1L-7271.4,-2693.6L-7279.1,-2706.0L-7295.0,-2740.1L-7298.0,-2744.9L-7303.3,-2750.0L-7300.8,-2751.5L-7296.3,-2752.5L-7286.2,-2767.8L-7278.2,-2777.1L-7275.5,-2783.5L-7276.0,-2786.3L-7279.5,-2790.3L-7284.2,-2786.8L-7286.1,-2787.8L-7291.3,-2795.8L-7296.3,-2798.1L-7299.8,-2796.4L-7296.1,-2789.8L-7292.8,-2787.3L-7294.1,-2777.7L-7295.4,-2774.6L-7298.5,-2771.8L-7303.3,-2773.3L-7305.8,-2770.9L-7308.6,-2773.4L-7311.5,-2777.7L-7314.6,-2784.6L-7306.3,-2823.7L-7298.5,-2848.6L-7297.6,-2877.0L-7297.0,-2881.2L-7297.7,-2888.7L-7308.1,-2905.2L-7354.1,-2945.2L-7389.8,-2992.6L-7420.7,-3010.4L-7444.1,-3006.5L-7448.2,-3002.9L-7449.9,-2998.2L-7448.4,-2992.9L-7450.6,-2990.7L-7456.9,-2991.0L-7465.3,-2989.8L-7487.4,-2977.3L-7495.2,-2977.8L-7502.3,-2974.5L-7507.6,-2972.1L-7521.5,-2970.8L-7533.2,-2968.0L-7538.3,-2969.5L-7541.6,-2976.8L-7541.6,-2984.2L-7538.9,-2978.5L-7534.8,-2974.0L-7532.9,-2975.8L-7532.1,-2979.8L-7536.3,-2987.6L-7549.6,-2997.6L-7564.7,-3012.2L-7560.1,-3011.7L-7558.9,-3014.8L-7563.6,-3018.9L-7561.6,-3023.7L-7558.3,-3028.7L-7564.7,-3027.9L-7570.5,-3024.4L-7570.7,-3020.1L-7571.8,-3016.7L-7574.9,-3017.2L-7580.6,-3021.4L-7608.8,-3033.3L-7633.5,-3039.9L-7614.5,-3042.9L-7604.3,-3040.6L-7605.5,-3044.2L-7608.0,-3046.4L-7616.1,-3049.3L-7626.4,-3048.2L-7632.9,-3049.6L-7639.6,-3046.7L-7646.9,-3042.5L-7653.4,-3040.3L-7678.8,-3037.2L-7699.4,-3033.9L-7696.1,-3037.4L-7692.6,-3039.7L-7680.4,-3043.1L-7678.6,-3050.2L-7681.4,-3057.0L-7684.6,-3055.4L-7688.0,-3050.0L-7692.1,-3053.9L-7696.7,-3053.9L-7697.9,-3045.4L-7703.8,-3039.7L-7706.5,-3033.9L-7723.7,-3029.4L-7725.9,-3030.9L-7720.8,-3036.4L-7721.2,-3039.4L-7724.9,-3037.8ZM-7496.9,-2964.3L-7505.8,-2960.7L-7515.4,-2963.3L-7509.4,-2963.8L-7505.1,-2962.7L-7494.2,-2967.9L-7488.5,-2971.8L-7481.8,-2973.2L-7496.9,-2964.3ZM-7080.1,-2727.8L-7078.6,-2720.5L-7086.8,-2737.6L-7096.8,-2764.3L-7102.2,-2785.1L-7098.5,-2779.5L-7095.0,-2767.9L-7080.1,-2727.8ZM-7247.6,-2655.2L-7247.7,-2649.4L-7252.1,-2659.2L-7255.1,-2670.1L-7250.9,-2666.6L-7247.6,-2655.2ZM-7243.5,-2645.4L-7246.6,-2642.8L-7253.0,-2644.7L-7256.5,-2648.1L-7258.0,-2654.8L-7252.4,-2647.7L-7250.4,-2646.1L-7243.5,-2645.4ZM-7097.3,-2514.2L-7114.8,-2495.4L-7112.9,-2500.1L-7106.1,-2510.2L-7103.8,-2514.9L-7099.2,-2517.9L-7094.9,-2523.4L-7094.6,-2529.7L-7088.3,-2534.1L-7086.3,-2534.8L-7097.3,-2514.2ZM-7119.9,-2490.3L-7122.3,-2489.8L-7118.8,-2494.1L-7117.8,-2493.8L-7119.9,-2490.3ZM-7136.8,-2480.4L-7138.5,-2480.4L-7137.6,-2481.8L-7134.2,-2484.6L-7132.9,-2483.5L-7133.0,-2482.1L-7136.8,-2480.4ZM-7155.8,-2471.7L-7159.8,-2469.3L-7164.0,-2471.1L-7159.4,-2473.4L-7145.7,-2475.9L-7150.9,-2472.8L-7155.8,-2471.7ZM-7181.4,-2465.0L-7184.1,-2463.0L-7185.3,-2463.6L-7185.3,-2466.6L-7189.1,-2473.3L-7189.0,-2475.0L-7180.3,-2468.5L-7180.1,-2466.8L-7181.4,-2465.0ZM-7201.9,-2460.0L-7207.6,-2459.0L-7203.0,-2462.9L-7201.5,-2468.9L-7198.8,-2464.2L-7198.9,-2461.4L-7201.9,-2460.0ZM-7221.1,-2454.5L-7223.3,-2454.2L-7223.5,-2455.8L-7219.7,-2457.7L-7217.1,-2457.5L-7217.2,-2455.5L-7221.1,-2454.5Z","ga":"M-7505.7,-3100.2L-7511.0,-3111.8L-7513.2,-3129.6L-7509.9,-3157.3L-7511.0,-3163.5L-7511.0,-3163.5L-7516.1,-3177.7L-7516.0,-3188.1L-7510.7,-3205.1L-7510.8,-3205.1L-7508.1,-3214.7L-7504.4,-3220.2L-7498.8,-3224.7L-7498.1,-3228.6L-7502.3,-3232.0L-7503.8,-3236.1L-7502.8,-3240.9L-7506.4,-3252.6L-7518.9,-3280.4L-7520.6,-3289.8L-7522.8,-3295.6L-7525.1,-3308.4L-7527.5,-3321.2L-7529.8,-3334.0L-7532.1,-3346.7L-7534.5,-3359.5L-7536.8,-3372.3L-7539.1,-3385.1L-7541.5,-3397.9L-7543.8,-3410.6L-7546.1,-3423.4L-7548.5,-3436.2L-7550.8,-3449.0L-7553.1,-3461.7L-7555.5,-3474.5L-7557.8,-3487.3L-7560.1,-3500.1L-7531.4,-3499.8L-7502.8,-3499.4L-7474.1,-3499.1L-7445.4,-3498.8L-7418.7,-3499.1L-7392.0,-3499.5L-7365.3,-3499.8L-7338.6,-3500.1L-7339.2,-3500.1L-7343.5,-3493.3L-7356.4,-3480.6L-7359.9,-3470.8L-7343.2,-3460.0L-7343.1,-3459.9L-7333.1,-3451.1L-7326.3,-3447.6L-7319.4,-3446.6L-7315.0,-3443.7L-7312.4,-3436.6L-7312.4,-3436.6L-7292.2,-3401.7L-7292.2,-3401.8L-7271.2,-3383.8L-7262.8,-3374.9L-7258.6,-3366.4L-7240.7,-3352.3L-7234.6,-3344.7L-7234.2,-3339.0L-7232.1,-3334.9L-7228.2,-3332.5L-7224.4,-3327.4L-7220.8,-3319.5L-7213.6,-3312.7L-7202.9,-3306.9L-7195.1,-3293.6L-7190.2,-3272.8L-7185.2,-3260.7L-7177.5,-3255.7L-7167.0,-3238.0L-7163.6,-3227.5L-7163.8,-3218.2L-7158.5,-3211.0L-7140.6,-3203.0L-7145.1,-3194.5L-7155.9,-3189.2L-7159.2,-3189.4L-7161.9,-3187.9L-7160.3,-3184.1L-7157.6,-3181.3L-7157.7,-3178.8L-7160.6,-3175.3L-7166.2,-3174.4L-7169.3,-3170.4L-7168.4,-3166.7L-7166.5,-3164.6L-7166.9,-3161.0L-7173.3,-3157.4L-7174.8,-3153.9L-7171.6,-3152.8L-7169.2,-3153.9L-7167.4,-3153.1L-7171.2,-3147.2L-7174.6,-3143.6L-7177.9,-3137.1L-7185.5,-3135.3L-7185.2,-3133.2L-7180.9,-3131.4L-7177.3,-3126.4L-7184.1,-3117.2L-7188.3,-3117.9L-7190.9,-3120.0L-7192.5,-3112.7L-7191.9,-3108.8L-7193.5,-3100.9L-7196.1,-3091.4L-7197.8,-3087.5L-7197.5,-3080.2L-7196.4,-3073.1L-7211.3,-3074.0L-7229.6,-3080.6L-7234.5,-3082.0L-7236.4,-3081.4L-7238.7,-3078.9L-7241.3,-3077.8L-7243.5,-3073.2L-7243.8,-3065.3L-7242.1,-3056.0L-7242.8,-3047.8L-7245.6,-3040.5L-7250.1,-3037.1L-7254.5,-3037.6L-7257.3,-3039.3L-7258.4,-3042.2L-7259.0,-3048.1L-7261.3,-3053.3L-7261.4,-3056.6L-7275.4,-3057.5L-7289.5,-3058.4L-7303.6,-3059.4L-7317.6,-3060.3L-7331.7,-3061.2L-7345.8,-3062.2L-7359.9,-3063.1L-7373.9,-3064.0L-7388.0,-3065.0L-7402.1,-3065.9L-7416.2,-3066.8L-7430.2,-3067.8L-7444.3,-3068.7L-7458.4,-3069.6L-7472.5,-3070.6L-7486.5,-3071.5L-7494.8,-3072.1L-7495.1,-3075.9L-7502.1,-3092.3L-7505.7,-3100.2ZM-7188.9,-3097.1L-7192.8,-3072.8L-7194.5,-3081.4L-7194.7,-3089.8L-7191.7,-3094.7L-7188.9,-3097.1Z","al":"M-7724.9,-3037.8L-7727.0,-3036.8L-7736.6,-3026.5L-7770.5,-3023.1L-7768.6,-3025.4L-7761.5,-3025.9L-7751.4,-3029.2L-7753.5,-3034.7L-7757.3,-3040.7L-7760.9,-3041.4L-7763.3,-3045.0L-7763.1,-3056.2L-7765.4,-3062.7L-7770.9,-3069.4L-7772.8,-3068.1L-7776.9,-3056.6L-7780.2,-3041.5L-7781.9,-3036.7L-7791.9,-3036.3L-7800.8,-3037.3L-7805.2,-3037.1L-7806.4,-3057.7L-7807.3,-3076.4L-7808.2,-3095.2L-7809.2,-3114.0L-7810.1,-3132.7L-7811.0,-3151.5L-7811.9,-3170.3L-7812.9,-3189.1L-7810.7,-3207.5L-7808.6,-3226.0L-7806.4,-3244.5L-7804.2,-3262.9L-7802.1,-3281.4L-7799.9,-3299.9L-7797.8,-3318.4L-7795.6,-3336.8L-7793.5,-3355.3L-7791.3,-3373.8L-7789.2,-3392.3L-7787.0,-3410.7L-7784.9,-3429.2L-7782.7,-3447.7L-7780.5,-3466.1L-7778.4,-3484.6L-7777.8,-3489.3L-7777.7,-3490.9L-7777.4,-3493.3L-7785.2,-3499.9L-7786.8,-3501.2L-7787.9,-3502.4L-7786.8,-3502.5L-7772.6,-3502.3L-7758.4,-3502.2L-7744.3,-3502.0L-7730.1,-3501.9L-7715.9,-3501.7L-7701.8,-3501.6L-7687.6,-3501.4L-7673.4,-3501.3L-7659.3,-3501.1L-7645.1,-3501.0L-7630.9,-3500.8L-7616.8,-3500.7L-7602.6,-3500.5L-7588.4,-3500.4L-7574.3,-3500.2L-7560.1,-3500.1L-7557.8,-3487.3L-7555.5,-3474.5L-7553.1,-3461.7L-7550.8,-3449.0L-7548.5,-3436.2L-7546.1,-3423.4L-7543.8,-3410.6L-7541.5,-3397.9L-7539.1,-3385.1L-7536.8,-3372.3L-7534.5,-3359.5L-7532.1,-3346.7L-7529.8,-3334.0L-7527.5,-3321.2L-7525.1,-3308.4L-7522.8,-3295.6L-7520.6,-3289.8L-7518.9,-3280.4L-7506.4,-3252.6L-7502.8,-3240.9L-7503.8,-3236.1L-7502.3,-3232.0L-7498.1,-3228.6L-7498.8,-3224.7L-7504.4,-3220.2L-7508.1,-3214.7L-7510.8,-3205.1L-7510.7,-3205.1L-7516.0,-3188.1L-7516.1,-3177.7L-7511.0,-3163.5L-7511.0,-3163.5L-7509.9,-3157.3L-7513.2,-3129.6L-7511.0,-3111.8L-7505.7,-3100.2L-7534.2,-3100.1L-7562.7,-3100.1L-7591.3,-3100.1L-7619.9,-3100.1L-7648.4,-3100.1L-7677.0,-3100.1L-7705.5,-3100.1L-7734.1,-3100.1L-7735.3,-3092.9L-7734.7,-3086.1L-7731.6,-3079.6L-7718.9,-3067.2L-7717.7,-3064.1L-7719.9,-3054.6L-7719.6,-3047.8L-7720.9,-3044.3L-7724.0,-3041.2L-7724.9,-3037.8ZM-7776.2,-3025.2L-7784.0,-3023.1L-7795.5,-3023.3L-7797.9,-3024.0L-7793.2,-3025.5L-7779.6,-3027.4L-7776.2,-3025.2Z"};
+
+// ═══════════════════════════════════════════════════════
+// LOCATIONS & NETWORK SOURCING CHECK (Configuration › Locations)
+// Where every shipping source and every internal plant sits, and — from the
+// Real Sales import — which internal plants were served from a source farther
+// than the closest one that ships the same product.
+//
+// Tables (saved with the scenario, seeded on first use):
+//   geo_sources        { abbr, code, name, lat, lon, active }   abbr = the shipment origin (ship-point source)
+//   geo_jobsites       { code, name, city, lat, lon, precision, active }   code = 4-digit SAP plant = internal Ship-To
+//   sourcing_families  { product, family }   product = demand-point product segment, e.g. BRS_IL(12)
+//   distance_overrides { abbr, code, miles } real road miles where the estimate is wrong
+//   sourcing_settings  [{ id:'default', road_factor, min_t, extra_mi, classes, lookback_days }]
+// Internal vs external comes from Demand Mapping › Customer class (xlmapClassify on the Sold-To).
+// ═══════════════════════════════════════════════════════
+
+const _geoFmt=n=>(n==null||isNaN(n))?'—':Math.round(n).toLocaleString('en-US');
+const GEO_DEFAULTS={id:'default',road_factor:1.25,min_t:100,extra_mi:25,classes:'INT',lookback_days:28};
+const GEO_K=Math.cos(28*Math.PI/180);
+const GEO_VIEW='-7365 -3085 335 650';          // Florida peninsula in the map's projected units
+const _geoUi={q:'',onlyShipped:true,limit:150};
+
+function geoEnsure(){
+  if(!Array.isArray(DB.geo_sources)||!DB.geo_sources.length)
+    DB.geo_sources=GEO_SEED_SOURCES.map(s=>({...s}));
+  if(!Array.isArray(DB.geo_jobsites)||!DB.geo_jobsites.length)
+    DB.geo_jobsites=GEO_SEED_SITES.map(r=>({code:r[0],name:r[1],city:r[2],lat:r[3],lon:r[4],precision:r[5],active:true}));
+  if(!Array.isArray(DB.sourcing_families)) DB.sourcing_families=[];
+  if(!Array.isArray(DB.distance_overrides)) DB.distance_overrides=[];
+  if(!Array.isArray(DB.sourcing_settings)||!DB.sourcing_settings.length) DB.sourcing_settings=[{...GEO_DEFAULTS}];
+}
+function geoSettings(){ geoEnsure(); return {...GEO_DEFAULTS,...DB.sourcing_settings[0]}; }
+const _geoNum=v=>{ const n=parseFloat(v); return isFinite(n)?n:null; };
+const _geoHasXY=o=>o&&_geoNum(o.lat)!=null&&_geoNum(o.lon)!=null;
+function _geoXY(lat,lon){ return [lon*GEO_K*100,-lat*100]; }
+
+function geoMiles(src,site){
+  const ov=(DB.distance_overrides||[]).find(o=>o.abbr===src.abbr&&String(o.code)===String(site.code)&&_geoNum(o.miles)!=null);
+  if(ov) return {mi:Math.round(_geoNum(ov.miles)),est:false};
+  const R=3958.8, r=Math.PI/180, la1=src.lat*r, la2=site.lat*r, dla=la2-la1, dlo=(site.lon-src.lon)*r;
+  const h=Math.sin(dla/2)**2+Math.cos(la1)*Math.cos(la2)*Math.sin(dlo/2)**2;
+  return {mi:Math.round(2*R*Math.asin(Math.sqrt(h))*geoSettings().road_factor),est:true};
+}
+
+// "BRS/DEM/BRS_IL(12)/BLK/INT" → product BRS_IL(12), presentation BLK
+function geoProdParts(name){
+  const s=String(name||'').split('/');
+  return s.length>=4?{product:s[2],pres:s[3]}:{product:s[0]||'',pres:''};
+}
+// BRS_IL(12) → IL · MIA_IL(08) → IL · TITAN_IL(10) → IL — the starting guess; the
+// Product families table overrides it (e.g. to keep IL(08) apart).
+function geoAutoFamily(product){
+  return String(product||'').toUpperCase().replace(/^[A-Z]+_/,'').replace(/\(.*?\)/g,'').trim()||String(product||'');
+}
+function geoFamilyOf(product){
+  const row=(DB.sourcing_families||[]).find(f=>f.product===product&&String(f.family||'').trim());
+  return row?row.family.trim().toUpperCase():geoAutoFamily(product);
+}
+function geoFamKey(name){ const p=geoProdParts(name); return geoFamilyOf(p.product)+(p.pres?' '+p.pres:''); }
+
+function geoIsInternal(r){
+  const classes=String(geoSettings().classes||'INT').split(/[\s,]+/).map(s=>s.trim().toUpperCase()).filter(Boolean);
+  const key=String(r.sold_to||'')||String(r.ship_to||'');
+  let cls=r.customer_type||'';
+  if(typeof xlmapClassify==='function'){ if(!XLMAP&&typeof xlmapLoad==='function') xlmapLoad(); if(XLMAP) cls=xlmapClassify(key).value; }
+  return classes.includes(String(cls).toUpperCase());
+}
+
+// Was the closer source able to supply? Read from the Roll: the demand points that ship this
+// family at that source → their products → the silos holding them → recorded end-of-day stock.
+function geoSourceState(abbr,famKey,from,to){
+  const dpProds=p=>(p?.props?.products||[]).map(x=>typeof x==='string'?x:x&&x.product_id).filter(Boolean)
+    .map(pid=>{ const i=pid.indexOf('='); return i>0?pid.slice(0,i):pid; });
+  const dps=DB.elements.filter(e=>e.type==='demand_point'&&String(e.name||'').startsWith(abbr+'/')&&geoFamKey(e.name)===famKey);
+  if(!dps.length) return {status:'review',why:`No ${famKey} demand point at ${abbr} in the Roll to read stock from.`};
+  const pids=new Set(dps.flatMap(dpProds));
+  const facs=new Set(dps.map(d=>d.assigned_facility_id||d.facility_id).filter(Boolean));
+  const silos=DB.elements.filter(e=>(e.type==='bulk_silo'||e.type==='packed_silo')&&facs.has(e.assigned_facility_id||e.facility_id)
+    &&getSiloProducts(e).some(p=>pids.has(p)));
+  if(!silos.length) return {status:'review',why:`No silo holding ${famKey} at ${abbr} in the Roll.`};
+  const ids=new Set(silos.map(s=>s.id));
+  const tpp=s=>s.type==='packed_silo'?_siloTPP(s):1;
+  const minT=silos.reduce((a,s)=>a+(parseFloat(s.props?.min_level)||0)*tpp(s),0);
+  const capT=silos.reduce((a,s)=>a+_siloMaxT(s),0);
+  const perDay={};
+  (DB.real_inventory_daily||[]).forEach(r=>{
+    if(!ids.has(r.silo_id)||r.date<from||r.date>to) return;
+    (perDay[r.date]=perDay[r.date]||{})[r.silo_id]=parseFloat(r.eod_volume_t)||0;   // last record per silo·day wins
+  });
+  const days=Object.keys(perDay).sort();
+  if(!days.length) return {status:'review',why:`No actual inventory recorded at ${abbr} for ${famKey} that week — confirm in the meeting.`};
+  const tot=days.map(d=>Object.values(perDay[d]).reduce((a,b)=>a+b,0));
+  const floor=Math.max(minT,capT*0.05);
+  const below=tot.filter(v=>v<floor).length, low=Math.min(...tot), avg=tot.reduce((a,b)=>a+b,0)/tot.length;
+  if(below) return {status:'con',why:`${abbr} was below ${minT>0?'min':'5% of capacity'} on ${below} of ${days.length} day(s) (low ${_geoFmt(low)} t vs ${_geoFmt(floor)} t).`};
+  return {status:'opp',why:`${abbr} held ${_geoFmt(avg)} t on average${capT?` (${Math.round(avg/capT*100)}% of capacity)`:''}, never below min.`};
+}
+
+// The check itself. Week = the 7 days before dateStr (the report date).
+function geoSourcingCheck(dateStr,overrides){
+  geoEnsure();
+  const st=geoSettings(), to=_addDays(dateStr,-1), from=_addDays(dateStr,-7), stockFrom=_addDays(from,-(st.lookback_days||28));
+  const srcs=DB.geo_sources.filter(s=>s.active!==false&&_geoHasXY(s)).map(s=>({...s,lat:+s.lat,lon:+s.lon}));
+  const srcBy=Object.fromEntries(srcs.map(s=>[s.abbr,s]));
+  const sites=Object.fromEntries(DB.geo_jobsites.filter(j=>j.active!==false&&_geoHasXY(j)).map(j=>[String(j.code),{...j,lat:+j.lat,lon:+j.lon}]));
+  const ships=DB.real_shipments_daily||[];
+  // a source "ships" a product family if it shipped it to anyone within the lookback window
+  const stocks={};
+  ships.forEach(r=>{ if(r.date>=stockFrom&&r.date<=to) (stocks[r.origin]=stocks[r.origin]||new Set()).add(geoFamKey(r.product)); });
+
+  const groups={}, unlocated={}, unknownSrc={};
+  let intT=0;
+  ships.forEach(r=>{
+    if(r.date<from||r.date>to||!geoIsInternal(r)) return;
+    const t=parseFloat(r.volume)||0; if(t<=0) return;
+    intT+=t;
+    const code=String(r.ship_to||''), fk=geoFamKey(r.product);
+    if(!sites[code]){ const u=unlocated[code]=unlocated[code]||{code,name:r.ship_to_name||'',t:0}; u.t+=t; return; }
+    if(!srcBy[r.origin]){ unknownSrc[r.origin]=(unknownSrc[r.origin]||0)+t; return; }
+    const g=groups[code+'|'+fk]=groups[code+'|'+fk]||{code,fk,byOrigin:{}};
+    g.byOrigin[r.origin]=(g.byOrigin[r.origin]||0)+t;
+  });
+
+  const rows=[]; let evalT=0, nearT=0;
+  Object.values(groups).forEach(g=>{
+    const site=sites[g.code];
+    const cands=srcs.filter(s=>stocks[s.abbr]&&stocks[s.abbr].has(g.fk)).map(s=>({s,...geoMiles(s,site)})).sort((a,b)=>a.mi-b.mi);
+    if(!cands.length) return;
+    const best=cands[0];
+    Object.entries(g.byOrigin).forEach(([o,t])=>{
+      const m=geoMiles(srcBy[o],site), extra=m.mi-best.mi;
+      evalT+=t;
+      if(extra<=st.extra_mi){ nearT+=t; return; }
+      if(t<st.min_t) return;
+      const auto=geoSourceState(best.s.abbr,g.fk,from,to);
+      const key=g.code+'|'+g.fk+'|'+o, ov=overrides&&overrides[key];
+      rows.push({key,code:g.code,name:site.name,city:site.city||'',lat:site.lat,lon:site.lon,fam:g.fk,t:Math.round(t),
+        from:o,fromMi:m.mi,to:best.s.abbr,toMi:best.mi,extra,est:m.est||best.est,
+        status:(ov&&ov.status)||auto.status,auto:auto.status,ov:(ov&&ov.status)||'',
+        why:(ov&&ov.status&&ov.status!==auto.status)?`Set in the meeting. The Roll's reading: ${auto.why}`:auto.why,note:(ov&&ov.note)||'',manual:!!(ov&&ov.status&&ov.status!==auto.status)});
+    });
+  });
+  const rank={opp:0,review:1,con:2};
+  rows.sort((a,b)=>rank[a.status]-rank[b.status]||b.t*b.extra-a.t*a.extra);
+  rows.forEach((r,i)=>r.n=i+1);
+  const sum=s=>rows.filter(r=>r.status===s).reduce((a,r)=>a+r.t,0);
+  return {from,to,rows,intT:Math.round(intT),evalT:Math.round(evalT),nearT:Math.round(nearT),
+    share:evalT>0?nearT/evalT:null,oppT:sum('opp'),conT:sum('con'),revT:sum('review'),
+    unlocated:Object.values(unlocated).sort((a,b)=>b.t-a.t),unknownSrc,settings:st,
+    sources:srcs.map(s=>({abbr:s.abbr,lat:s.lat,lon:s.lon,name:s.name})),
+    sites:Object.values(sites).filter(j=>Object.values(groups).some(g=>g.code===j.code)).map(j=>({code:j.code,name:j.name,lat:j.lat,lon:j.lon}))};
+}
+
+// ── Map (shared by the Locations tab and the weekly report) ────────────
+// c = colours as CSS values, so the Roll's theme and the report's palette both fit.
+function geoMapSVG(o){
+  const c=o.c, P=_geoXY, out=[];
+  const ln=(a,b,s)=>`<line x1="${a[0].toFixed(1)}" y1="${a[1].toFixed(1)}" x2="${b[0].toFixed(1)}" y2="${b[1].toFixed(1)}" ${s} vector-effect="non-scaling-stroke"/>`;
+  out.push(`<rect x="-7400" y="-3120" width="420" height="720" fill="${c.sea}"/>`);
+  ['ga','al','fl'].forEach(k=>out.push(`<path d="${GEO_PATHS[k]}" fill="${k==='fl'?c.land:c.nb}" stroke="${c.coast}" stroke-width="1" vector-effect="non-scaling-stroke"/>`));
+  const srcBy=Object.fromEntries(o.sources.map(s=>[s.abbr,s]));
+  const nearest=site=>{ let b=null; o.sources.forEach(s=>{ const m=geoMiles(s,site).mi; if(!b||m<b.mi) b={s,mi:m}; }); return b; };
+  if(o.spokes) o.sites.forEach(j=>{ const b=nearest(j); if(b) out.push(ln(P(j.lat,j.lon),P(b.s.lat,b.s.lon),`stroke="${c.muted}" stroke-width="0.7" opacity=".45"`)); });
+  o.sites.forEach(j=>{ const p=P(j.lat,j.lon), dim=o.highlight&&!o.highlight.has(String(j.code));
+    out.push(`<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${o.highlight&&!dim?3:2}" fill="${o.highlight&&!dim?c.closest:c.muted}" opacity="${dim?.25:.9}"><title>${esc(j.name)} (${esc(j.code)})</title></circle>`); });
+  (o.flows||[]).forEach((f,i)=>{ const a=P(f.lat,f.lon), fs=srcBy[f.from], ts=srcBy[f.to]; if(!fs||!ts) return;
+    const fa=P(fs.lat,fs.lon), ta=P(ts.lat,ts.lon), mx=(fa[0]+a[0])/2, my=(fa[1]+a[1])/2, dx=a[0]-fa[0], dy=a[1]-fa[1], k=i%2?.18:-.18;
+    const col=f.status==='opp'?c.opp:f.status==='con'?c.con:c.review;
+    out.push(`<path d="M${fa[0].toFixed(1)} ${fa[1].toFixed(1)} Q${(mx-dy*k).toFixed(1)} ${(my+dx*k).toFixed(1)} ${a[0].toFixed(1)} ${a[1].toFixed(1)}" fill="none" stroke="${col}" stroke-width="2.6" stroke-linecap="round" ${f.status==='review'?'stroke-dasharray="1 4"':''} vector-effect="non-scaling-stroke"><title>${esc(f.name)}: served from ${esc(f.from)} ≈${f.fromMi} mi</title></path>`);
+    out.push(ln(ta,a,`stroke="${c.closest}" stroke-width="2" stroke-dasharray="4 3"`)); });
+  o.sources.forEach(s=>{ const p=P(s.lat,s.lon), right=p[0]<-7240;
+    const twins=o.sources.filter(t=>{ const q=P(t.lat,t.lon); return Math.hypot(q[0]-p[0],q[1]-p[1])<10; });
+    const dy=(twins.indexOf(s)-(twins.length-1)/2)*13;
+    out.push(`<rect x="${(p[0]-4.5).toFixed(1)}" y="${(p[1]-4.5).toFixed(1)}" width="9" height="9" rx="1.5" fill="${c.ink}" stroke="${c.surf}" stroke-width="1.5" vector-effect="non-scaling-stroke"><title>${esc(s.abbr)} — ${esc(s.name||'')}</title></rect>`);
+    out.push(`<text x="${(p[0]+(right?-8:8)).toFixed(1)}" y="${(p[1]+4+dy).toFixed(1)}" text-anchor="${right?'end':'start'}" font-size="12" font-weight="700" fill="${c.ink}" stroke="${c.surf}" stroke-width="3" paint-order="stroke" font-family="system-ui,sans-serif">${esc(s.abbr)}</text>`); });
+  (o.flows||[]).forEach(f=>{ const p=P(f.lat,f.lon), col=f.status==='opp'?c.oppBadge:f.status==='con'?c.conBadge:c.reviewBadge;
+    out.push(`<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="7.5" fill="${col}" stroke="${c.surf}" stroke-width="1.5" vector-effect="non-scaling-stroke"/>`);
+    out.push(`<text x="${p[0].toFixed(1)}" y="${(p[1]+3.6).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="${c.badgeTx||'#fff'}" font-family="system-ui,sans-serif">${f.n}</text>`); });
+  return `<svg viewBox="${GEO_VIEW}" preserveAspectRatio="xMidYMid meet" style="display:block;width:100%;height:100%" role="img" aria-label="Florida sourcing map">${out.join('')}</svg>`;
+}
+
+// ── Configuration › Locations ───────────────────────────────────────────
+function geoSet(table,key,field,val){
+  geoEnsure();
+  const keyOf={geo_sources:r=>r.abbr,geo_jobsites:r=>String(r.code),sourcing_families:r=>r.product,distance_overrides:r=>r.abbr+'|'+r.code,sourcing_settings:r=>r.id}[table];
+  const row=DB[table].find(r=>keyOf(r)===key); if(!row) return;
+  if(['lat','lon','road_factor','min_t','extra_mi','lookback_days','miles'].includes(field)){
+    const n=_geoNum(val);
+    if(val!==''&&n==null){ statMsg('⚠ Not a number: '+val); geoRender(); return; }
+    if(field==='lat'&&n!=null&&(n<24||n>31.5)){ statMsg('⚠ Latitude outside Florida (24–31.5)'); geoRender(); return; }
+    if(field==='lon'&&n!=null&&(n<-88||n>-79.5)){ statMsg('⚠ Longitude outside Florida (−88 to −79.5)'); geoRender(); return; }
+    row[field]=n;
+  } else row[field]=(field==='active')?!!val:String(val).trim();
+  if(typeof autoSave==='function') autoSave();
+  geoRender();
+}
+function geoAddJobsite(code,name){
+  geoEnsure();
+  const lat=_geoNum(document.getElementById('geo-add-lat-'+code)?.value), lon=_geoNum(document.getElementById('geo-add-lon-'+code)?.value);
+  if(lat==null||lon==null||lat<24||lat>31.5||lon<-88||lon>-79.5){ statMsg('⚠ Enter a Florida latitude and longitude'); return; }
+  if(DB.geo_jobsites.some(j=>String(j.code)===String(code))){ statMsg('Plant '+code+' already listed'); return; }
+  DB.geo_jobsites.push({code:String(code),name:name||String(code),city:'',lat,lon,precision:'M',active:true});
+  if(typeof autoSave==='function') autoSave(); geoRender(); statMsg('Plant '+code+' added');
+}
+function geoAddFamilies(){
+  geoEnsure();
+  const have=new Set(DB.sourcing_families.map(f=>f.product));
+  let n=0;
+  [...new Set((DB.real_shipments_daily||[]).map(r=>geoProdParts(r.product).product))].filter(Boolean).sort().forEach(p=>{
+    if(!have.has(p)){ DB.sourcing_families.push({product:p,family:geoAutoFamily(p)}); n++; } });
+  if(typeof autoSave==='function') autoSave(); geoRender(); statMsg(n?n+' product(s) added to the family table':'All shipped products are already listed');
+}
+function geoAddOverride(){
+  geoEnsure();
+  const abbr=document.getElementById('geo-ov-src')?.value, code=String(document.getElementById('geo-ov-code')?.value||'').trim(), mi=_geoNum(document.getElementById('geo-ov-mi')?.value);
+  if(!abbr||!code||mi==null||mi<=0){ statMsg('⚠ Pick a source, a plant code and the road miles'); return; }
+  const ex=DB.distance_overrides.find(o=>o.abbr===abbr&&String(o.code)===code);
+  if(ex) ex.miles=mi; else DB.distance_overrides.push({abbr,code,miles:mi});
+  if(typeof autoSave==='function') autoSave(); geoRender();
+}
+function geoDel(table,key){
+  const keyOf={sourcing_families:r=>r.product,distance_overrides:r=>r.abbr+'|'+r.code}[table];
+  DB[table]=DB[table].filter(r=>keyOf(r)!==key);
+  if(typeof autoSave==='function') autoSave(); geoRender();
+}
+function geoSearch(v){ _geoUi.q=v; geoRender(true); }
+function geoRender(keepFocus){
+  const el=document.getElementById('cfg-panel-geo'); if(!el) return;
+  const a=document.activeElement, focusId=keepFocus&&a&&a.id, caret=focusId&&a.selectionStart;
+  el.innerHTML=geoPanelHTML();
+  if(focusId){ const f=document.getElementById(focusId); if(f){ f.focus(); try{ f.setSelectionRange(caret,caret); }catch(e){} } }
+}
+
+function geoPanelHTML(){
+  geoEnsure();
+  const st=geoSettings();
+  const inp=(table,key,field,val,w,ph)=>`<input class="fi" style="padding:3px 6px;font-size:10px;width:${w||'100%'}" value="${esc(val??'')}" placeholder="${esc(ph||'')}" onchange="geoSet('${table}','${esc(key)}','${field}',this.value)">`;
+  const chk=(table,key,on)=>`<input type="checkbox" ${on!==false?'checked':''} onchange="geoSet('${table}','${esc(key)}','active',this.checked)">`;
+  const th=s=>`<th style="text-align:left;padding:4px 6px;font-family:var(--mono);font-size:8.5px;color:var(--text-dim);letter-spacing:.5px;text-transform:uppercase;border-bottom:1px solid var(--border)">${s}</th>`;
+  const td=(s,extra)=>`<td style="padding:3px 6px;border-bottom:1px solid var(--border);font-size:10.5px;${extra||''}">${s}</td>`;
+  const sec=t=>`<div class="modal-sec-title" style="margin-top:14px">${t}</div>`;
+  const srcs=DB.geo_sources, active=srcs.filter(s=>s.active!==false&&_geoHasXY(s)).map(s=>({...s,lat:+s.lat,lon:+s.lon}));
+
+  // internal tons per ship-to over the last 90 days of shipments
+  const ships=DB.real_shipments_daily||[];
+  const lastDate=ships.reduce((m,r)=>r.date>m?r.date:m,'');
+  const since=lastDate?_addDays(lastDate,-89):'';
+  const intT={}, intName={};
+  ships.forEach(r=>{ if(r.date>=since&&geoIsInternal(r)){ const k=String(r.ship_to||''); intT[k]=(intT[k]||0)+(parseFloat(r.volume)||0); intName[k]=intName[k]||r.ship_to_name; } });
+  const shippedCodes=new Set(Object.keys(intT));
+  const q=_geoUi.q.trim().toLowerCase();
+  let list=DB.geo_jobsites.filter(j=>(!_geoUi.onlyShipped||!ships.length||shippedCodes.has(String(j.code)))
+    &&(!q||(j.code+' '+j.name+' '+(j.city||'')).toLowerCase().includes(q)));
+  list.sort((x,y)=>(intT[y.code]||0)-(intT[x.code]||0)||String(x.code).localeCompare(String(y.code)));
+  const shown=list.slice(0,_geoUi.limit);
+  const unlocated=Object.keys(intT).filter(k=>!DB.geo_jobsites.some(j=>String(j.code)===k&&_geoHasXY(j))).sort((x,y)=>intT[y]-intT[x]);
+
+  const mapSites=DB.geo_jobsites.filter(j=>j.active!==false&&_geoHasXY(j)&&(!ships.length||shippedCodes.has(String(j.code)))).map(j=>({...j,lat:+j.lat,lon:+j.lon}));
+  const hl=q?new Set(list.map(j=>String(j.code))):null;
+  const map=geoMapSVG({sources:active,sites:mapSites,spokes:true,highlight:hl,
+    c:{sea:'var(--bg)',land:'var(--surface2)',nb:'var(--surface)',coast:'var(--border2)',muted:'var(--text-dim)',closest:'var(--blue)',ink:'var(--text)',surf:'var(--surface)',opp:'var(--amber)',con:'var(--text-dim)',review:'var(--text-dim)',oppBadge:'#b47d00',conBadge:'#666',reviewBadge:'#888'}});
+
+  // preview of this week's check
+  const pv=ships.length?geoSourcingCheck(new Date()._ymd()):null;
+  const preview=!pv?`<div class="fhint">Import Real Sales (Data Sources) to run the check.</div>`
+   :`<div style="font-size:10.5px;color:var(--text)">Last 7 days (${pv.from} → ${pv.to}): <b>${pv.share!=null?(pv.share*100).toFixed(1)+'%':'—'}</b> of internal volume came from the closest source (±${st.extra_mi} mi) ·
+     <b>${pv.rows.length}</b> flagged (${_geoFmt(pv.oppT)} t opportunity, ${_geoFmt(pv.conT)} t constrained, ${_geoFmt(pv.revT)} t to review)
+     ${pv.unlocated.length?` · <span style="color:var(--amber)">${pv.unlocated.length} internal plant(s) without coordinates</span>`:''}
+     ${Object.keys(pv.unknownSrc).length?` · <span style="color:var(--text-dim)">not evaluated — origins without a location: ${Object.entries(pv.unknownSrc).map(([k,v])=>esc(k)+' '+_geoFmt(v)+' t').join(', ')}</span>`:''}</div>`;
+
+  const fams=DB.sourcing_families;
+  const shippedProducts=[...new Set(ships.map(r=>geoProdParts(r.product).product))].filter(Boolean);
+  const missingFam=shippedProducts.filter(p=>!fams.some(f=>f.product===p)).length;
+
+  return `<div class="modal-body" style="max-width:1200px">
+    <div class="fhint" style="margin-bottom:8px">Where the shipping sources and the internal plants are, and how far apart. Used by the <b>Network Sourcing Check</b> in the Weekly Report: an internal plant (customer class ${esc(st.classes)} in Demand Mapping) served from a source more than ${st.extra_mi} mi farther than the closest source shipping the same product family.
+      Distances are estimated road miles = straight line × ${st.road_factor}; enter real road miles below where the estimate is wrong.</div>
+    <div style="background:var(--surface2);border:1px solid var(--border);padding:8px 10px;margin-bottom:10px">${preview}</div>
+
+    <div style="display:grid;grid-template-columns:300px 1fr;gap:16px;align-items:start">
+      <div style="border:1px solid var(--border);height:580px;background:var(--bg)">${map}</div>
+      <div>
+        ${sec('Check settings')}
+        <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:8px">
+          <div class="ff"><div class="fl">Road factor</div>${inp('sourcing_settings','default','road_factor',st.road_factor)}</div>
+          <div class="ff"><div class="fl">Min tons / week</div>${inp('sourcing_settings','default','min_t',st.min_t)}</div>
+          <div class="ff"><div class="fl">Extra miles to flag</div>${inp('sourcing_settings','default','extra_mi',st.extra_mi)}</div>
+          <div class="ff"><div class="fl">Customer classes</div>${inp('sourcing_settings','default','classes',st.classes,'100%','INT')}</div>
+          <div class="ff"><div class="fl">Stock lookback (d)</div>${inp('sourcing_settings','default','lookback_days',st.lookback_days)}</div>
+        </div>
+        <div class="fhint">A source counts as able to supply a product family if it shipped that family to anyone during the lookback.</div>
+
+        ${sec('Sources — shipment origins')}
+        <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Origin')}${th('Ship point')}${th('Name')}${th('Lat')}${th('Lon')}</tr></thead><tbody>
+        ${srcs.map(s=>`<tr>${td(chk('geo_sources',s.abbr,s.active))}${td('<b>'+esc(s.abbr)+'</b>')}${td(esc(s.code))}${td(esc(s.name||''))}
+          ${td(inp('geo_sources',s.abbr,'lat',s.lat,'80px'))}${td(inp('geo_sources',s.abbr,'lon',s.lon,'80px'))}</tr>`).join('')}
+        </tbody></table>
+        <div class="fhint">Origins are the Ship-point sources in Demand Mapping. TITAN S/N are purchased supply — off by default; tick them to include.</div>
+
+        ${sec(`Product families ${missingFam?`<span style="color:var(--amber);font-size:9px">· ${missingFam} shipped product(s) on the automatic guess</span>`:''}`)}
+        <div class="fhint">Products in the same family can replace each other (e.g. BRS_IL(12) and MIA_IL(11) → IL). Unlisted products use the automatic guess: drop the plant prefix and the (…) grade. Bulk and packed are never mixed.</div>
+        <table style="width:100%;border-collapse:collapse;margin-top:4px"><thead><tr>${th('Product')}${th('Family')}${th('Automatic guess')}${th('')}</tr></thead><tbody>
+        ${fams.map(f=>`<tr>${td(esc(f.product))}${td(inp('sourcing_families',f.product,'family',f.family,'110px'))}${td(esc(geoAutoFamily(f.product)),'color:var(--text-dim)')}
+          ${td(`<span class="tbl-act del" onclick="geoDel('sourcing_families','${esc(f.product)}')">✕</span>`)}</tr>`).join('')||`<tr>${td('<span style="color:var(--text-dim)">None yet — every product uses the automatic guess.</span>')}</tr>`}
+        </tbody></table>
+        <span class="tbl-act" onclick="geoAddFamilies()">+ List every shipped product</span>
+
+        ${sec('Road-mile overrides')}
+        <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Origin')}${th('Plant')}${th('Road miles')}${th('Estimate')}${th('')}</tr></thead><tbody>
+        ${DB.distance_overrides.map(o=>{ const s=active.find(x=>x.abbr===o.abbr), j=DB.geo_jobsites.find(x=>String(x.code)===String(o.code));
+          const est=s&&_geoHasXY(j)?Math.round(geoMiles({...s,abbr:'__'},{...j,lat:+j.lat,lon:+j.lon}).mi):null;
+          return `<tr>${td(esc(o.abbr))}${td(esc(o.code)+(j?' · '+esc(j.name):''))}${td(inp('distance_overrides',o.abbr+'|'+o.code,'miles',o.miles,'70px'))}${td(est!=null?'≈'+est+' mi':'—','color:var(--text-dim)')}
+          ${td(`<span class="tbl-act del" onclick="geoDel('distance_overrides','${esc(o.abbr+'|'+o.code)}')">✕</span>`)}</tr>`; }).join('')}
+        <tr>${td(`<select class="fi" id="geo-ov-src" style="padding:3px 6px;font-size:10px">${active.map(s=>`<option>${esc(s.abbr)}</option>`).join('')}</select>`)}
+          ${td('<input class="fi" id="geo-ov-code" placeholder="plant code" style="padding:3px 6px;font-size:10px;width:90px">')}
+          ${td('<input class="fi" id="geo-ov-mi" placeholder="miles" style="padding:3px 6px;font-size:10px;width:70px">')}
+          ${td('<span class="tbl-act" onclick="geoAddOverride()">+ Add</span>')}${td('')}</tr>
+        </tbody></table>
+      </div>
+    </div>
+
+    ${unlocated.length?`${sec(`<span style="color:var(--amber)">Internal plants with shipments but no location (${unlocated.length})</span>`)}
+      <div class="fhint">Not part of the check until they have coordinates. Right-click the spot in Google Maps to copy latitude, longitude.</div>
+      <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Ship-To')}${th('Name')}${th('Tons 90d')}${th('Lat')}${th('Lon')}${th('')}</tr></thead><tbody>
+      ${unlocated.slice(0,40).map(k=>`<tr>${td('<b>'+esc(k)+'</b>')}${td(esc(intName[k]||''))}${td(_geoFmt(intT[k]),'text-align:right')}
+        ${td(`<input class="fi" id="geo-add-lat-${esc(k)}" placeholder="28.15" style="padding:3px 6px;font-size:10px;width:80px">`)}
+        ${td(`<input class="fi" id="geo-add-lon-${esc(k)}" placeholder="-80.64" style="padding:3px 6px;font-size:10px;width:80px">`)}
+        ${td(`<span class="tbl-act" onclick="geoAddJobsite('${esc(k)}','${esc(String(intName[k]||'').replace(/'/g,''))}')">+ Add</span>`)}</tr>`).join('')}
+      </tbody></table>`:''}
+
+    ${sec(`Internal plants (${DB.geo_jobsites.length} located)`)}
+    <div style="display:flex;gap:10px;align-items:center;margin-bottom:6px">
+      <input class="fi" id="geo-q" placeholder="Search code, name or city — also highlights the map" value="${esc(_geoUi.q)}" oninput="geoSearch(this.value)" style="max-width:320px;padding:4px 8px;font-size:10.5px">
+      <label style="font-size:10px;color:var(--text-dim)"><input type="checkbox" ${_geoUi.onlyShipped?'checked':''} onchange="_geoUi.onlyShipped=this.checked;geoRender()"> only plants with internal shipments (90d)</label>
+      <span style="font-size:10px;color:var(--text-dim);margin-left:auto">${list.length} shown${list.length>shown.length?` (first ${shown.length} — refine the search)`:''}</span>
+    </div>
+    <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Code')}${th('Name')}${th('City')}${th('Lat')}${th('Lon')}${th('Geocode')}${th('Nearest source')}${th('Tons 90d')}</tr></thead><tbody>
+    ${shown.map(j=>{ const near=_geoHasXY(j)?active.map(s=>({s,mi:geoMiles(s,{...j,lat:+j.lat,lon:+j.lon}).mi})).sort((a,b)=>a.mi-b.mi)[0]:null;
+      return `<tr>${td(chk('geo_jobsites',String(j.code),j.active))}${td('<b>'+esc(j.code)+'</b>')}${td(esc(j.name))}${td(esc(j.city||''),'color:var(--text-dim)')}
+        ${td(inp('geo_jobsites',String(j.code),'lat',j.lat,'80px'))}${td(inp('geo_jobsites',String(j.code),'lon',j.lon,'80px'))}
+        ${td({S:'street',A:'approx.',G:'general',N:'none',M:'manual'}[j.precision]||esc(j.precision||''),'color:var(--text-dim)')}
+        ${td(near?esc(near.s.abbr)+' ≈'+near.mi+' mi':'—')}${td(intT[j.code]?_geoFmt(intT[j.code]):'—','text-align:right')}</tr>`; }).join('')}
+    </tbody></table>
+  </div>`;
+}
+
+// ── Weekly report: the "Network sourcing check" page ─────────────────────
+// The report dialog lists the flagged rows with the status the Roll worked out; a status
+// changed there (what the meeting said) is kept per report week in this browser.
+const GEO_ST_LABEL={opp:'Opportunity',con:'Constrained',review:'Review'};
+const WR_SRC_KEY='avila_wr_src';
+function _wrSrcOverrides(from){ try{ const o=JSON.parse(localStorage.getItem(WR_SRC_KEY)||'null'); return o&&o.from===from?(o.ov||{}):{}; }catch(e){ return {}; } }
+function _wrSrcSet(from,key,val){
+  const ov=_wrSrcOverrides(from); if(val) ov[key]=val; else delete ov[key];
+  try{ localStorage.setItem(WR_SRC_KEY,JSON.stringify({from,ov})); }catch(e){}
+}
+function _wrSrcCheck(asof){
+  const from=_addDays(asof,-7), ov=_wrSrcOverrides(from);
+  return geoSourcingCheck(asof,Object.fromEntries(Object.entries(ov).map(([k,v])=>[k,{status:v}])));
+}
+function _wrSrcModalHTML(asof){
+  if(!(DB.real_shipments_daily||[]).length) return `<div style="font-size:10px;color:var(--text-dim)">No Real Sales imported — the sourcing page is left out.</div>`;
+  let chk; try{ chk=_wrSrcCheck(asof); }catch(e){ console.error('sourcing check',e); return `<div style="font-size:10px;color:var(--red)">Sourcing check failed — see console.</div>`; }
+  if(!chk.rows.length) return `<div style="font-size:10px;color:var(--text-dim)">${chk.from} → ${chk.to}: every internal plant was served from its closest source.</div>`;
+  const opt=(v,cur,lab)=>`<option value="${v}" ${v===cur?'selected':''}>${lab}</option>`;
+  return `<div style="font-size:10px;color:var(--text-dim);margin-bottom:4px">${chk.from} → ${chk.to}: internal plants served from a farther source. The status comes from the closer source's stock; change it if the meeting said otherwise.</div>
+    ${chk.rows.map(r=>{ const cur=r.ov;
+      return `<div style="display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--border);padding:3px 0;font-size:10.5px">
+        <div style="flex:1;min-width:0"><b>${esc(r.name)}</b> <span style="color:var(--text-dim)">${esc(r.fam)} · ${_geoFmt(r.t)} t · ${esc(r.from)}→${esc(r.to)} +${r.extra} mi</span></div>
+        <select class="fi" style="width:150px;padding:2px 4px;font-size:10px" onchange="_wrSrcSet('${chk.from}','${esc(r.key)}',this.value)">
+          ${opt('',cur,'Auto · '+GEO_ST_LABEL[r.auto])}${opt('opp',cur,'Opportunity')}${opt('con',cur,'Constrained')}${opt('review',cur,'Review')}</select></div>`; }).join('')}`;
+}
+function _wrSrcRefresh(){ const el=document.getElementById('wr-src'); if(el) el.innerHTML=_wrSrcModalHTML(document.getElementById('wr-date')?.value||new Date()._ymd()); }
+
+// The numbers and the map for the report page (drawn by srcPage in the wr-template).
+const WR_SRC_MAXROWS=12;
+function _wrSrcData(asof){
+  if(!(DB.real_shipments_daily||[]).length) return null;
+  const c=_wrSrcCheck(asof), rows=c.rows.slice(0,WR_SRC_MAXROWS);
+  const map=geoMapSVG({sources:c.sources,sites:c.sites,flows:rows,highlight:new Set(rows.map(r=>String(r.code))),
+    c:{sea:'var(--surf)',land:'var(--grid)',nb:'var(--surf)',coast:'var(--axis)',muted:'var(--ink2)',closest:'var(--ilx)',ink:'var(--ink)',surf:'var(--surf)',
+       opp:'var(--warn)',con:'var(--ink2)',review:'var(--axis)',oppBadge:'var(--warn)',conBadge:'var(--ink2)',reviewBadge:'var(--axis)',badgeTx:'var(--surf)'}});
+  return {from:c.from,to:c.to,share:c.share,evalT:c.evalT,oppT:c.oppT,conT:c.conT,revT:c.revT,more:c.rows.length-rows.length,
+    counts:{opp:c.rows.filter(r=>r.status==='opp').length,con:c.rows.filter(r=>r.status==='con').length,review:c.rows.filter(r=>r.status==='review').length},
+    rows:rows.map(r=>({n:r.n,name:r.name,code:r.code,city:r.city,fam:r.fam,t:r.t,from:r.from,fromMi:r.fromMi,to:r.to,toMi:r.toMi,extra:r.extra,est:r.est,status:r.status,why:r.why,manual:r.manual})),
+    unloc:{n:c.unlocated.length,t:Math.round(c.unlocated.reduce((a,u)=>a+u.t,0))},
+    unknown:Object.entries(c.unknownSrc).map(([k,v])=>k+' '+_geoFmt(v)+' t'),
+    st:{min_t:c.settings.min_t,extra_mi:c.settings.extra_mi,road_factor:c.settings.road_factor,classes:c.settings.classes},map};
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -38873,9 +39294,11 @@ function openWeeklyReport(){
   showModalContent(`
     <div class="modal-hdr"><span class="modal-title">📋 Weekly Network Report</span><span class="modal-close" onclick="closeModal()">✕</span></div>
     <div class="modal-body">
-      <div class="ff"><div class="fl">Report date</div><input class="fi" type="date" id="wr-date" value="${new Date()._ymd()}"></div>
+      <div class="ff"><div class="fl">Report date</div><input class="fi" type="date" id="wr-date" value="${new Date()._ymd()}" onchange="_wrSrcRefresh()"></div>
       <div class="ff" style="margin-top:10px"><div class="fl">Sub-regions to include</div>
         ${all.map(n=>`<label style="display:block;font-size:11px;margin:4px 0;cursor:pointer"><input type="checkbox" data-wr-region="${esc(n)}" ${on(n)?'checked':''}> ${esc(n)}</label>`).join('')}</div>
+      <div class="ff" style="margin-top:10px"><div class="fl">Network sourcing check (last page of the full report)</div>
+        <div id="wr-src" style="max-height:220px;overflow:auto">${_wrSrcModalHTML(new Date()._ymd())}</div></div>
       <div style="margin-top:10px;font-size:10px;color:var(--text-dim)">The full report gives each sub-region a summary table, a page per plant and a page for its terminals; the phone version is a short view of the same numbers. Real is the 7 days before the report date; the forecast is the current simulation for the 14 days after. The file holds plant data — share it accordingly.</div>
     </div>
     <div class="modal-footer" style="display:flex;gap:8px;justify-content:flex-end;padding:10px 14px">
@@ -38935,6 +39358,7 @@ function _wrLitePage(DATA, tpl){
 // lite = the phone version: same numbers, one line per product.
 function _wrHTML(asofStr, regions, lite){
   const data=_wrBuild(asofStr,regions);
+  if(!lite){ try{ data.sourcing=_wrSrcData(asofStr); }catch(e){ console.error('sourcing check',e); } }
   const tpl=document.getElementById(lite?'wr-lite-template':'wr-template').textContent.replace(/<(\/?)wr-script>/g,'<$1script>');
   const json=JSON.stringify(data).replace(/<\//g,'<\\/');
   return '<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">\n<style>body{margin:0}[hidden]{display:none!important}</style></head><body>\n'
@@ -39084,6 +39508,18 @@ svg text{font-family:var(--sans)}
 .tools button{font:700 10.5px/1 var(--mono);letter-spacing:.8px;text-transform:uppercase;padding:8px 12px;border:1px solid var(--axis);border-radius:3px;background:var(--surf);color:var(--ink);cursor:pointer}
 .tools button:hover{border-color:var(--ink)}
 .tools button:focus-visible{outline:2px solid var(--ilx);outline-offset:2px}
+/* Network sourcing check page */
+.chip.opp{color:var(--warn)}.chip.con,.chip.review{color:var(--ink2)}
+.srcg{display:grid;grid-template-columns:236px minmax(0,1fr);gap:18px;align-items:start;flex:1;min-height:0}
+.srcm{height:458px;border:1px solid var(--line);border-radius:4px;overflow:hidden}
+.srct{width:100%;border-collapse:collapse;font-size:11px;font-variant-numeric:tabular-nums}
+.srct th{font:700 9px/1.3 var(--mono);letter-spacing:.8px;text-transform:uppercase;color:var(--ink2);text-align:left;border-bottom:1px solid var(--axis);padding:3px 5px}
+.srct td{border-bottom:1px solid var(--line);padding:5px;vertical-align:top}
+.srct .r{text-align:right;white-space:nowrap}
+.srct .nb{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:50%;font:700 10px/1 var(--sans);color:var(--surf)}
+.srct .nb.opp{background:var(--warn)}.srct .nb.con{background:var(--ink2)}.srct .nb.review{background:var(--axis);color:var(--ink)}
+.srct .w{font-size:10px;color:var(--ink2);margin-top:2px}
+.srct .cl{color:var(--ilx)}
 </style>
 
 <div class="outer" id="root"></div>
@@ -39269,8 +39705,42 @@ function termPage(terms,pageNo){
     ${foot()}</div></div>`;
 }
 
+// Network sourcing check: internal plants served from a farther source than the closest one shipping the product.
+function srcPage(S,pageNo){
+  const W={opp:'Opportunity',con:'Constrained',review:'Review'}, M={opp:'▲',con:'●',review:'?'};
+  const top=S.rows.find(r=>r.status==='opp');
+  const headline=top?`${top.name} got ${fmt(top.t)} t of ${top.fam} from ${top.from} — ${top.to} is ${top.extra} mi closer and had stock`
+    :(S.rows.length?'Every off-closest shipment this week was forced by supply at the closer source':'Every internal plant was served from its closest source');
+  const st=S.counts.opp?'warn':'good', pct=S.share!=null?Math.round(S.share*1000)/10:null;
+  const Kp=[['From closest source',pct,'%','of '+fmt(S.evalT)+' t internal','closest ± '+S.st.extra_mi+' mi'],
+    ['Opportunity',S.oppT,'t',S.counts.opp+' plant·product','closer source had stock'],
+    ['Constrained',S.conT,'t',S.counts.con+' plant·product','closer source was short'],
+    ['To review',S.revT,'t',S.counts.review+' plant·product','no stock data in the Roll'],
+    ['Not located',S.unloc.t,'t',S.unloc.n+' plant(s)','add them in Locations']];
+  const rows=S.rows.map(r=>`<tr><td><span class="nb ${r.status}">${r.n}</span></td>
+    <td><b>${esc(r.name)}</b><div class="w">${esc(r.code)} · ${esc(r.fam)}${r.city?' · '+esc(r.city):''}</div><div class="w">${esc(r.why)}</div></td>
+    <td class="r">${fmt(r.t)}</td>
+    <td class="r"><b>${esc(r.from)}</b> ${r.fromMi}<br><span class="cl"><b>${esc(r.to)}</b> ${r.toMi}</span></td>
+    <td class="r"><b>+${r.extra}</b>${r.est?'<div class="w">est.</div>':''}</td>
+    <td><span class="chip ${r.status}"><span aria-hidden="true">${M[r.status]}</span>${W[r.status]}</span>${r.manual?'<div class="w">set in meeting</div>':''}</td></tr>`).join('');
+  const notes=[S.more>0?`${S.more} more flagged row(s) not shown — see Configuration › Locations in the Roll`:'',
+    S.unknown.length?'Origins without a location, not evaluated: '+esc(S.unknown.join(', ')):''].filter(Boolean).join(' · ');
+  return `<div class="scroll"><div class="sheet">
+    ${head('Network · Sourcing','Network sourcing check','Page '+pageNo+' · Network sourcing')}
+    <div class="lead one"><div>${chip(st)}<h2>${esc(headline)}</h2></div></div>
+    <div class="kpis">${Kp.map(k=>`<div class="kpi"><div class="eyebrow">${k[0]}</div><div class="v">${k[1]==null?'—':(k[2]==='%'?k[1]:fmt(k[1]))}<small>${k[2]}</small></div><div class="s">${esc(k[3])}<br>${esc(k[4])}</div></div>`).join('')}</div>
+    <section class="sec" style="flex:1;min-height:0"><div class="sh"><h3>Internal plants served from a farther source</h3><span>Shipments ${esc(S.from)} → ${esc(S.to)} · road miles</span></div>
+      ${S.rows.length?`<div class="srcg"><div class="srcm">${S.map}</div><div><table class="srct"><thead><tr><th></th><th>Plant</th><th class="r">Tons</th><th class="r">From · closest</th><th class="r">Extra</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>
+        <div class="legend" style="margin-top:8px"><span><i style="background:var(--warn)"></i>served from · opportunity</span><span><i style="background:var(--ink2)"></i>served from · constrained</span><span><i style="background:var(--ilx)"></i>closest source (dashed)</span></div>
+        ${notes?`<p class="keys" style="margin-top:6px">${notes}</p>`:''}</div></div>`:'<p class="keys">Nothing to flag this week.</p>'}</section>
+    <p class="keys">Internal = customer class ${esc(S.st.classes)} in Demand Mapping. Flagged when a plant received at least <b>${fmt(S.st.min_t)} t</b> of a product family in the week from a source more than <b>${S.st.extra_mi} mi</b> farther than the closest source that shipped that family in the last weeks.
+      <b>Opportunity</b> = the closer source stayed above its silo minimum all week · <b>Constrained</b> = it went below · <b>Review</b> = the Roll has no stock readings for it. Miles are straight line × ${S.st.road_factor} unless a real road distance is set (est. = estimated). No landing cost here — that analysis stays in Power BI.</p>
+    ${foot()}</div></div>`;
+}
+
 const pages=[];
 DATA.regions.forEach(r=>{ if(r.summary&&r.summary.length) pages.push({rg:r.region,tab:r.region+' summary',sum:true,fn:n=>sumPage(r,n)}); r.plants.forEach(p=>pages.push({rg:r.region,tab:r.region+' plant · '+p.name,fn:n=>plantPage(p,n)})); if(r.terms.length) pages.push({rg:r.region,tab:r.region+' terminals',fn:n=>termPage(r.terms,n)}); });
+if(DATA.sourcing) pages.push({rg:'Network',tab:'Network sourcing',fixed:true,fn:n=>srcPage(DATA.sourcing,n)});
 const root=document.getElementById('root');
 root.innerHTML=`<div class="bar"><div class="sample">Scenario “${esc(DATA.scenario)}” · exported ${DATA.asof}</div><div class="pages">${pages.map((p,i)=>`<span class="on">${i+1} · ${esc(p.tab)}</span>`).join('')}</div></div>`;
 // Each page starts with tall charts and shrinks them until the content fits its Letter sheet.
@@ -39295,8 +39765,8 @@ document.addEventListener('click',async ev=>{ const btn=ev.target.closest('[data
   catch(e){ const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=btn.getAttribute('data-copy')+'.png'; a.click(); msg.textContent='Copying was blocked, so the image was downloaded instead.'; } });
 function render(pg,i){ RG=pg.rg; SZ=pg.sz; charts.length=0; pg.el.innerHTML=`<div class="tools"><button type="button" data-copy="${esc(pg.tab)}">Copy page as image</button><span role="status"></span></div>`+pg.fn(i+1); pg.charts=charts.slice();
   pg.charts.forEach(([id,g,H])=>invChart(document.getElementById(id),g,H)); const sh=pg.el.querySelector('.sheet'); return sh.scrollHeight-sh.clientHeight; }
-pages.forEach((pg,i)=>{ pg.el=document.createElement('div'); root.appendChild(pg.el); pg.sz={H:150,RH:26,TP:5,TF:11.5}; let guard=0;
-  while(render(pg,i)>0&&guard++<60){ if(pg.sum){ if(pg.sz.TP>0.5) pg.sz.TP-=0.5; else if(pg.sz.TF>9) pg.sz.TF-=0.5; else break; } else if(pg.sz.H>100) pg.sz.H-=5; else if(pg.sz.RH>18) pg.sz.RH-=2; else if(pg.sz.H>72) pg.sz.H-=4; else break; } });
+pages.forEach((pg,i)=>{ pg.el=document.createElement('div'); root.appendChild(pg.el); pg.sz={H:150,RH:26,TP:5,TF:11.5}; let guard=0; if(pg.fixed) render(pg,i);
+  while(!pg.fixed&&render(pg,i)>0&&guard++<60){ if(pg.sum){ if(pg.sz.TP>0.5) pg.sz.TP-=0.5; else if(pg.sz.TF>9) pg.sz.TF-=0.5; else break; } else if(pg.sz.H>100) pg.sz.H-=5; else if(pg.sz.RH>18) pg.sz.RH-=2; else if(pg.sz.H>72) pg.sz.H-=4; else break; } });
 let t; window.addEventListener('resize',()=>{clearTimeout(t);t=setTimeout(()=>pages.forEach(pg=>pg.charts.forEach(([id,g,H])=>invChart(document.getElementById(id),g,H))),150);});
 })();
 </wr-script>
