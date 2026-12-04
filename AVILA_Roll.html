@@ -38752,6 +38752,10 @@ function geoIsInternal(r){
   if(typeof xlmapClassify==='function'){ if(!XLMAP&&typeof xlmapLoad==='function') xlmapLoad(); if(XLMAP) cls=xlmapClassify(key).value; }
   return classes.includes(String(cls).toUpperCase());
 }
+// An internal row's plant is its Sold-To — the 4-digit SAP plant code the Locations list is keyed
+// on. The Ship-To is the 8-digit delivery number. Older imports without a Sold-To use the Ship-To.
+function geoPlantCode(r){ const s=String(r.sold_to||'').trim(); return s&&s!=='0'?s:String(r.ship_to||'').trim(); }
+function geoPlantName(r){ return r.sold_to_name||r.ship_to_name||''; }
 
 // Was the closer source able to supply? Read from the Roll: the demand points that ship this
 // family at that source → their products → the silos holding them → recorded end-of-day stock.
@@ -38791,6 +38795,7 @@ function geoSourcingCheck(dateStr,overrides){
   const srcBy=Object.fromEntries(srcs.map(s=>[s.abbr,s]));
   const sites=Object.fromEntries(DB.geo_jobsites.filter(j=>j.active!==false&&_geoHasXY(j)).map(j=>[String(j.code),{...j,lat:+j.lat,lon:+j.lon}]));
   const ships=DB.real_shipments_daily||[];
+  const srcCodes=new Set(DB.geo_sources.map(s=>String(s.code)));
   // a source "ships" a product family if it shipped it to anyone within the lookback window
   const stocks={};
   ships.forEach(r=>{ if(r.date>=stockFrom&&r.date<=to) (stocks[r.origin]=stocks[r.origin]||new Set()).add(geoFamKey(r.product)); });
@@ -38800,9 +38805,10 @@ function geoSourcingCheck(dateStr,overrides){
   ships.forEach(r=>{
     if(r.date<from||r.date>to||!geoIsInternal(r)) return;
     const t=parseFloat(r.volume)||0; if(t<=0) return;
+    const code=geoPlantCode(r), fk=geoFamKey(r.product);
+    if(srcCodes.has(code)) return;                     // to another of our sources = a transfer, not a plant
     intT+=t;
-    const code=String(r.ship_to||''), fk=geoFamKey(r.product);
-    if(!sites[code]){ const u=unlocated[code]=unlocated[code]||{code,name:r.ship_to_name||'',t:0}; u.t+=t; return; }
+    if(!sites[code]){ const u=unlocated[code]=unlocated[code]||{code,name:geoPlantName(r),t:0}; u.t+=t; return; }
     if(!srcBy[r.origin]){ unknownSrc[r.origin]=(unknownSrc[r.origin]||0)+t; return; }
     const g=groups[code+'|'+fk]=groups[code+'|'+fk]||{code,fk,byOrigin:{}};
     g.byOrigin[r.origin]=(g.byOrigin[r.origin]||0)+t;
@@ -38928,12 +38934,17 @@ function geoPanelHTML(){
   const sec=t=>`<div class="modal-sec-title" style="margin-top:14px">${t}</div>`;
   const srcs=DB.geo_sources, active=srcs.filter(s=>s.active!==false&&_geoHasXY(s)).map(s=>({...s,lat:+s.lat,lon:+s.lon}));
 
-  // internal tons per ship-to over the last 90 days of shipments
+  // internal tons per plant (Sold-To) over the last 90 days of shipments, and the Ship-Tos it receives at
   const ships=DB.real_shipments_daily||[];
   const lastDate=ships.reduce((m,r)=>r.date>m?r.date:m,'');
   const since=lastDate?_addDays(lastDate,-89):'';
-  const intT={}, intName={};
-  ships.forEach(r=>{ if(r.date>=since&&geoIsInternal(r)){ const k=String(r.ship_to||''); intT[k]=(intT[k]||0)+(parseFloat(r.volume)||0); intName[k]=intName[k]||r.ship_to_name; } });
+  const srcCodes=new Set(srcs.map(s=>String(s.code)));
+  const intT={}, intName={}, shipTos={};
+  ships.forEach(r=>{ if(r.date<since||!geoIsInternal(r)) return; const k=geoPlantCode(r); if(!k||srcCodes.has(k)) return;
+    intT[k]=(intT[k]||0)+(parseFloat(r.volume)||0); intName[k]=intName[k]||geoPlantName(r);
+    if(r.ship_to&&String(r.ship_to)!==k) (shipTos[k]=shipTos[k]||{})[String(r.ship_to)]=r.ship_to_name||''; });
+  const stCell=k=>{ const m=shipTos[k]; if(!m) return '—'; const e=Object.entries(m);
+    return `<span title="${esc(e.map(([c,n])=>c+(n?' · '+n:'')).join('\n'))}">${esc(e[0][0])}${e.length>1?' +'+(e.length-1):''}</span>`; };
   const shippedCodes=new Set(Object.keys(intT));
   const q=_geoUi.q.trim().toLowerCase();
   let list=DB.geo_jobsites.filter(j=>(!_geoUi.onlyShipped||!ships.length||shippedCodes.has(String(j.code)))
@@ -39008,8 +39019,8 @@ function geoPanelHTML(){
 
     ${unlocated.length?`${sec(`<span style="color:var(--amber)">Internal plants with shipments but no location (${unlocated.length})</span>`)}
       <div class="fhint">Not part of the check until they have coordinates. Right-click the spot in Google Maps to copy latitude, longitude.</div>
-      <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Ship-To')}${th('Name')}${th('Tons 90d')}${th('Lat')}${th('Lon')}${th('')}</tr></thead><tbody>
-      ${unlocated.slice(0,40).map(k=>`<tr>${td('<b>'+esc(k)+'</b>')}${td(esc(intName[k]||''))}${td(_geoFmt(intT[k]),'text-align:right')}
+      <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Plant (Sold-To)')}${th('Name')}${th('Ship-To')}${th('Tons 90d')}${th('Lat')}${th('Lon')}${th('')}</tr></thead><tbody>
+      ${unlocated.slice(0,40).map(k=>`<tr>${td('<b>'+esc(k)+'</b>')}${td(esc(intName[k]||''))}${td(stCell(k),'color:var(--text-dim)')}${td(_geoFmt(intT[k]),'text-align:right')}
         ${td(`<input class="fi" id="geo-add-lat-${esc(k)}" placeholder="28.15" style="padding:3px 6px;font-size:10px;width:80px">`)}
         ${td(`<input class="fi" id="geo-add-lon-${esc(k)}" placeholder="-80.64" style="padding:3px 6px;font-size:10px;width:80px">`)}
         ${td(`<span class="tbl-act" onclick="geoAddJobsite('${esc(k)}','${esc(String(intName[k]||'').replace(/'/g,''))}')">+ Add</span>`)}</tr>`).join('')}
@@ -39018,12 +39029,12 @@ function geoPanelHTML(){
     ${sec(`Internal plants (${DB.geo_jobsites.length} located)`)}
     <div style="display:flex;gap:10px;align-items:center;margin-bottom:6px">
       <input class="fi" id="geo-q" placeholder="Search code, name or city — also highlights the map" value="${esc(_geoUi.q)}" oninput="geoSearch(this.value)" style="max-width:320px;padding:4px 8px;font-size:10.5px">
-      <label style="font-size:10px;color:var(--text-dim)"><input type="checkbox" ${_geoUi.onlyShipped?'checked':''} onchange="_geoUi.onlyShipped=this.checked;geoRender()"> only plants with internal shipments (90d)</label>
+      <label style="font-size:10px;color:var(--text-dim)"><input type="checkbox" ${_geoUi.onlyShipped?'checked':''} onchange="_geoUi.onlyShipped=this.checked;geoRender()"> only plants with internal shipments (90d) — matched on the Sold-To</label>
       <span style="font-size:10px;color:var(--text-dim);margin-left:auto">${list.length} shown${list.length>shown.length?` (first ${shown.length} — refine the search)`:''}</span>
     </div>
-    <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Code')}${th('Name')}${th('City')}${th('Lat')}${th('Lon')}${th('Geocode')}${th('Nearest source')}${th('Tons 90d')}</tr></thead><tbody>
+    <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Plant')}${th('Name')}${th('City')}${th('Ship-To')}${th('Lat')}${th('Lon')}${th('Geocode')}${th('Nearest source')}${th('Tons 90d')}</tr></thead><tbody>
     ${shown.map(j=>{ const near=_geoHasXY(j)?active.map(s=>({s,mi:geoMiles(s,{...j,lat:+j.lat,lon:+j.lon}).mi})).sort((a,b)=>a.mi-b.mi)[0]:null;
-      return `<tr>${td(chk('geo_jobsites',String(j.code),j.active))}${td('<b>'+esc(j.code)+'</b>')}${td(esc(j.name))}${td(esc(j.city||''),'color:var(--text-dim)')}
+      return `<tr>${td(chk('geo_jobsites',String(j.code),j.active))}${td('<b>'+esc(j.code)+'</b>')}${td(esc(j.name))}${td(esc(j.city||''),'color:var(--text-dim)')}${td(stCell(String(j.code)),'color:var(--text-dim)')}
         ${td(inp('geo_jobsites',String(j.code),'lat',j.lat,'80px'))}${td(inp('geo_jobsites',String(j.code),'lon',j.lon,'80px'))}
         ${td({S:'street',A:'approx.',G:'general',N:'none',M:'manual'}[j.precision]||esc(j.precision||''),'color:var(--text-dim)')}
         ${td(near?esc(near.s.abbr)+' ≈'+near.mi+' mi':'—')}${td(intT[j.code]?_geoFmt(intT[j.code]):'—','text-align:right')}</tr>`; }).join('')}
