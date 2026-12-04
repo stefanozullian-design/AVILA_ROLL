@@ -3225,6 +3225,8 @@ const DB = {
   real_inventory_daily:  [], // { date:'YYYY-MM-DD', facility_id, silo_id, product_id, eod_volume_t, source:'actual', created_at, updated_at }
   real_transfers_file_daily: [], // { date, origin, origin_facility_id, product_name, product_id, volume_t } — from Avila_Transfers_Summary.xlsx (Data Sources › Real Transfers); read-only history, per origin × product × day
   real_transfers_file_meta: {},  // { loaded_at, file, row_count, agg_count, date_min, date_max, lanes[] }
+  real_internal_daily:   [], // { date, origin, product, customer_type:'INT', sold_to, sold_to_name, volume } — internal plants' shipments by Sold-To, from Avila_Shipments_Detail.xlsx (Data Sources › Real Sales by plant); last 180 days
+  real_internal_meta:    {}, // { loaded_at, file, rows, agg_count, plants, date_min, date_max, ship_tos:{soldTo:{shipTo:name}} }
   real_transfers_daily:  [], // { date:'YYYY-MM-DD', origin_facility_id, dest_facility_id, mode:'rail', product_id, volume_t, created_at, updated_at }
   real_silo_transfers_daily: [], // { date:'YYYY-MM-DD', link_id, from_silo_id, to_silo_id, product_id, volume_t, source:'actual', created_at, updated_at } — tonnes actually moved along a silo link that day (wins over the plan)
   real_rail_daily:       [], // { date:'YYYY-MM-DD', facility_id, product_id, type:'loading'|'delivered', cars:N, source:'actual', created_at, updated_at }
@@ -28846,6 +28848,7 @@ const DS_SLOTS = [
   // owned by the Scenario system (each scenario is its own JSON file). See scInit().
   { id:'realSales',      label:'Real Sales',       description:'Avila_Shipments_Summary.xlsx — tonnes per demand point per day; this is where actual demand comes from. Written by Publish in Configuration → Demand Mapping (formerly by the Excel pivot).', handler:'spIngestFile',  dbKey:'real_shipments_daily' },
   { id:'realTransfers',  label:'Real Transfers',   description:'Avila_Transfers_Summary.xlsx — rail/plant transfer tonnes per day (Delivery Date, INV_ROLL_NAME like BRS/TRF/BRS_IL(12)/BLK/INT, Report Qty). Written by Publish in Configuration → Demand Mapping from the movements the rules park as transfers. Bind it to read the history into the app.', handler:'dsIngestTransfers', dbKey:'real_transfers_file_daily' },
+  { id:'realDetail',     label:'Real Sales by plant', description:'Avila_Shipments_Detail.xlsx (sheet SalesDetailed) — one row per delivery with the Sold-To. Real Sales reads the Summary, which has no customer; the Network sourcing check (Configuration › Locations, weekly report) and Sales Detail\'s sourcing flags read the internal plants from here. Only the internal rows of the last 180 days are kept.', handler:'dsIngestInternalDetail', dbKey:'real_internal_daily' },
   { id:'demandSales',    label:'Demand — SAP Sales', description:'The raw SAP sales export (Ship Pt, Material, Sold-To, Ship Type, Delivery Date, Report Qty …; .xlsx or .csv). Bind it once — a SharePoint folder synced to this machine is re-read on every refresh. Rows are translated by Configuration → Demand Mapping; Publish there writes the Summary, Detail and Transfers files that Real Sales, the Sales page and Power BI read.', handler:'dsIngestDemandSales', dbKey:'' },
   { id:'realProduction', label:'Real Production',  description:'ProductionReal.xlsx — SAP export with DATE, EQUIPMENT, MATERIAL CODE, PRODUCTION columns. EQUIPMENT must match element names (e.g. BROSFM01, BROSKL02, BROSPK01). MATERIAL CODE matched via the SAP material codes on each product.', handler:'dsIngestProduction', dbKey:'real_production_daily' },
   { id:'transportCost',  label:'Transport Cost',   description:'Freight and logistics cost matrix',            handler:'dsIngestTransport',  dbKey:'transport_costs' },
@@ -29491,6 +29494,60 @@ async function dsIngestTransfers(buf, fileName){
   if(dm.unmatched.length) warnings.push('No dispatch point is named exactly like: '+dm.unmatched.join(', ')+' — rename the dispatch point in the topology to match');
   autoSave();
   return { rowCount: raw.length, dateMin, dateMax, warnings: warnings.length?warnings:null };
+}
+
+// Data Sources › Real Sales by plant: Avila_Shipments_Detail.xlsx (sheet SalesDetailed, one row per delivery, with the
+// Sold-To). Real Sales reads the Summary, which carries no customer, so the Network sourcing check and the plant distances
+// published to Sales Detail read the internal plants from here. Kept compact: the internal rows (a point ending /INT or
+// /LKHT, or a Sold-To that Demand Mapping classes as internal) of the file's last RID_KEEP_DAYS days, per day × point × Sold-To.
+const RID_KEEP_DAYS=180;
+async function dsIngestInternalDetail(buf, fileName){
+  await loadLib('xlsx');
+  const wb=XLSX.read(buf,{type:'array',dense:true});
+  const sn=wb.SheetNames.find(n=>/salesdetailed/i.test(n))||wb.SheetNames[0];
+  const A=XLSX.utils.sheet_to_json(wb.Sheets[sn],{header:1,raw:true,defval:''});
+  const h0=A.findIndex((r,i)=>i<10&&r.some(c=>/^inv_roll_name$/i.test(String(c??'').trim())));
+  if(h0<0) throw new Error(fileName+' has no INV_ROLL_NAME column — expected Avila_Shipments_Detail.xlsx (sheet SalesDetailed)');
+  const hdr=_plHdrIndex(A[h0]);
+  const cS=_plPick(hdr,'sold-to','sold to','soldto'), cSn=_plPick(hdr,'sold-to name','sold to name'), cSh=_plPick(hdr,'ship-to','ship to'),
+        cShn=_plPick(hdr,'ship-to name','ship to name'), cD=_plPick(hdr,'delivery date'), cQ=_plPick(hdr,'report qty','report quantity'), cN=_plPick(hdr,'inv_roll_name');
+  const miss=[['Sold-To',cS],['Delivery Date',cD],['Report Qty',cQ]].filter(p=>p[1]<0).map(p=>p[0]);
+  if(miss.length) throw new Error(fileName+': column(s) not found: '+miss.join(', '));
+  if(!XLMAP&&typeof xlmapLoad==='function') xlmapLoad();
+  const intCls=new Set(['INT','LKHT',...String(geoSettings().classes||'').toUpperCase().split(/[\s,]+/).filter(Boolean)]);
+  const memo=new Map();
+  const isInt=code=>{ let v=memo.get(code); if(v===undefined){ v=XLMAP?intCls.has(String(xlmapClassify(code).value||'').toUpperCase()):/^\d{4}$/.test(code); memo.set(code,v); } return v; };
+  const keep=[]; let dmax='', skipped=0;
+  for(let i=h0+1;i<A.length;i++){
+    const r=A[i]; if(!r||!r.length) continue;
+    const code=_plCode(r[cS]); if(!code||code==='0') continue;
+    const full=_plStr(r[cN]);
+    if(!/\/(INT|LKHT)$/i.test(full)&&!isInt(code)) continue;
+    const q=_plNum(r[cQ]); if(!q) continue;                       // returns (negative) are kept: tonnes are net
+    const ds=_dsSalesYmd(r[cD]), origin=full.split('/')[0];
+    if(!ds||!origin){ skipped++; continue; }
+    keep.push([ds,origin,full,code,cSn>=0?_plStr(r[cSn]):'',q,cSh>=0?_plCode(r[cSh]):'',cShn>=0?_plStr(r[cShn]):'']);
+    if(ds>dmax) dmax=ds;
+  }
+  if(!keep.length) throw new Error('No internal rows in '+fileName+' (points ending /INT, or Sold-Tos classed internal in Demand Mapping)');
+  const since=_addDays(dmax,-(RID_KEEP_DAYS-1)), agg=new Map(), names=new Map(), shipTos={}; let dmin='';
+  keep.forEach(([ds,origin,full,code,nm,q,sh,shn])=>{
+    if(ds<since) return;
+    const k=ds+'|'+full+'|'+code; let a=agg.get(k);
+    if(!a){ a={date:ds,origin,product:full,customer_type:'INT',sold_to:code,sold_to_name:'',volume:0}; agg.set(k,a); }
+    a.volume+=q;
+    if(nm){ const nk=code+'\u001f'+nm; names.set(nk,(names.get(nk)||0)+1); }
+    if(sh&&sh!==code){ const m=shipTos[code]=shipTos[code]||{}; if(!m[sh]) m[sh]=shn; }
+    if(!dmin||ds<dmin) dmin=ds;
+  });
+  const nameOf={}; [...names].sort((a,b)=>b[1]-a[1]).forEach(([k])=>{ const [c,n]=k.split('\u001f'); if(!(c in nameOf)) nameOf[c]=n; });
+  const rows=[...agg.values()].map(a=>({...a,sold_to_name:nameOf[a.sold_to]||'',volume:Math.round(a.volume*100)/100})).filter(a=>a.volume);
+  DB.real_internal_daily=rows;
+  DB.real_internal_meta={loaded_at:_localStamp(),file:fileName,rows:keep.length,agg_count:rows.length,
+    plants:new Set(rows.map(r=>r.sold_to)).size,date_min:dmin,date_max:dmax,ship_tos:shipTos};
+  _geoCatMemo=null;
+  autoSave();
+  return {rowCount:rows.length,dateMin:dmin,dateMax:dmax,warnings:skipped?[`${skipped} internal row(s) without a delivery date or point skipped`]:null};
 }
 
 // A transfer lane (INV_ROLL_NAME) belongs to the dispatch point whose NAME is exactly that
@@ -34181,7 +34238,7 @@ const LS_SKIP_ALWAYS = new Set(['real_shipments_daily']);
 // mill_policies and demand_substitutions — and every table added later inherited the
 // bug. Structural/config tables are now kept by default; only volume data is shed.
 const LS_SKIP_COMPACT = new Set([...LS_SKIP_ALWAYS,
-  'real_shipments_meta','real_transfers_file_daily','forecast_commitments','plan_demand',
+  'real_shipments_meta','real_transfers_file_daily','real_internal_daily','forecast_commitments','plan_demand',
   'real_production_daily','real_inventory_daily','real_transfers_daily','real_silo_transfers_daily',
   'real_rail_daily','real_shipping_daily','real_unloading_daily']);
 // Rolling window for the high-volume daily tables, applied to the SAVED COPY only.
@@ -34295,6 +34352,8 @@ function loadSaved(){
   if(!DB.real_shipments_meta)  DB.real_shipments_meta={};
   if(!DB.real_transfers_file_daily) DB.real_transfers_file_daily=[];
   if(!DB.real_transfers_file_meta)  DB.real_transfers_file_meta={};
+  if(!DB.real_internal_daily) DB.real_internal_daily=[];
+  if(!DB.real_internal_meta)  DB.real_internal_meta={};
   if(!DB.forecast_commitments) DB.forecast_commitments=[];
   if(!DB.demand_values)        DB.demand_values=[];
 
@@ -34483,6 +34542,7 @@ const _MG_KEYS = {
   real_production_daily: r=>['rp', r.date, r.facility_id, r.element_id, r.product_id].join('|'),
   real_inventory_daily:  r=>['ri', r.date, r.facility_id, r.silo_id, r.product_id].join('|'),
   real_transfers_file_daily: r=>['rtf', r.date, r.roll_name||(r.origin+'/'+r.product_name)].join('|'),
+  real_internal_daily: r=>['rid', r.date, r.product, r.sold_to].join('|'),
   real_transfers_daily:  r=>['rt', r.date, r.origin_facility_id, r.dest_facility_id, r.mode, r.product_id].join('|'),
   real_silo_transfers_daily: r=>['rst', r.date, r.link_id, r.from_silo_id, r.to_silo_id].join('|'),
   real_rail_daily:       r=>['rr', r.date, r.facility_id, r.product_id, r.type, r.dispatch_id??'', r.dest_facility_id??''].join('|'),
@@ -36163,7 +36223,7 @@ const AC_TABLE_FUNC={
   geo_sources:'topology', geo_jobsites:'topology', sourcing_families:'topology', distance_overrides:'topology', sourcing_settings:'topology',
   production_campaigns:'production', production_schedule:'production', mill_policies:'production', mill_product_focus:'production',
   element_maintenance_events:'production', non_working_days:'production',
-  real_production_daily:'real', real_shipments_daily:'real', real_shipments_meta:'real', real_transfers_daily:'real', real_transfers_file_daily:'real', real_transfers_file_meta:'real',
+  real_production_daily:'real', real_shipments_daily:'real', real_shipments_meta:'real', real_transfers_daily:'real', real_transfers_file_daily:'real', real_transfers_file_meta:'real', real_internal_daily:'real', real_internal_meta:'real',
   real_silo_transfers_daily:'real', real_rail_daily:'real', real_shipping_daily:'real', real_unloading_daily:'real',
   actual_production:'real', actual_dispatch:'real', actual_vessel_calls:'real', actual_rail_movements:'real',
   vessel_calls:'logistics', vessel_campaigns:'logistics', vessel_sof:'logistics', rail_movements:'logistics', rail_loading_plan:'logistics',
@@ -38757,6 +38817,17 @@ function geoIsInternal(r){
 // on. The Ship-To is the 8-digit delivery number. Older imports without a Sold-To use the Ship-To.
 function geoPlantCode(r){ const s=String(r.sold_to||'').trim(); return s&&s!=='0'?s:String(r.ship_to||'').trim(); }
 function geoPlantName(r){ return r.sold_to_name||r.ship_to_name||''; }
+// The internal plants' shipments: Data Sources › Real Sales by plant (the Detail file, with the Sold-To) when it is loaded,
+// else Real Sales rows that carry a Sold-To. Real Sales from the Summary file has none, so no plant can be matched on it.
+function geoIntShips(){ const d=DB.real_internal_daily||[]; return d.length?d:(DB.real_shipments_daily||[]); }
+function geoHasPlantData(){
+  return (DB.real_internal_daily||[]).length>0||(DB.real_shipments_daily||[]).some(r=>{ const s=String(r.sold_to??'').trim(); return s&&s!=='0'; });
+}
+const GEO_NO_PLANT_MSG='Real Sales is read from the Summary file, which has no Sold-To, so no internal plant can be matched. Bind Avila_Shipments_Detail.xlsx in Data Sources › Real Sales by plant.';
+function geoPlantDataNote(to){
+  const m=DB.real_internal_meta||{};
+  return (DB.real_internal_daily||[]).length&&m.date_max&&to&&m.date_max<to?`Plant shipments (${m.file||'Detail file'}) only run to ${m.date_max} — re-read it in Data Sources.`:'';
+}
 
 // Was the closer source able to supply? Read from the Roll: the demand points that ship this
 // family at that source → their products → the silos holding them → recorded end-of-day stock.
@@ -38795,11 +38866,11 @@ function geoSourcingCheck(dateStr,overrides){
   const srcs=DB.geo_sources.filter(s=>s.active!==false&&_geoHasXY(s)).map(s=>({...s,lat:+s.lat,lon:+s.lon}));
   const srcBy=Object.fromEntries(srcs.map(s=>[s.abbr,s]));
   const sites=Object.fromEntries(DB.geo_jobsites.filter(j=>j.active!==false&&_geoHasXY(j)).map(j=>[String(j.code),{...j,lat:+j.lat,lon:+j.lon}]));
-  const ships=DB.real_shipments_daily||[];
+  const all=DB.real_shipments_daily||[], ships=geoIntShips();
   const srcCodes=new Set(DB.geo_sources.map(s=>String(s.code)));
   // a source "ships" a product family if it shipped it to anyone within the lookback window
   const stocks={};
-  ships.forEach(r=>{ if(r.date>=stockFrom&&r.date<=to) (stocks[r.origin]=stocks[r.origin]||new Set()).add(geoFamKey(r.product)); });
+  [all,ships===all?[]:ships].forEach(a=>a.forEach(r=>{ if(r.date>=stockFrom&&r.date<=to) (stocks[r.origin]=stocks[r.origin]||new Set()).add(geoFamKey(r.product)); }));
 
   const groups={}, unlocated={}, unknownSrc={};
   let intT=0;
@@ -38840,7 +38911,7 @@ function geoSourcingCheck(dateStr,overrides){
   const sum=s=>rows.filter(r=>r.status===s).reduce((a,r)=>a+r.t,0);
   return {from,to,rows,intT:Math.round(intT),evalT:Math.round(evalT),nearT:Math.round(nearT),
     share:evalT>0?nearT/evalT:null,oppT:sum('opp'),conT:sum('con'),revT:sum('review'),
-    unlocated:Object.values(unlocated).sort((a,b)=>b.t-a.t),unknownSrc,settings:st,
+    unlocated:Object.values(unlocated).sort((a,b)=>b.t-a.t),unknownSrc,settings:st,plantData:geoHasPlantData(),dataNote:geoPlantDataNote(to),
     sources:srcs.map(s=>({abbr:s.abbr,lat:s.lat,lon:s.lon,name:s.name})),
     sites:Object.values(sites).filter(j=>Object.values(groups).some(g=>g.code===j.code)).map(j=>({code:j.code,name:j.name,lat:j.lat,lon:j.lon}))};
 }
@@ -38852,10 +38923,10 @@ function geoSourcingCheck(dateStr,overrides){
 // pickup move to the closest source. Kept small: the catalog lives in localStorage.
 let _geoCatMemo=null;
 function geoCatalogBlock(){
-  const ships=DB.real_shipments_daily||[]; if(!ships.length) return null;
+  const all=DB.real_shipments_daily||[], ships=geoIntShips(); if(!all.length&&!ships.length) return null;
   geoEnsure();
-  const st=geoSettings(), last=ships.reduce((m,r)=>r.date>m?r.date:m,'');
-  const memo=JSON.stringify([ships.length,last,DB.geo_sources,st,DB.sourcing_families,DB.distance_overrides,
+  const st=geoSettings(), last=[all,ships].reduce((m,a)=>a.reduce((x,r)=>r.date>x?r.date:x,m),''), plantData=geoHasPlantData();
+  const memo=JSON.stringify([all.length,ships.length,plantData,last,DB.geo_sources,st,DB.sourcing_families,DB.distance_overrides,
     DB.geo_jobsites.length,DB.geo_jobsites.reduce((a,j)=>a+(+j.lat||0)+(+j.lon||0)+(j.active===false?1:0),0),
     (typeof XLMAP!=='undefined'&&XLMAP)?XLMAP.class_rules:null]);
   if(_geoCatMemo&&_geoCatMemo.k===memo) return _geoCatMemo.v;
@@ -38864,13 +38935,15 @@ function geoCatalogBlock(){
   const srcCodes=new Set(DB.geo_sources.map(s=>String(s.code)));
   const sites=Object.fromEntries(DB.geo_jobsites.filter(j=>j.active!==false&&_geoHasXY(j)).map(j=>[String(j.code),{...j,lat:+j.lat,lon:+j.lon}]));
   const plants={}, stocks={}, isInt={};
-  ships.forEach(r=>{
-    if(r.date>=stockFrom) (stocks[r.origin]=stocks[r.origin]||new Set()).add(geoFamKey(r.product));
+  const add=k=>{ plants[k]=Object.fromEntries(srcs.map(s=>[s.abbr,geoMiles(s,sites[k]).mi])); };
+  [all,ships===all?[]:ships].forEach(a=>a.forEach(r=>{ if(r.date>=stockFrom) (stocks[r.origin]=stocks[r.origin]||new Set()).add(geoFamKey(r.product)); }));
+  if(plantData) ships.forEach(r=>{
     if(r.date<since) return;
     const k=geoPlantCode(r); if(plants[k]||!sites[k]||srcCodes.has(k)) return;
     if(isInt[k]===undefined) isInt[k]=geoIsInternal(r);
-    if(isInt[k]) plants[k]=Object.fromEntries(srcs.map(s=>[s.abbr,geoMiles(s,sites[k]).mi]));
+    if(isInt[k]) add(k);
   });
+  else Object.keys(sites).forEach(k=>{ if(!srcCodes.has(k)&&geoIsInternal({sold_to:k})) add(k); });   // no plant-level shipments: every located internal plant
   const v={asof:last,extra_mi:st.extra_mi,min_t:st.min_t,
     sources:srcs.map(s=>s.abbr),
     stocks:Object.fromEntries(Object.entries(stocks).filter(([a])=>srcs.some(s=>s.abbr===a)).map(([a,set])=>[a,[...set].sort()])),
@@ -38971,7 +39044,7 @@ function geoPanelHTML(){
   const srcs=DB.geo_sources, active=srcs.filter(s=>s.active!==false&&_geoHasXY(s)).map(s=>({...s,lat:+s.lat,lon:+s.lon}));
 
   // internal tons per plant (Sold-To) over the last 90 days of shipments, and the Ship-Tos it receives at
-  const ships=DB.real_shipments_daily||[];
+  const plantData=geoHasPlantData(), ships=plantData?geoIntShips():[];
   const lastDate=ships.reduce((m,r)=>r.date>m?r.date:m,'');
   const since=lastDate?_addDays(lastDate,-89):'';
   const srcCodes=new Set(srcs.map(s=>String(s.code)));
@@ -38979,6 +39052,7 @@ function geoPanelHTML(){
   ships.forEach(r=>{ if(r.date<since||!geoIsInternal(r)) return; const k=geoPlantCode(r); if(!k||srcCodes.has(k)) return;
     intT[k]=(intT[k]||0)+(parseFloat(r.volume)||0); intName[k]=intName[k]||geoPlantName(r);
     if(r.ship_to&&String(r.ship_to)!==k) (shipTos[k]=shipTos[k]||{})[String(r.ship_to)]=r.ship_to_name||''; });
+  if((DB.real_internal_daily||[]).length) Object.entries((DB.real_internal_meta||{}).ship_tos||{}).forEach(([k,m])=>{ if(intT[k]) shipTos[k]={...m,...(shipTos[k]||{})}; });
   const stCell=k=>{ const m=shipTos[k]; if(!m) return '—'; const e=Object.entries(m);
     return `<span title="${esc(e.map(([c,n])=>c+(n?' · '+n:'')).join('\n'))}">${esc(e[0][0])}${e.length>1?' +'+(e.length-1):''}</span>`; };
   const shippedCodes=new Set(Object.keys(intT));
@@ -38996,14 +39070,15 @@ function geoPanelHTML(){
 
   // preview of this week's check
   const pv=ships.length?geoSourcingCheck(new Date()._ymd()):null;
-  const preview=!pv?`<div class="fhint">Import Real Sales (Data Sources) to run the check.</div>`
+  const preview=!pv?`<div class="fhint">${(DB.real_shipments_daily||[]).length?GEO_NO_PLANT_MSG:'Import Real Sales and Real Sales by plant (Data Sources) to run the check.'}</div>`
    :`<div style="font-size:10.5px;color:var(--text)">Last 7 days (${pv.from} → ${pv.to}): <b>${pv.share!=null?(pv.share*100).toFixed(1)+'%':'—'}</b> of internal volume came from the closest source (±${st.extra_mi} mi) ·
      <b>${pv.rows.length}</b> flagged (${_geoFmt(pv.oppT)} t opportunity, ${_geoFmt(pv.conT)} t constrained, ${_geoFmt(pv.revT)} t to review)
      ${pv.unlocated.length?` · <span style="color:var(--amber)">${pv.unlocated.length} internal plant(s) without coordinates</span>`:''}
-     ${Object.keys(pv.unknownSrc).length?` · <span style="color:var(--text-dim)">not evaluated — origins without a location: ${Object.entries(pv.unknownSrc).map(([k,v])=>esc(k)+' '+_geoFmt(v)+' t').join(', ')}</span>`:''}</div>`;
+     ${Object.keys(pv.unknownSrc).length?` · <span style="color:var(--text-dim)">not evaluated — origins without a location: ${Object.entries(pv.unknownSrc).map(([k,v])=>esc(k)+' '+_geoFmt(v)+' t').join(', ')}</span>`:''}
+     ${pv.dataNote?` · <span style="color:var(--amber)">${esc(pv.dataNote)}</span>`:''}</div>`;
 
   const fams=DB.sourcing_families;
-  const shippedProducts=[...new Set(ships.map(r=>geoProdParts(r.product).product))].filter(Boolean);
+  const shippedProducts=[...new Set((DB.real_shipments_daily||[]).map(r=>geoProdParts(r.product).product))].filter(Boolean);
   const missingFam=shippedProducts.filter(p=>!fams.some(f=>f.product===p)).length;
 
   return `<div class="modal-body" style="max-width:1200px">
@@ -39094,10 +39169,12 @@ function _wrSrcCheck(asof){
 }
 function _wrSrcModalHTML(asof){
   if(!(DB.real_shipments_daily||[]).length) return `<div style="font-size:10px;color:var(--text-dim)">No Real Sales imported — the sourcing page is left out.</div>`;
+  if(!geoHasPlantData()) return `<div style="font-size:10px;color:var(--amber)">${GEO_NO_PLANT_MSG} The sourcing page is left out until then.</div>`;
   let chk; try{ chk=_wrSrcCheck(asof); }catch(e){ console.error('sourcing check',e); return `<div style="font-size:10px;color:var(--red)">Sourcing check failed — see console.</div>`; }
-  if(!chk.rows.length) return `<div style="font-size:10px;color:var(--text-dim)">${chk.from} → ${chk.to}: every internal plant was served from its closest source.</div>`;
+  const note=chk.dataNote?`<div style="font-size:10px;color:var(--amber);margin-bottom:4px">${esc(chk.dataNote)}</div>`:'';
+  if(!chk.rows.length) return note+`<div style="font-size:10px;color:var(--text-dim)">${chk.from} → ${chk.to}: ${chk.intT?`every internal plant (${_geoFmt(chk.intT)} t) was served from its closest source.`:'no internal shipments by plant in this week.'}</div>`;
   const opt=(v,cur,lab)=>`<option value="${v}" ${v===cur?'selected':''}>${lab}</option>`;
-  return `<div style="font-size:10px;color:var(--text-dim);margin-bottom:4px">${chk.from} → ${chk.to}: internal plants served from a farther source. The status comes from the closer source's stock; change it if the meeting said otherwise.</div>
+  return note+`<div style="font-size:10px;color:var(--text-dim);margin-bottom:4px">${chk.from} → ${chk.to}: internal plants served from a farther source. The status comes from the closer source's stock; change it if the meeting said otherwise.</div>
     ${chk.rows.map(r=>{ const cur=r.ov;
       return `<div style="display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--border);padding:3px 0;font-size:10.5px">
         <div style="flex:1;min-width:0"><b>${esc(r.name)}</b> <span style="color:var(--text-dim)">${esc(r.fam)} · ${_geoFmt(r.t)} t · ${esc(r.from)}→${esc(r.to)} +${r.extra} mi</span></div>
@@ -39109,7 +39186,7 @@ function _wrSrcRefresh(){ const el=document.getElementById('wr-src'); if(el) el.
 // The numbers and the map for the report page (drawn by srcPage in the wr-template).
 const WR_SRC_MAXROWS=12;
 function _wrSrcData(asof){
-  if(!(DB.real_shipments_daily||[]).length) return null;
+  if(!(DB.real_shipments_daily||[]).length||!geoHasPlantData()) return null;
   const c=_wrSrcCheck(asof), rows=c.rows.slice(0,WR_SRC_MAXROWS);
   const map=geoMapSVG({sources:c.sources,sites:c.sites,flows:rows,highlight:new Set(rows.map(r=>String(r.code))),
     c:{sea:'var(--surf)',land:'var(--grid)',nb:'var(--surf)',coast:'var(--axis)',muted:'var(--ink2)',closest:'var(--ilx)',ink:'var(--ink)',surf:'var(--surf)',
@@ -39118,7 +39195,7 @@ function _wrSrcData(asof){
     counts:{opp:c.rows.filter(r=>r.status==='opp').length,con:c.rows.filter(r=>r.status==='con').length,review:c.rows.filter(r=>r.status==='review').length},
     rows:rows.map(r=>({n:r.n,name:r.name,code:r.code,city:r.city,fam:r.fam,t:r.t,from:r.from,fromMi:r.fromMi,to:r.to,toMi:r.toMi,extra:r.extra,est:r.est,status:r.status,why:r.why,manual:r.manual})),
     unloc:{n:c.unlocated.length,t:Math.round(c.unlocated.reduce((a,u)=>a+u.t,0))},
-    unknown:Object.entries(c.unknownSrc).map(([k,v])=>k+' '+_geoFmt(v)+' t'),
+    unknown:Object.entries(c.unknownSrc).map(([k,v])=>k+' '+_geoFmt(v)+' t'),dataNote:c.dataNote,
     st:{min_t:c.settings.min_t,extra_mi:c.settings.extra_mi,road_factor:c.settings.road_factor,classes:c.settings.classes},map};
 }
 
@@ -39770,7 +39847,7 @@ function srcPage(S,pageNo){
     <td class="r"><b>+${r.extra}</b>${r.est?'<div class="w">est.</div>':''}</td>
     <td><span class="chip ${r.status}"><span aria-hidden="true">${M[r.status]}</span>${W[r.status]}</span>${r.manual?'<div class="w">set in meeting</div>':''}</td></tr>`).join('');
   const notes=[S.more>0?`${S.more} more flagged row(s) not shown — see Configuration › Locations in the Roll`:'',
-    S.unknown.length?'Origins without a location, not evaluated: '+esc(S.unknown.join(', ')):''].filter(Boolean).join(' · ');
+    S.unknown.length?'Origins without a location, not evaluated: '+esc(S.unknown.join(', ')):'',S.dataNote?esc(S.dataNote):''].filter(Boolean).join(' · ');
   return `<div class="scroll"><div class="sheet">
     ${head('Network · Sourcing','Network sourcing check','Page '+pageNo+' · Network sourcing')}
     <div class="lead one"><div>${chip(st)}<h2>${esc(headline)}</h2></div></div>
@@ -39778,7 +39855,7 @@ function srcPage(S,pageNo){
     <section class="sec" style="flex:1;min-height:0"><div class="sh"><h3>Internal plants served from a farther source</h3><span>Shipments ${esc(S.from)} → ${esc(S.to)} · road miles</span></div>
       ${S.rows.length?`<div class="srcg"><div class="srcm">${S.map}</div><div><table class="srct"><thead><tr><th></th><th>Plant</th><th class="r">Tons</th><th class="r">From · closest</th><th class="r">Extra</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>
         <div class="legend" style="margin-top:8px"><span><i style="background:var(--warn)"></i>served from · opportunity</span><span><i style="background:var(--ink2)"></i>served from · constrained</span><span><i style="background:var(--ilx)"></i>closest source (dashed)</span></div>
-        ${notes?`<p class="keys" style="margin-top:6px">${notes}</p>`:''}</div></div>`:'<p class="keys">Nothing to flag this week.</p>'}</section>
+        ${notes?`<p class="keys" style="margin-top:6px">${notes}</p>`:''}</div></div>`:`<p class="keys">Nothing to flag this week.${notes?' '+notes:''}</p>`}</section>
     <p class="keys">Internal = customer class ${esc(S.st.classes)} in Demand Mapping. Flagged when a plant received at least <b>${fmt(S.st.min_t)} t</b> of a product family in the week from a source more than <b>${S.st.extra_mi} mi</b> farther than the closest source that shipped that family in the last weeks.
       <b>Opportunity</b> = the closer source stayed above its silo minimum all week · <b>Constrained</b> = it went below · <b>Review</b> = the Roll has no stock readings for it. Miles are straight line × ${S.st.road_factor} unless a real road distance is set (est. = estimated). No landing cost here — that analysis stays in Power BI.</p>
     ${foot()}</div></div>`;
