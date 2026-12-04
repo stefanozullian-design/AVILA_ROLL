@@ -38824,6 +38824,14 @@ function geoHasPlantData(){
   return (DB.real_internal_daily||[]).length>0||(DB.real_shipments_daily||[]).some(r=>{ const s=String(r.sold_to??'').trim(); return s&&s!=='0'; });
 }
 const GEO_NO_PLANT_MSG='Real Sales is read from the Summary file, which has no Sold-To, so no internal plant can be matched. Bind Avila_Shipments_Detail.xlsx in Data Sources › Real Sales by plant.';
+// Where Data Sources › Real Sales by plant stands, said plainly (shown when the plant rows are missing).
+function geoPlantSlotStatus(){
+  const m=(DS.meta&&DS.meta.realDetail)||{}, h=DS.handles&&DS.handles.realDetail;
+  if(!h) return 'Data Sources › Real Sales by plant has no file bound.';
+  if(m.error) return `Data Sources › Real Sales by plant (${h.name||'file'}) could not be read: ${m.error}`;
+  if(m.lastLoaded) return `Real Sales by plant read ${m.fileName||h.name} on ${m.lastLoaded} (${(m.rowCount||0).toLocaleString()} rows), but those rows are not in this scenario now — click ↻ Refresh on that slot.`;
+  return `Real Sales by plant has ${h.name||'a file'} bound but it was never read — click ↻ Refresh on that slot.`;
+}
 function geoPlantDataNote(to){
   const m=DB.real_internal_meta||{};
   return (DB.real_internal_daily||[]).length&&m.date_max&&to&&m.date_max<to?`Plant shipments (${m.file||'Detail file'}) only run to ${m.date_max} — re-read it in Data Sources.`:'';
@@ -39169,7 +39177,7 @@ function _wrSrcCheck(asof){
 }
 function _wrSrcModalHTML(asof){
   if(!(DB.real_shipments_daily||[]).length) return `<div style="font-size:10px;color:var(--text-dim)">No Real Sales imported — the sourcing page is left out.</div>`;
-  if(!geoHasPlantData()) return `<div style="font-size:10px;color:var(--amber)">${GEO_NO_PLANT_MSG} The sourcing page is left out until then.</div>`;
+  if(!geoHasPlantData()) return `<div style="font-size:10px;color:var(--amber)">${esc(geoPlantSlotStatus())} Without it no internal plant can be matched (Real Sales comes from the Summary file, which has no Sold-To), so the sourcing page will only say that.</div>`;
   let chk; try{ chk=_wrSrcCheck(asof); }catch(e){ console.error('sourcing check',e); return `<div style="font-size:10px;color:var(--red)">Sourcing check failed — see console.</div>`; }
   const note=chk.dataNote?`<div style="font-size:10px;color:var(--amber);margin-bottom:4px">${esc(chk.dataNote)}</div>`:'';
   if(!chk.rows.length) return note+`<div style="font-size:10px;color:var(--text-dim)">${chk.from} → ${chk.to}: ${chk.intT?`every internal plant (${_geoFmt(chk.intT)} t) was served from its closest source.`:'no internal shipments by plant in this week.'}</div>`;
@@ -39181,12 +39189,22 @@ function _wrSrcModalHTML(asof){
         <select class="fi" style="width:150px;padding:2px 4px;font-size:10px" onchange="_wrSrcSet('${chk.from}','${esc(r.key)}',this.value)">
           ${opt('',cur,'Auto · '+GEO_ST_LABEL[r.auto])}${opt('opp',cur,'Opportunity')}${opt('con',cur,'Constrained')}${opt('review',cur,'Review')}</select></div>`; }).join('')}`;
 }
+// Plant rows missing but the Detail file is bound: read it now. This runs inside the click that opened the dialog,
+// so Chrome can ask for permission to the file.
+async function _wrSrcEnsurePlants(){
+  if(geoHasPlantData()||!(DB.real_shipments_daily||[]).length||!(DS.handles&&DS.handles.realDetail)) return;
+  const el=document.getElementById('wr-src');
+  if(el) el.innerHTML=`<div style="font-size:10px;color:var(--text-dim)">Reading ${esc(DS.handles.realDetail.name||'the Detail file')} for the internal plants… (a large file takes a minute)</div>`;
+  try{ await dsRefreshSlot('realDetail',true); }catch(e){ console.error('realDetail',e); }
+  _geoCatMemo=null; _wrSrcRefresh();
+}
 function _wrSrcRefresh(){ const el=document.getElementById('wr-src'); if(el) el.innerHTML=_wrSrcModalHTML(document.getElementById('wr-date')?.value||new Date()._ymd()); }
 
 // The numbers and the map for the report page (drawn by srcPage in the wr-template).
 const WR_SRC_MAXROWS=12;
 function _wrSrcData(asof){
-  if(!(DB.real_shipments_daily||[]).length||!geoHasPlantData()) return null;
+  if(!(DB.real_shipments_daily||[]).length) return {missing:'No Real Sales imported in the Roll.'};
+  if(!geoHasPlantData()) return {missing:geoPlantSlotStatus()+' Real Sales comes from the Summary file, which has no Sold-To, so no internal plant could be matched this week.'};
   const c=_wrSrcCheck(asof), rows=c.rows.slice(0,WR_SRC_MAXROWS);
   const map=geoMapSVG({sources:c.sources,sites:c.sites,flows:rows,highlight:new Set(rows.map(r=>String(r.code))),
     c:{sea:'var(--surf)',land:'var(--grid)',nb:'var(--surf)',coast:'var(--axis)',muted:'var(--ink2)',closest:'var(--ilx)',ink:'var(--ink)',surf:'var(--surf)',
@@ -39441,6 +39459,7 @@ function openWeeklyReport(){
       <span style="padding:4px 14px;cursor:pointer;font-family:var(--mono);font-size:9px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:var(--bg);background:var(--blue)" onclick="generateWeeklyReport(true)" title="Short version for a phone screen: status tally and one line per product, tap a product for its chart">Phone version ↓</span>
       <span style="padding:4px 14px;cursor:pointer;font-family:var(--mono);font-size:9px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:var(--bg);background:var(--green)" onclick="generateWeeklyReport()">Full report ↓</span>
     </div>`);
+  _wrSrcEnsurePlants();
 }
 // The phone page, drawn here so the file needs no script when it is opened (phone mail apps preview
 // attachments with scripts off). tpl is the wr-lite-template shell; its three placeholders are filled in.
@@ -39830,6 +39849,10 @@ function termPage(terms,pageNo){
 
 // Network sourcing check: internal plants served from a farther source than the closest one shipping the product.
 function srcPage(S,pageNo){
+  if(S.missing) return `<div class="scroll"><div class="sheet">
+    ${head('Network · Sourcing','Network sourcing check','Page '+pageNo+' · Network sourcing')}
+    <section class="sec"><div class="sh"><h3>No plant-level shipments in the Roll</h3></div><p class="keys">${esc(S.missing)}</p></section>
+    ${foot()}</div></div>`;
   const W={opp:'Opportunity',con:'Constrained',review:'Review'}, M={opp:'▲',con:'●',review:'?'};
   const top=S.rows.find(r=>r.status==='opp');
   const headline=top?`${top.name} got ${fmt(top.t)} t of ${top.fam} from ${top.from} — ${top.to} is ${top.extra} mi closer and had stock`
