@@ -39262,7 +39262,7 @@ function _wrBuild(asofStr, regions){
   const DPS=[], ALLDPS=[];   // ALLDPS keeps closed channels: the summary table still shows what they shipped
   Object.keys(SR.demandFill||{}).forEach(eid=>{ const d=SR.demandFill[eid], e=EL[eid]; if(!e) return;
     const ch=e.name.split('/').pop(), pid=(d.products&&d.products[0])||null, req=d.reqDaily||[], srv=d.servDaily||[];
-    ALLDPS.push({fac:facof(e),pid,ch,req}); if(active(e)) DPS.push({fac:facof(e),pid,ch,req,srv}); });
+    ALLDPS.push({fac:facof(e),pid,ch,req,name:String(e.name||'').trim().toUpperCase()}); if(active(e)) DPS.push({fac:facof(e),pid,ch,req,srv}); });
   const g=(a,i)=>i>=0&&i<a.length?num(a[i]):0;
   const wkAvg=(rows,i0,i1)=>{ let n=0,t=0; for(let i=i0;i<=i1;i++) if(!offday(i)){ n++; rows.forEach(r=>t+=g(r.req,i)); } return t/Math.max(1,n); };
   const RAIL=[];
@@ -39394,25 +39394,53 @@ function _wrBuild(asofStr, regions){
     return {name:f.name,desc:f.notes||'',inv:G,arr,status:G.reduce((st,x)=>RK[x.status]<RK[st]?x.status:st,'good'),stock:s('now'),dem7:s('dem7'),arr7:s('arr7'),uns:s('uns')};
   }
 
-  // rows of the summary table for one facility: demand per product and channel, and the product's inventory
+  // Last year, same calendar month: real shipments per demand point name and real production per facility × kind (whole month).
+  const LYM=(()=>{ const A=new Date(utc(asofStr)), y=A.getUTCFullYear()-1, m=p2(A.getUTCMonth()+1), pre=y+'-'+m+'-';
+    const ship=new Map(), prod=new Map(); let hasShip=false;
+    (DB.real_shipments_daily||[]).forEach(r=>{ if(!String(r.date||'').startsWith(pre)) return; hasShip=true; const k=String(r.product||'').trim().toUpperCase(); ship.set(k,(ship.get(k)||0)+num(r.volume)); });
+    (DB.real_production_daily||[]).forEach(r=>{ if(!String(r.date||'').startsWith(pre)) return; const e=EL[r.element_id]; if(!e) return;
+      const kind=e.type==='kiln'?'clk':(e.type==='finish_mill'?'cem':null); if(!kind) return; const k=facof(e)+'|'+kind; prod.set(k,(prod.get(k)||0)+num(r.volume_t)); });
+    return {ship, prod, hasShip, label:MON[A.getUTCMonth()]+' '+y}; })();
+
+  // rows of the summary table for one facility: demand per product and channel, and the product's inventory.
+  // A plant also gets production: the Clinker row carries kiln output and a Cement row (all bulk cement) carries mill output.
+  // TPD columns count working weekdays only (Mon–Fri, not a non-working day), like the Roll's 30WD / 10WD and its forecast
+  // weekday rate: Saturday tonnes are left out of both the tonnes and the day count.
   function summary(fid){
     const A=new Date(utc(asofStr)), mstart=idx(asofStr.slice(0,8)+'01'), mend=Math.round((Date.UTC(A.getUTCFullYear(),A.getUTCMonth()+1,1)-D0)/864e5)-1;
     const wds=[]; for(let i=NOW;i>=0&&wds.length<30;i--) if(!offday(i)) wds.push(i);
-    const s30=wds.length>=30?wds[29]:0, s10=wds.length>=10?wds[9]:0;
-    let nfwd=0; for(let i=NOW+1;i<=mend;i++) if(!offday(i)) nfwd++; nfwd=nfwd||1;
-    const met=rows=>{ const tot=(a,b)=>{ let t=0; rows.forEach(r=>{ for(let i=Math.max(a,0);i<=b;i++) t+=g(r.req,i); }); return t; }, mtd=tot(mstart,NOW), fc=tot(NOW+1,mend);
-      return {mtd:R(mtd),r30:R(tot(NOW-29,NOW)),wd30:R(tot(s30,NOW)/30),wd10:R(tot(s10,NOW)/10),tpd:R(fc/nfwd),eom:R(mtd+fc)}; };
+    const s30=wds.length?wds[Math.min(29,wds.length-1)]:0, s10=wds.length?wds[Math.min(9,wds.length-1)]:0, n30=Math.min(30,wds.length), n10=Math.min(10,wds.length);
+    let nfwd=0; for(let i=NOW+1;i<=mend;i++) if(!offday(i)) nfwd++;
+    // fn(i) = tonnes on sim day i; ly = last year's month total, or null when there is no data for that month
+    const metOf=(fn,ly)=>{ const tot=(a,b,wOnly)=>{ let t=0; for(let i=Math.max(a,0);i<=b;i++) if(!wOnly||!offday(i)) t+=fn(i); return t; }, mtd=tot(mstart,NOW), fc=tot(NOW+1,mend);
+      return {mtd:R(mtd),r30:R(tot(NOW-29,NOW)),wd30:n30?R(tot(s30,NOW,true)/n30):null,wd10:n10?R(tot(s10,NOW,true)/n10):null,
+        tpd:nfwd?R(tot(NOW+1,mend,true)/nfwd):null,eom:R(mtd+fc),ly:ly==null?null:R(ly)}; };
+    const met=rows=>metOf(i=>{ let t=0; rows.forEach(r=>t+=g(r.req,i)); return t; },LYM.hasShip?sum(rows.map(r=>LYM.ship.get(r.name)||0)):null);
+    const hasHist=i=>i>=0&&i<((SR.inventoryHistory&&Object.values(SR.inventoryHistory)[0])||[]).length;
+    const invRow=(r,ss)=>{ const inv=i=>R(invAt(ss,i));
+      r.inv=[inv(NOW-7),inv(NOW),inv(NOW+7),inv(NOW+15),hasHist(mend)?inv(mend):null]; r.spark=[]; for(let i=NOW-7;i<NOW+16;i++) r.spark.push(inv(i)); r.cap=R(sum(ss.map(siloCap))); r.floor=R(sum(ss.map(siloFloor))); };
     const silos=new Map();
     DB.elements.forEach(e=>{ if(facof(e)===fid&&active(e)&&(e.type==='bulk_silo'||e.type==='packed_silo')&&siloProducts(e).length){ const p=siloProducts(e)[0]; if(!silos.has(p)) silos.set(p,[]); silos.get(p).push(e); } });
     const dps=ALLDPS.filter(d=>d.fac===fid&&d.pid), rows=[], seen=new Set();
     [...silos.keys()].concat(dps.map(d=>d.pid)).forEach(pid=>{ if(seen.has(pid)) return; seen.add(pid);
       const mine=dps.filter(d=>d.pid===pid), r={pid,label:plabel(pid),col:col(pid),...met(mine),ch:[]};
       [...new Set(mine.map(d=>d.ch))].sort((a,b)=>(({EXT:0,INT:1,IND:2})[a]??3)-(({EXT:0,INT:1,IND:2})[b]??3)||cmp(a,b)).forEach(ch=>{ const m=met(mine.filter(d=>d.ch===ch)); if(Object.values(m).some(v=>v)) r.ch.push({name:ch,...m}); });
-      if(silos.has(pid)){ const ss=silos.get(pid), inv=i=>R(invAt(ss,i));
-        r.inv=[inv(NOW-7),inv(NOW),inv(NOW+7),inv(NOW+15)]; r.spark=[]; for(let i=NOW-7;i<NOW+16;i++) r.spark.push(inv(i)); r.cap=R(sum(ss.map(siloCap))); r.floor=R(sum(ss.map(siloFloor))); }
+      if(silos.has(pid)) invRow(r,silos.get(pid));
       if((r.inv&&Math.max(...r.spark)>0)||r.ch.length) rows.push(r); });
     const ord={clinker:0,cement_bulk:1,cement_packed:2,additive:3}, o=r=>ord[(PR[r.pid]||{}).category]??4;
     rows.sort((a,b)=>o(a)-o(b)||b.r30-a.r30||(b.cap||0)-(a.cap||0));
+    if(FAC[fid]&&FAC[fid].type==='plant'){
+      const units=DB.elements.filter(e=>facof(e)===fid), kilns=units.filter(e=>e.type==='kiln'), mills=units.filter(e=>e.type==='finish_mill');
+      const lyP=k=>LYM.prod.has(fid+'|'+k)?LYM.prod.get(fid+'|'+k):null;
+      const prodOf=(list,h,k)=>metOf(i=>sum(list.map(e=>num(hist(h,e.id,i)))),lyP(k));
+      const clk=rows.find(r=>(PR[r.pid]||{}).category==='clinker');
+      if(kilns.length&&clk) clk.prod=prodOf(kilns,'kilnProdHistory','clk');
+      const cemSilos=[...silos.entries()].filter(([p])=>(PR[p]||{}).category==='cement_bulk').flatMap(([,ss])=>ss);
+      if(mills.length||cemSilos.length){
+        const cem={label:'Cement',col:'var(--ink)',total:true,ch:[],prod:mills.length?prodOf(mills,'millOutputHistory','cem'):null};
+        if(cemSilos.length) invRow(cem,cemSilos);
+        rows.splice(clk?rows.indexOf(clk)+1:0,0,cem); }
+    }
     rows.forEach(r=>delete r.pid);
     return rows;
   }
@@ -39425,7 +39453,7 @@ function _wrBuild(asofStr, regions){
     OUT.push(reg); });
   const A=new Date(utc(asofStr)), maxDate=(rows,ok)=>(rows||[]).reduce((m,r)=>{ const d=String(r.date||'').slice(0,10); return (!ok||ok(r))&&d>m?d:m; },'');
   const runs=DB.simulation_runs||[];
-  return {asof:asofStr,asofLabel:DOW[(A.getUTCDay()+6)%7]+' '+A.getUTCDate()+' '+MON[A.getUTCMonth()]+' '+A.getUTCFullYear(),week:_isoWeek(new Date(asofStr+'T00:00:00')),month:MON[A.getUTCMonth()],
+  return {asof:asofStr,asofLabel:DOW[(A.getUTCDay()+6)%7]+' '+A.getUTCDate()+' '+MON[A.getUTCMonth()]+' '+A.getUTCFullYear(),week:_isoWeek(new Date(asofStr+'T00:00:00')),month:MON[A.getUTCMonth()],lyMonth:LYM.label,
     days:IDX.map(i=>({d:dt(i).getUTCDate(),w:DOW[wd(i)],off:offday(i),lab:dt(i).getUTCDate()+' '+MON[dt(i).getUTCMonth()]})),nk:NK,
     scenario:(typeof SC!=='undefined'&&SC.activeId&&SC.meta[SC.activeId]&&SC.meta[SC.activeId].name)||'unsaved scenario',
     simRun:runs.length?String(runs[runs.length-1].run_at||'').slice(0,16).replace('T',' '):'',
@@ -39649,15 +39677,18 @@ svg text{font-family:var(--sans)}
 .term{grid-template-columns:104px minmax(0,1fr);gap:14px}
 .inv3{fill:none;stroke:var(--ink2);stroke-width:1.5}
 .sum{width:100%;border-collapse:collapse;margin:0;font-size:var(--tf,11px);font-variant-numeric:tabular-nums;line-height:1.25}
-.sum th,.sum td{padding:var(--tp,3px) 7px;border:none;text-align:right;white-space:nowrap;font-size:inherit}
+.sum th,.sum td{padding:var(--tp,3px) 5px;border:none;text-align:right;white-space:nowrap;font-size:inherit}
 .sum .fh th{border-top:2px solid var(--crit);color:var(--ink2);font:700 9.5px/1.3 var(--mono);letter-spacing:.8px;text-transform:uppercase;text-align:center;padding-top:6px}
 .sum .fh2 th{color:var(--ink2);font-weight:600;font-size:10px;border-bottom:1px solid var(--axis)}
-.sum th.fn{text-align:left;font:800 19px/1 var(--sans);letter-spacing:-.2px;color:var(--ink);text-transform:none;vertical-align:middle;width:150px}
+.sum th.fn{text-align:left;font:800 19px/1 var(--sans);letter-spacing:-.2px;color:var(--ink);text-transform:none;vertical-align:middle;width:112px}
 .sum th.fn small{display:block;font:600 9px/1.4 var(--mono);letter-spacing:.8px;text-transform:uppercase;color:var(--ink2);margin-top:2px}
 .sum .pr td{border-top:1.5px solid var(--ilx);font-weight:650}
 .sum td.pn{text-align:left}.sum td.pn i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px}
-.sum .cr td{color:var(--ink2)}.sum td.cn{text-align:left;padding-left:24px}
+.sum .cr td{color:var(--ink2);font-size:.86em}.sum td.cn{text-align:left;padding-left:24px}
 .sum .gl{border-left:1.5px solid var(--ilx)}
+.trd{display:inline;font-size:.78em;margin-right:3px;vertical-align:1px}.trd.up{color:var(--good)}.trd.dn{color:var(--crit)}
+.sum .mk{display:block;font:600 8px/1.2 var(--mono);letter-spacing:.6px;text-transform:uppercase;color:var(--ink2);margin-left:14px}
+.sum tr.tot .pn{font-weight:700}
 .sum{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 .sum .shd{background:rgba(86,97,118,.11);background:color-mix(in srgb,var(--ink2) 12%,transparent)}
 .sum .fh1 th{padding:0 7px;line-height:1.2}
@@ -39666,7 +39697,7 @@ svg text{font-family:var(--sans)}
 .sum td.iv.now{font-size:1.12em;font-weight:750}
 .sum td.low{color:var(--crit)}
 .sum .z{color:var(--axis)}
-.sum td.sp{padding-right:0;width:74px}
+.sum td.sp{padding-right:0;width:58px}
 .keys{font-size:10px;color:var(--ink2);margin:0;line-height:1.5}
 .tools{display:flex;align-items:center;gap:12px;margin:14px 0 8px;font-size:12px;color:var(--ink2)}
 .tools button{font:700 10.5px/1 var(--mono);letter-spacing:.8px;text-transform:uppercase;padding:8px 12px;border:1px solid var(--axis);border-radius:3px;background:var(--surf);color:var(--ink);cursor:pointer}
@@ -39772,22 +39803,32 @@ const stopSec=p=>`<section class="sec"><div class="sh"><h3>Stops · next 14 days
 // Summary table: one block per facility; demand by product and channel, then the product's inventory.
 function sumPage(r,pageNo){
   const n=v=>v==null?'':(Math.abs(v)<0.5?'<span class="z">–</span>':fmt(v));
-  const dem=x=>`<td class="gl">${n(x.mtd)}</td><td class="shd">${n(x.r30)}</td><td class="gl">${n(x.wd30)}</td><td>${n(x.wd10)}</td><td class="gl">${n(x.tpd)}</td><td class="shd">${n(x.eom)}</td>`;
-  const spark=x=>{ const w=70,h=20,v=x.spark,mx=Math.max(...v,x.floor||0,1),X=i=>2+i/(v.length-1)*(w-4),Y=q=>h-3-(q/mx)*(h-6);
+  // ▲ green: the last 10 working days run above the last 30 (accelerating) · ▼ red: below (slowing down)
+  const tri=x=>(x.wd10==null||x.wd30==null||x.wd10===x.wd30)?'':(x.wd10>x.wd30?'<span class="trd up" title="10wd above 30wd: accelerating">▲</span>':'<span class="trd dn" title="10wd below 30wd: slowing down">▼</span>');
+  const nd=v=>v==null?'<span class="z">—</span>':n(v);
+  const dem=x=>`<td class="gl">${n(x.mtd)}</td><td class="shd">${n(x.r30)}</td><td class="gl">${nd(x.wd30)}</td><td>${tri(x)}${nd(x.wd10)}</td><td class="gl">${nd(x.tpd)}</td><td class="shd">${n(x.eom)}</td><td class="ly">${nd(x.ly)}</td>`;
+  const EMPTY='<td class="gl"></td><td class="shd"></td><td class="gl" colspan="2"></td><td class="gl"></td><td class="shd"></td><td class="ly"></td>';
+  const spark=x=>{ const w=56,h=20,v=x.spark,mx=Math.max(...v,x.floor||0,1),X=i=>2+i/(v.length-1)*(w-4),Y=q=>h-3-(q/mx)*(h-6);
     return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="inventory, 7 days back to 15 days ahead">${x.floor>0?`<line x1="2" x2="${w-2}" y1="${Y(x.floor)}" y2="${Y(x.floor)}" stroke="var(--axis)"/>`:''}<path d="${v.map((q,i)=>(i?'L':'M')+X(i).toFixed(1)+' '+Y(q).toFixed(1)).join(' ')}" fill="none" stroke="${x.col}" stroke-width="1.6" stroke-linejoin="round"/><circle cx="${X(7)}" cy="${Y(v[7])}" r="2.6" fill="${x.col}" stroke="var(--surf)" stroke-width="1.2"/></svg>`; };
-  const inv=x=>{ const rs=1+x.ch.length; if(!x.inv) return `<td class="gl" rowspan="${rs}" colspan="5"></td>`;
-    return x.inv.map((q,i)=>{ const low=(x.floor>0&&q<x.floor)||(q<=0&&x.eom>0); return `<td class="iv${i===0?' gl':''}${i===1?' now':''}${low?' low':''}" rowspan="${rs}" title="${low?'Below the floor of '+fmt(x.floor)+' t':''}">${low?'▼ ':''}${fmt(q)}</td>`; }).join('')+`<td class="sp" rowspan="${rs}">${spark(x)}</td>`; };
-  const body=r.summary.map(f=>`<tr class="fh"><th class="fn" rowspan="3">${esc(f.name)}<small>${esc(f.type)}</small></th><th colspan="4" class="gl">Real</th><th colspan="2" class="gl">Forecast</th><th colspan="5" class="gl">Inventory</th></tr>
-    <tr class="fh1"><th class="gl" colspan="2"></th><th class="gl" colspan="2"><span>TPD</span></th><th class="gl" colspan="2"></th><th class="gl" colspan="5"></th></tr>
-    <tr class="fh2"><th class="gl">MTD</th><th class="shd">Roll30d</th><th class="gl">30wd</th><th>10wd</th><th class="gl">TPD</th><th class="shd">EOM</th><th class="gl">−7d</th><th>Today</th><th>+7d</th><th>+15d</th><th></th></tr>`
-    +f.rows.map(x=>`<tr class="pr"><td class="pn"><i style="background:${x.col}"></i>${esc(x.label)}</td>${x.ch.length?dem(x):'<td class="gl"></td><td class="shd"></td><td class="gl" colspan="2"></td><td class="gl"></td><td class="shd"></td>'}${inv(x)}</tr>`
-      +x.ch.map(c=>`<tr class="cr"><td class="cn">${esc(c.name)}</td>${dem(c)}</tr>`).join('')).join('')).join('');
+  const extra=x=>x.ch.length&&x.prod?1:0;   // a sold product that is also made gets a Production sub-row
+  const inv=x=>{ const rs=1+x.ch.length+extra(x); if(!x.inv) return `<td class="gl" rowspan="${rs}" colspan="6"></td>`;
+    return x.inv.map((q,i)=>{ if(q==null) return `<td class="iv${i===4?' eomi':''}" rowspan="${rs}" title="past the simulation horizon"><span class="z">—</span></td>`;
+      const low=(x.floor>0&&q<x.floor)||(q<=0&&x.eom>0); return `<td class="iv${i===0?' gl':''}${i===1?' now':''}${i===4?' eomi':''}${low?' low':''}" rowspan="${rs}" title="${low?'Below the floor of '+fmt(x.floor)+' t':''}">${low?'▼ ':''}${fmt(q)}</td>`; }).join('')+`<td class="sp" rowspan="${rs}">${spark(x)}</td>`; };
+  const main=x=>x.ch.length?dem(x):(x.prod?dem(x.prod):EMPTY);
+  const tag=x=>x.prod&&!x.ch.length?'<small class="mk">production</small>':'';
+  const body=r.summary.map(f=>`<tr class="fh"><th class="fn" rowspan="3">${esc(f.name)}<small>${esc(f.type)}</small></th><th colspan="4" class="gl">Real</th><th colspan="3" class="gl">Forecast</th><th colspan="6" class="gl">Inventory</th></tr>
+    <tr class="fh1"><th class="gl" colspan="2"></th><th class="gl" colspan="2"><span>TPD</span></th><th class="gl" colspan="3"></th><th class="gl" colspan="6"></th></tr>
+    <tr class="fh2"><th class="gl">MTD</th><th class="shd">Roll30d</th><th class="gl">30wd</th><th>10wd</th><th class="gl">TPD</th><th class="shd">EOM</th><th title="${esc(DATA.lyMonth)}, whole month">LY</th><th class="gl">−7d</th><th>Today</th><th>+7d</th><th>+15d</th><th>EOM</th><th></th></tr>`
+    +f.rows.map(x=>`<tr class="pr${x.total?' tot':''}"><td class="pn"><i style="background:${x.col}"></i>${esc(x.label)}${tag(x)}</td>${main(x)}${inv(x)}</tr>`
+      +x.ch.map(c=>`<tr class="cr"><td class="cn">${esc(c.name)}</td>${dem(c)}</tr>`).join('')
+      +(extra(x)?`<tr class="cr"><td class="cn">Production</td>${dem(x.prod)}</tr>`:'')).join('')).join('');
   return `<div class="scroll"><div class="sheet" style="--tp:${SZ.TP}px;--tf:${SZ.TF}px">
     ${head(esc(RG)+' · Summary',esc(RG)+' at a glance','Page '+pageNo+' · '+esc(RG)+' summary')}
     <table class="sum"><tbody>${body}</tbody></table>
-    <p class="keys"><b>Real</b>, shipped tonnes: MTD = ${esc(DATA.month)} to date · Roll30d = last 30 days · TPD 30wd and 10wd = average tonnes per working day over the last 30 and 10 working days.
-      <b>Forecast</b>: TPD = tonnes per working day for the rest of ${esc(DATA.month)} · EOM = month to date plus the forecast to month end.
-      <b>Inventory</b>, tonnes at end of day: 7 days ago, yesterday (the latest real day), and the simulation 7 and 15 days ahead; ▼ = below the silo floor or empty. The line runs from −7d to +15d with a dot at today.</p>
+    <p class="keys"><b>Real</b>, shipped tonnes: MTD = ${esc(DATA.month)} to date · Roll30d = last 30 days · TPD 30wd and 10wd = average tonnes per working weekday (Mon–Fri, not a holiday) over the last 30 and 10 of them, as in the Roll; Saturday tonnes are not counted. <span class="trd up">▲</span> / <span class="trd dn">▼</span> = 10wd above / below 30wd (accelerating / slowing down).
+      <b>Forecast</b>: TPD = the forecast per working weekday for the rest of ${esc(DATA.month)}, the weekday rate the Roll forecasts with · EOM = month to date plus the forecast to month end · LY = ${esc(DATA.lyMonth)}, whole month, real.
+      <b>Production</b> rows (Clinker = kiln output, Cement = finish-mill output; Cement inventory = all bulk cement) use the same columns for tonnes made.
+      <b>Inventory</b>, tonnes at end of day: 7 days ago, yesterday (the latest real day), the simulation 7 and 15 days ahead, and at the end of ${esc(DATA.month)}; ▼ = below the silo floor or empty. The line runs from −7d to +15d with a dot at today.</p>
     ${foot()}</div></div>`;
 }
 // Rail loading: cars loaded per day. Solid columns are days with a real loading count, lighter ones are the simulation.
