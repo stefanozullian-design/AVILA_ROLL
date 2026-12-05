@@ -39416,8 +39416,9 @@ function _wrBuild(asofStr, regions){
   // A plant also gets production: the Clinker row carries kiln output and a Cement row (all bulk cement) carries mill output.
   // TPD columns count working weekdays only (Mon–Fri, not a non-working day), like the Roll's 30WD / 10WD and its forecast
   // weekday rate: Saturday tonnes are left out of both the tonnes and the day count.
-  // region: {name, dps, facs} → the plant block also gets the region's cement demand row (every facility, all cement products)
-  function summary(fid, region){
+  // A plant block ends its supply with a Total DEM row (all cement shipped from the plant), which shares the plant's cement stock cell.
+  // sumKit(): the month and working-day windows and the row helpers, shared by the facility blocks and the region block.
+  function sumKit(){
     const A=new Date(utc(asofStr)), mstart=idx(asofStr.slice(0,8)+'01'), mend=Math.round((Date.UTC(A.getUTCFullYear(),A.getUTCMonth()+1,1)-D0)/864e5)-1;
     const wds=[]; for(let i=NOW;i>=0&&wds.length<30;i--) if(!offday(i)) wds.push(i);
     const s30=wds.length?wds[Math.min(29,wds.length-1)]:0, s10=wds.length?wds[Math.min(9,wds.length-1)]:0, n30=Math.min(30,wds.length), n10=Math.min(10,wds.length);
@@ -39430,12 +39431,20 @@ function _wrBuild(asofStr, regions){
     const hasHist=i=>i>=0&&i<((SR.inventoryHistory&&Object.values(SR.inventoryHistory)[0])||[]).length;
     const invRow=(r,ss)=>{ const inv=i=>R(invAt(ss,i));
       r.inv=[inv(NOW-7),inv(NOW),inv(NOW+7),inv(NOW+15),hasHist(mend)?inv(mend):null]; r.spark=[]; for(let i=NOW-7;i<NOW+16;i++) r.spark.push(inv(i)); r.cap=R(sum(ss.map(siloCap))); r.floor=R(sum(ss.map(siloFloor))); };
+    // channel sub-rows, EXT then INT (the report has already folded IND into EXT and LKHT into INT)
+    const chOf=list=>{ const out=[]; [...new Set(list.map(d=>d.ch))].sort((a,b)=>(({EXT:0,INT:1,IND:2})[a]??3)-(({EXT:0,INT:1,IND:2})[b]??3)||cmp(a,b)).forEach(ch=>{ const m=met(list.filter(d=>d.ch===ch)); if(Object.values(m).some(v=>v)) out.push({name:ch,...m}); }); return out; };
+    const prodOf=(list,h,ly)=>metOf(i=>sum(list.map(e=>num(hist(h,e.id,i)))),ly);
+    return {metOf,met,invRow,chOf,prodOf};
+  }
+  const isCemP=pid=>/^cement_/.test((PR[pid]||{}).category||'');
+  const DEMROW=(label,list,K)=>({label,col:'var(--ink)',total:true,dem:true,region:true,grp:'demand',...K.met(list),ch:K.chOf(list)});
+  function summary(fid){
+    const K=sumKit(), {met,invRow,chOf,prodOf}=K;
     const silos=new Map();
     DB.elements.forEach(e=>{ if(facof(e)===fid&&active(e)&&(e.type==='bulk_silo'||e.type==='packed_silo')&&siloProducts(e).length){ const p=siloProducts(e)[0]; if(!silos.has(p)) silos.set(p,[]); silos.get(p).push(e); } });
     const dps=ALLDPS.filter(d=>d.fac===fid&&d.pid), rows=[], seen=new Set();
     [...silos.keys()].concat(dps.map(d=>d.pid)).forEach(pid=>{ if(seen.has(pid)) return; seen.add(pid);
-      const mine=dps.filter(d=>d.pid===pid), r={pid,label:plabel(pid),col:col(pid),...met(mine),ch:[]};
-      [...new Set(mine.map(d=>d.ch))].sort((a,b)=>(({EXT:0,INT:1,IND:2})[a]??3)-(({EXT:0,INT:1,IND:2})[b]??3)||cmp(a,b)).forEach(ch=>{ const m=met(mine.filter(d=>d.ch===ch)); if(Object.values(m).some(v=>v)) r.ch.push({name:ch,...m}); });
+      const mine=dps.filter(d=>d.pid===pid), r={pid,label:plabel(pid),col:col(pid),...met(mine),ch:chOf(mine)};
       if(silos.has(pid)) invRow(r,silos.get(pid));
       if((r.inv&&Math.max(...r.spark)>0)||r.ch.length) rows.push(r); });
     const ord={clinker:0,cement_bulk:1,cement_packed:2,additive:3}, o=r=>ord[(PR[r.pid]||{}).category]??4;
@@ -39444,20 +39453,35 @@ function _wrBuild(asofStr, regions){
     if(FAC[fid]&&FAC[fid].type==='plant'){
       const units=DB.elements.filter(e=>facof(e)===fid), kilns=units.filter(e=>e.type==='kiln'), mills=units.filter(e=>e.type==='finish_mill');
       const lyP=k=>LYM.prod.has(fid+'|'+k)?LYM.prod.get(fid+'|'+k):null;
-      const prodOf=(list,h,k)=>metOf(i=>sum(list.map(e=>num(hist(h,e.id,i)))),lyP(k));
       const clk=rows.find(r=>(PR[r.pid]||{}).category==='clinker');
-      if(kilns.length&&clk) clk.prod=prodOf(kilns,'kilnProdHistory','clk');
+      if(kilns.length&&clk){ clk.prod=prodOf(kilns,'kilnProdHistory',lyP('clk')); if(!clk.ch.length) clk.label='CLK prod.'; }
       const cemSilos=[...silos.entries()].filter(([p])=>(PR[p]||{}).category==='cement_bulk').flatMap(([,ss])=>ss);
       if(mills.length||cemSilos.length){
-        const cem={label:'Cement',col:'var(--ink)',total:true,grp:'supply',ch:[],prod:mills.length?prodOf(mills,'millOutputHistory','cem'):null};
+        const cem={label:'CEM prod.',col:'var(--ink)',total:true,grp:'supply',ch:[],prod:mills.length?prodOf(mills,'millOutputHistory',lyP('cem')):null};
         if(cemSilos.length) invRow(cem,cemSilos);
         rows.splice(clk?rows.indexOf(clk)+1:0,0,cem); }
-      if(region&&region.dps.length){
-        const tot={label:region.name+' demand',sub:'all cement · '+region.facs.join(' + '),col:'var(--ink)',total:true,dem:true,region:true,grp:'demand',ch:[],...met(region.dps)};
-        [...new Set(region.dps.map(d=>d.ch))].sort((a,b)=>(({EXT:0,INT:1,IND:2})[a]??3)-(({EXT:0,INT:1,IND:2})[b]??3)||cmp(a,b)).forEach(ch=>{ const m=met(region.dps.filter(d=>d.ch===ch)); if(Object.values(m).some(v=>v)) tot.ch.push({name:ch,...m}); });
-        const k=rows.findIndex(r=>r.grp==='demand'); rows.splice(k<0?rows.length:k,0,tot); }
+      const cdps=dps.filter(d=>isCemP(d.pid));
+      if(cdps.length){ const k=rows.findIndex(r=>r.grp==='demand'); rows.splice(k<0?rows.length:k,0,DEMROW('Total DEM',cdps,K)); }
     }
     rows.forEach(r=>delete r.pid);
+    return rows;
+  }
+  // The region block, first on the page: Total CLK production (every kiln; stock = all clinker), Total CEM production
+  // (every finish mill; stock = all bulk cement at plants and terminals) and Total DEM (every cement product shipped
+  // from the region's plants and terminals), which shares the cement stock cell.
+  function regionSummary(list){
+    const K=sumKit(), ids=new Set(list.map(f=>f.id)), plants=list.filter(f=>f.type==='plant'), rows=[];
+    const units=DB.elements.filter(e=>ids.has(facof(e))&&FAC[facof(e)]&&FAC[facof(e)].type==='plant');
+    const kilns=units.filter(e=>e.type==='kiln'), mills=units.filter(e=>e.type==='finish_mill');
+    const lyR=k=>{ const v=plants.map(f=>LYM.prod.get(f.id+'|'+k)).filter(v=>v!=null); return v.length?sum(v):null; };
+    const siloCat=c=>DB.elements.filter(e=>ids.has(facof(e))&&active(e)&&(e.type==='bulk_silo'||e.type==='packed_silo')&&siloProducts(e).length&&(PR[siloProducts(e)[0]]||{}).category===c);
+    const supply=(label,units,h,k,cat)=>{ const ss=siloCat(cat); if(!units.length&&!ss.length) return;
+      const r={label,col:'var(--ink)',total:true,grp:'supply',ch:[],prod:units.length?K.prodOf(units,h,lyR(k)):null};
+      if(ss.length) K.invRow(r,ss); rows.push(r); };
+    supply('Total CLK prod.',kilns,'kilnProdHistory','clk','clinker');
+    supply('Total CEM prod.',mills,'millOutputHistory','cem','cement_bulk');
+    const dps=ALLDPS.filter(d=>ids.has(d.fac)&&d.pid&&isCemP(d.pid));
+    if(dps.length) rows.push(DEMROW('Total DEM',dps,K));
     return rows;
   }
 
@@ -39466,9 +39490,8 @@ function _wrBuild(asofStr, regions){
     const facs=DB.facilities.filter(f=>SUB[f.sub_region_id]===region&&(f.status||'active')==='active'); if(!facs.length) return;
     const reg={region,plants:facs.filter(f=>f.type==='plant').map(plant),terms:facs.filter(f=>f.type==='terminal').map(terminal)};
     const order=facs.filter(f=>f.type==='plant').concat(facs.filter(f=>f.type==='terminal'));
-    const isCem=d=>/^cement_/.test((PR[d.pid]||{}).category||''), ids=new Set(order.map(f=>f.id));
-    const regionRow={name:region,facs:order.map(f=>f.name),dps:ALLDPS.filter(d=>ids.has(d.fac)&&d.pid&&isCem(d))};
-    reg.summary=order.map((f,i)=>({name:f.name,type:f.type,rows:summary(f.id,i===0&&f.type==='plant'?regionRow:null)}));
+    const rr=regionSummary(order);
+    reg.summary=(rr.length?[{name:region,type:'region',rows:rr}]:[]).concat(order.map(f=>({name:f.name,type:f.type,rows:summary(f.id)})));
     OUT.push(reg); });
   const A=new Date(utc(asofStr)), maxDate=(rows,ok)=>(rows||[]).reduce((m,r)=>{ const d=String(r.date||'').slice(0,10); return (!ok||ok(r))&&d>m?d:m; },'');
   const runs=DB.simulation_runs||[];
@@ -39707,7 +39730,7 @@ svg text{font-family:var(--sans)}
 .sum .gl{border-left:1.5px solid var(--ilx)}
 .trd{font-size:.78em}.sum td.tc,.sum th.tc{padding-left:0;padding-right:0;width:9px;text-align:center}.trd.up{color:var(--good)}.trd.dn{color:var(--crit)}
 .sum .mk{display:block;font:600 8px/1.25 var(--mono);letter-spacing:.4px;text-transform:uppercase;color:var(--ink2);margin:2px 0 0 14px;white-space:normal;max-width:92px}
-.sum tr.tot .pn{font-weight:700;line-height:1.2}
+.sum tr.tot .pn{font-weight:700;line-height:1.2}.sum tr.tot .pn i{display:none}
 .sum tr.gr td{text-align:left;font:700 8.5px/1 var(--mono);letter-spacing:.9px;text-transform:uppercase;color:var(--ink2);padding:9px 5px 3px;border-top:1.5px solid var(--ilx)}
 .sum tr.gr + tr.pr td{border-top:none}
 .sum{-webkit-print-color-adjust:exact;print-color-adjust:exact}
@@ -39859,7 +39882,7 @@ function sumPage(r,pageNo){
     <table class="sum"><tbody>${body}</tbody></table>
     <p class="keys"><b>Real</b>, shipped tonnes: MTD = ${esc(DATA.month)} to date · Roll30d = last 30 days · TPD 30wd and 10wd = average tonnes per working weekday (Mon–Fri, not a holiday) over the last 30 and 10 of them, as in the Roll; Saturday tonnes are not counted. <span class="trd up">▲</span> / <span class="trd dn">▼</span> = 10wd above / below 30wd (accelerating / slowing down).
       <b>Forecast</b>: TPD = the forecast per working weekday for the rest of ${esc(DATA.month)}, the weekday rate the Roll forecasts with · EOM = month to date plus the forecast to month end · LY = ${esc(DATA.lyMonth)}, whole month, real.
-      <b>Supply</b> rows show tonnes made in the same columns (Clinker = kiln output, Cement = finish-mill output; Cement inventory = all bulk cement). <b>Demand</b> rows are shipments; the region row adds up every cement product shipped from all the region's plants and terminals.
+      The <b>region</b> block comes first: Total CLK / CEM prod. = tonnes made by every kiln / finish mill in the region; CLK stock = all clinker, CEM stock = all bulk cement at plants and terminals; Total DEM = every cement product shipped from all the region's plants and terminals, sharing the CEM stock cell. Each <b>plant</b> then repeats its own CLK / CEM prod. and Total DEM (stock = that plant's bulk cement) before its products.
       <b>Inventory</b>, tonnes at end of day: 7 days ago, yesterday (the latest real day), the simulation 7 and 15 days ahead, and at the end of ${esc(DATA.month)}; ▼ = below the silo floor or empty. The line runs from −7d to +15d with a dot at today.</p>
     ${foot()}</div></div>`;
 }
