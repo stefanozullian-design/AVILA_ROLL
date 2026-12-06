@@ -39708,7 +39708,8 @@ function _wrFlorida(asofStr, regions){
   const catOf=seg=>{ const pid=segPid.get(seg); return pid&&PR[pid]?PR[pid].category||'':''; };
   const isClk=seg=>catOf(seg)==='clinker'||/(^|_)CLK\b/.test(seg);
   const packed=seg=>catOf(seg)==='cement_packed'||(seg.split('/')[1]||'BLK')!=='BLK';
-  const madeAt=seg=>{ const m=/^([A-Z]{2,5})_/.exec(seg); return m&&PLANTS.has(m[1])?m[1]:'IMP'; };
+  const scm=seg=>{ const c=catOf(seg); if(/SLAG|SLG|GGBS/.test(seg)) return 'SLG'; if(/(^|_)(ASH|FA)\b|FLY/.test(seg)) return 'ASH'; return c==='additive'?'SLG':''; };
+  const madeAt=seg=>{ const m=/^([A-Z]{2,5})_/.exec(seg); return m&&PLANTS.has(m[1])?m[1]:(scm(seg)||'IMP'); };
   const segOf=name=>{ const n=String(name||'').trim().toUpperCase().split('/'); return n.length>=4?n[2]+'/'+n[3]:''; };
   const chOf=name=>{ const c=String(name||'').trim().toUpperCase().split('/').pop(); return c==='INT'||c==='LKHT'?'INT':'EXT'; };
 
@@ -39727,7 +39728,7 @@ function _wrFlorida(asofStr, regions){
   const rows=[];
   (DB.real_shipments_daily||[]).forEach(r=>{ const d=String(r.date||'').slice(0,10); if(d<FR[0].la||d>Y) return;
     const area=areaOfFac(FAC[r.origin]); if(!area) return; const seg=segOf(r.product); if(!seg||isClk(seg)) return;
-    const t=num(r.volume); if(t) rows.push({d,area,seg,ch:chOf(r.product),t}); });
+    const t=num(r.volume); if(t) rows.push({d,area,o:r.origin,seg,ch:chOf(r.product),t}); });
   if(!rows.length) return null;
   // the simulation's demand from today to the month end (the Month frame)
   const SR=S.simResults||{}, D0=utc(S.simCfg.start_date), iOf=ds=>Math.round((utc(ds)-D0)/864e5), EL={}; (DB.elements||[]).forEach(e=>EL[e.id]=e);
@@ -39735,22 +39736,26 @@ function _wrFlorida(asofStr, regions){
   Object.keys(SR.demandFill||{}).forEach(eid=>{ const e=EL[eid], req=(SR.demandFill[eid]||{}).reqDaily||[]; if(!e) return;
     const f=DB.facilities.find(x=>x.id===(e.assigned_facility_id||e.facility_id)), area=areaOfFac(f); if(!area) return;
     const seg=segOf(e.name); if(!seg||isClk(seg)) return;
-    for(let i=iOf(asofStr);i<=iOf(mEnd);i++){ const t=num(req[i]); if(t>0){ rows.push({d:'F',area,seg,ch:chOf(e.name),t}); fcT+=t; } } });
+    for(let i=iOf(asofStr);i<=iOf(mEnd);i++){ const t=num(req[i]); if(t>0){ rows.push({d:'F',area,o:f.name,seg,ch:chOf(e.name),t}); fcT+=t; } } });
   const inF=(f,d)=>d==='F'?!!f.fc:(d>=f.a&&d<=f.b), inL=(f,d)=>d!=='F'&&d>=f.la&&d<=f.lb;
 
-  // product groups: the biggest bulk products of the Roll 12, then packed / masonry; colours by the plant that made them
-  const segT=new Map(); rows.forEach(r=>{ if(inF(FR[0],r.d)&&!packed(r.seg)) segT.set(r.seg,(segT.get(r.seg)||0)+r.t); });
-  const hasPk=rows.some(r=>packed(r.seg)), bulk=[...segT].sort((a,b)=>b[1]-a[1]).map(x=>x[0]);
-  let slots=hasPk?5:6; const keep=bulk.length>slots?bulk.slice(0,slots-1):bulk; const other=bulk.length>keep.length;
-  const makerT=new Map(); bulk.forEach(s=>{ const m=madeAt(s); if(m!=='IMP') makerT.set(m,(makerT.get(m)||0)+segT.get(s)); });
+  // product groups: the biggest bulk cements of the Roll 12, then slag, then packed / masonry; colours by the plant that made them
+  const segT=new Map(); rows.forEach(r=>{ if(inF(FR[0],r.d)&&!packed(r.seg)&&!scm(r.seg)) segT.set(r.seg,(segT.get(r.seg)||0)+r.t); });
+  const hasPk=rows.some(r=>packed(r.seg)), hasSc=rows.some(r=>scm(r.seg)&&!packed(r.seg)), bulk=[...segT].sort((a,b)=>b[1]-a[1]).map(x=>x[0]);
+  let slots=6-(hasPk?1:0)-(hasSc?1:0); const keep=bulk.length>slots?bulk.slice(0,slots-1):bulk; const other=bulk.length>keep.length;
+  const makerT=new Map(); bulk.forEach(s=>{ const m=madeAt(s); if(PLANTS.has(m)) makerT.set(m,(makerT.get(m)||0)+segT.get(s)); });
   const makers=[...makerT].sort((a,b)=>b[1]-a[1]).map(x=>x[0]);
   const PAL=[['#3f8f4a','#78b383','#2a6633'],['#1f3a6b','#3c78c3','#86a9d8'],['#7b3fa0','#a77cc4','#5a2a78']], GREY=['#8a919c','#5a616d','#b5bac2'];
-  const used={}; const colOf=m=>{ const p=m==='IMP'?GREY:(PAL[makers.indexOf(m)]||GREY), n=used[m]=(used[m]||0)+1; return p[(n-1)%p.length]; };
+  const TAN=['#a3825a','#c4a57f','#7d6142'], ASHC=['#9b8fb0','#bdb3cc'];
+  const used={}; const colOf=m=>{ const p=m==='IMP'?GREY:m==='SLG'?TAN:m==='ASH'?ASHC:(PAL[makers.indexOf(m)]||GREY), n=used[m]=(used[m]||0)+1; return p[(n-1)%p.length]; };
   const G=keep.map(s=>({k:s,name:s.replace('/BLK','').replace('_',' '),col:colOf(madeAt(s)),made:madeAt(s)}));
   if(other) G.push({k:'OTH',name:'Other bulk',col:'#c2cbd8',made:null});
+  if(hasSc) G.push({k:'SCM',name:'Slag',col:TAN[0],made:'SLG'});
   if(hasPk) G.push({k:'PKD',name:'Packed, masonry',col:'#b47d00',made:null});
-  const grp=seg=>packed(seg)?'PKD':(keep.includes(seg)?seg:'OTH');
-  const MK=makers.map((m,i)=>({k:m,name:m,col:(PAL[i]||GREY)[0]})).concat([{k:'IMP',name:'Imported',col:GREY[0]}]);
+  const grp=seg=>packed(seg)?'PKD':scm(seg)?'SCM':(keep.includes(seg)?seg:'OTH');
+  const MK=makers.map((m,i)=>({k:m,name:m,col:(PAL[i]||GREY)[0]})).concat([{k:'IMP',name:'Imported',col:GREY[0]},{k:'SLG',name:'Purchased slag',col:TAN[0]},{k:'ASH',name:'Purchased ash',col:ASHC[0]}]);
+  // the facilities that shipped: each sub-region's plants, then its terminals
+  const O=[]; regions.forEach(a=>['plant','terminal'].forEach(ty=>DB.facilities.filter(f=>f.type===ty&&areaOfFac(f)===a).forEach(f=>O.push({k:f.name,name:f.name+(ty==='plant'?' plant':''),area:a,plant:ty==='plant'}))));
 
   // county shipments (Detail file): buckets are days near the file's last date, months elsewhere
   const C=DB.real_county_ship||[], cm=DB.real_county_meta||{};
@@ -39763,10 +39768,10 @@ function _wrFlorida(asofStr, regions){
     const ty=rows.filter(r=>inF(f,r.d)), lyR=rows.filter(r=>inL(f,r.d)), S_=(a,fn)=>a.reduce((s,r)=>s+(fn?(fn(r)?r.t:0):r.t),0);
     const tot=S_(ty), totLY=S_(lyR);
     const byArea={}; sNames.forEach(a=>byArea[a]=S_(ty,r=>r.area===a));
-    const intl=S_(ty,r=>r.ch==='INT'), imp=S_(ty,r=>madeAt(r.seg)==='IMP'), fct=S_(ty,r=>r.d==='F');
-    // Sankey: total → origin area → where it was made → product → customer type
+    const intl=S_(ty,r=>r.ch==='INT'), imp=S_(ty,r=>madeAt(r.seg)==='IMP'), slg=S_(ty,r=>['SLG','ASH'].includes(madeAt(r.seg))), fct=S_(ty,r=>r.d==='F');
+    // Sankey: total → origin area → where it was made → facility that shipped → product → customer type
     const L=new Map(), addL=(a,b,v)=>L.set(a+'>'+b,(L.get(a+'>'+b)||0)+v);
-    ty.forEach(r=>{ const ar='A:'+r.area, m='M:'+madeAt(r.seg), ch='C:'+r.ch, g='G:'+grp(r.seg); addL('T',ar,r.t); addL(ar,m,r.t); addL(m,g,r.t); addL(g,ch,r.t); });
+    ty.forEach(r=>{ const ar='A:'+r.area, m='M:'+madeAt(r.seg), ch='C:'+r.ch, g='G:'+grp(r.seg); const o='O:'+r.o; addL('T',ar,r.t); addL(ar,m,r.t); addL(m,o,r.t); addL(o,g,r.t); addL(g,ch,r.t); });
     const links=[...L].filter(x=>x[1]>0).map(([k,v])=>{ const [s,t]=k.split('>'); return [s,t,R(v)]; });
     // clinker made in the frame (kilns of the selected sub-regions), and last year
     const kil=new Set((DB.elements||[]).filter(e=>e.type==='kiln'&&areaOfFac(DB.facilities.find(x=>x.id===(e.assigned_facility_id||e.facility_id)))).map(e=>e.id));
@@ -39780,14 +39785,14 @@ function _wrFlorida(asofStr, regions){
       const ns=nsG[g]||(nsG[g]={}); ns[AREA[k]||'?']=(ns[AREA[k]||'?']||0)+t; });
     Object.values(cty).forEach(c=>{ c.t=R(c.t); Object.keys(c.g).forEach(g=>c.g[g]=R(c.g[g])); });
     const gT={}; G.forEach(g=>gT[g.k]=R(S_(ty,r=>grp(r.seg)===g.k)));
-    return {k:f.k,lab:f.lab,long:f.long,tot:R(tot),totLY:R(totLY),byArea:Object.fromEntries(Object.entries(byArea).map(([a,v])=>[a,R(v)])),intl:R(intl),imp:R(imp),fc:R(fct),
+    return {k:f.k,lab:f.lab,long:f.long,tot:R(tot),totLY:R(totLY),byArea:Object.fromEntries(Object.entries(byArea).map(([a,v])=>[a,R(v)])),intl:R(intl),imp:R(imp),slg:R(slg),fc:R(fct),
       clk:R(clk),clkLY:R(clkLY),links,gT,cty,ns:nsG,ctT:R(ctT),ctLY:R(ctLY),unk:R(unk),out:Object.entries(out).map(([s,v])=>[s,R(v)]).sort((a,b)=>b[1]-a[1]),
       cfrom:cm.date_min&&cm.date_min>f.a?cm.date_min:'', cto:cm.date_max&&cm.date_max<f.b?cm.date_max:''};
   });
   // the map: counties, the North / South line, the coast, the sources
   const nsLine=FL_GEO.b.filter(b=>AREA[b[0]]&&AREA[b[1]]&&AREA[b[0]]!==AREA[b[1]]).map(b=>b[2]).join('');
   const src=(DB.geo_sources||[]).filter(s=>s.active&&_geoHasXY(s)&&FAC[s.abbr]&&areaOfFac(FAC[s.abbr])).map(s=>{ const [x,y]=_geoXY(+s.lat,+s.lon); return [s.abbr,R(x*10)/10,R(y*10)/10,FAC[s.abbr].type==='plant'?1:0]; });
-  return {title,areas:sNames,G,MK,frames,fcNote:fcT>0,
+  return {title,areas:sNames,G,MK,O,frames,fcNote:fcT>0,
     geo:{view:FL_GEO.view,c:Object.fromEntries(Object.entries(FL_GEO.c).map(([k,c])=>[k,[c[0],c[1],AREA[k]||'']])),ns:nsLine,coast:FL_GEO.coast,src},
     county:{file:cm.file||'',from:cm.date_min||'',to:cm.date_max||'',placed:cm.matched_t+cm.unmatched_t>0?R(cm.matched_t/(cm.matched_t+cm.unmatched_t)*1000)/10:null,locs:!!(DB.geo_shiptos||[]).length}};
 }
@@ -40310,21 +40315,22 @@ function flSankey(F,FL,W,H){
   const acol=i=>['#3f8f4a','#1f3a6b','#7b3fa0','#b47d00'][i]||'#8a919c';
   A.forEach((a,i)=>{ const k='A:'+a; nm[k]=a; col[k]=acol(i); lvl[k]=1; ord.push(k); });
   FL.MK.forEach(m=>{ const k='M:'+m.k; nm[k]=m.name; col[k]=m.col; lvl[k]=2; ord.push(k); });
-  FL.G.forEach(g=>{ const k='G:'+g.k; nm[k]=g.name; col[k]=g.col; lvl[k]=3; ord.push(k); });
-  [['INT','RMX','#566176'],['EXT','External','#a9b3c6']].forEach(([c,n,cc])=>{ const k='C:'+c; nm[k]=n; col[k]=cc; lvl[k]=4; ord.push(k); });
+  (FL.O||[]).forEach(o=>{ const k='O:'+o.k; nm[k]=o.name; col[k]=acol(A.indexOf(o.area)); lvl[k]=3; ord.push(k); });
+  FL.G.forEach(g=>{ const k='G:'+g.k; nm[k]=g.name; col[k]=g.col; lvl[k]=4; ord.push(k); });
+  [['INT','RMX','#566176'],['EXT','External','#a9b3c6']].forEach(([c,n,cc])=>{ const k='C:'+c; nm[k]=n; col[k]=cc; lvl[k]=5; ord.push(k); });
   const L=F.links.map(([s,t,v])=>({s,t,v})).filter(l=>nm[l.s]&&nm[l.t]);
   const val={}; ord.forEach(k=>{ const i=L.filter(l=>l.t===k).reduce((a,l)=>a+l.v,0), o=L.filter(l=>l.s===k).reduce((a,l)=>a+l.v,0); val[k]=Math.max(i,o); });
-  const nodes=ord.filter(k=>val[k]>0), cols=[0,1,2,3,4].map(c=>nodes.filter(k=>lvl[k]===c));
-  const LW=178, pad=8, nw=5, x=c=>2+c*(W-LW-nw-2)/4;
+  const nodes=ord.filter(k=>val[k]>0), cols=[0,1,2,3,4,5].map(c=>nodes.filter(k=>lvl[k]===c));
+  const LW=104, pad=7, nw=5, x=c=>2+c*(W-LW-nw-2)/5;
   const k=Math.min(...cols.filter(c=>c.length).map(c=>(H-8-pad*(c.length-1))/c.reduce((a,n)=>a+val[n],0)));
   const pos={}; cols.forEach((c,ci)=>{ let y=4; c.forEach(n=>{ const h=Math.max(1,val[n]*k); pos[n]={x0:x(ci),y0:y,y1:y+h,so:0,ti:0}; y+=h+pad; }); });
   const oi=k=>ord.indexOf(k);
-  let s=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(FL.title)} cement flow: origin, where it was made, product, customer type">`;
+  let s=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(FL.title)} cement flow: sub-region, where it was made, facility that shipped, product, customer type">`;
   [...L].sort((a,b)=>oi(a.s)-oi(b.s)||oi(a.t)-oi(b.t)).forEach(l=>{ l.y0=pos[l.s].y0+pos[l.s].so+l.v*k/2; pos[l.s].so+=l.v*k; });
   [...L].sort((a,b)=>oi(a.t)-oi(b.t)||oi(a.s)-oi(b.s)).forEach(l=>{ l.y1=pos[l.t].y0+pos[l.t].ti+l.v*k/2; pos[l.t].ti+=l.v*k; });
   L.forEach(l=>{ const x0=pos[l.s].x0+nw, x1=pos[l.t].x0, xm=(x0+x1)/2;
-    s+=`<path d="M${x0} ${l.y0.toFixed(1)}C${xm} ${l.y0.toFixed(1)} ${xm} ${l.y1.toFixed(1)} ${x1} ${l.y1.toFixed(1)}" fill="none" stroke="${lvl[l.s]===1||lvl[l.s]===2?col[l.t]:col[l.s]}" stroke-opacity="${lvl[l.s]>=2?.24:.17}" stroke-width="${Math.max(1,l.v*k).toFixed(1)}"><title>${esc(nm[l.s])} → ${esc(nm[l.t])}: ${ktx(l.v)}</title></path>`; });
-  nodes.forEach(n=>{ const p=pos[n], h=p.y1-p.y0, big=h>18||lvl[n]===2, tx=p.x0+nw+4, ty=(p.y0+p.y1)/2, sh=lvl[n]!==0&&lvl[n]!==3?' · '+pc(val[n],F.tot)+'%':'';
+    s+=`<path d="M${x0} ${l.y0.toFixed(1)}C${xm} ${l.y0.toFixed(1)} ${xm} ${l.y1.toFixed(1)} ${x1} ${l.y1.toFixed(1)}" fill="none" stroke="${lvl[l.s]===1||lvl[l.s]===3?col[l.t]:col[l.s]}" stroke-opacity="${lvl[l.s]>=2?.24:.17}" stroke-width="${Math.max(1,l.v*k).toFixed(1)}"><title>${esc(nm[l.s])} → ${esc(nm[l.t])}: ${ktx(l.v)}</title></path>`; });
+  nodes.forEach(n=>{ const p=pos[n], h=p.y1-p.y0, big=h>18, tx=p.x0+nw+4, ty=(p.y0+p.y1)/2, sh=big&&lvl[n]!==0&&lvl[n]!==4?' · '+pc(val[n],F.tot)+'%':'';
     s+=`<rect x="${p.x0}" y="${p.y0.toFixed(1)}" width="${nw}" height="${h.toFixed(1)}" fill="${col[n]}"/>`;
     s+=big?`<text x="${tx}" y="${ty-1}" class="skn">${esc(nm[n])}</text><text x="${tx}" y="${ty+10}" class="skv">${ktx(val[n])}${sh}</text>`
       :`<text x="${tx}" y="${ty+3.5}" class="skn">${esc(nm[n])} <tspan class="skv">${ktx(val[n])}${sh}</tspan></text>`; });
@@ -40348,10 +40354,10 @@ function flMap(FL,vals,colOf,Wpx,big,label){
 function flPage(FL,pageNo){
   const F=FL.frames.find(f=>f.k===FLF)||FL.frames[0], G=FL.G, gc={}; G.forEach(g=>gc[g.k]=g);
   const A=FL.areas, aT=A.map(a=>F.byArea[a]||0), madeT=F.tot-F.imp;
-  const Kp=[[F.fc?'Shipped + forecast':'Cement shipped',kt(F.tot),vsLY(F.tot,F.totLY)+'<br>LY '+ktx(F.totLY)],
+  const Kp=[[F.fc?'Shipped + forecast':'Shipped',kt(F.tot),vsLY(F.tot,F.totLY)+'<br>LY '+ktx(F.totLY)],
     [A.slice(0,2).join(' · '),A.length>1?pc(aT[0],F.tot)+'<small>%</small> · '+pc(aT[1],F.tot)+'<small>%</small>':'100<small>%</small>',A.slice(0,2).map((a,i)=>esc(a)+' '+ktx(aT[i])).join('<br>')],
     ['RMX',pc(F.intl,F.tot)+'<small>%</small>',ktx(F.intl)+' RMX<br>'+ktx(F.tot-F.intl)+' external'],
-    ['Made by us',pc(madeT,F.tot)+'<small>%</small>','Imported / purchased<br>'+ktx(F.imp)+' · '+pc(F.imp,F.tot)+'%'],
+    ['Made by us',pc(F.tot-F.imp-(F.slg||0),F.tot)+'<small>%</small>','Imported cement '+ktx(F.imp)+'<br>Purchased slag '+ktx(F.slg||0)],
     [F.fc?'Clinker + forecast':'Clinker made',kt(F.clk),vsLY(F.clk,F.clkLY)+'<br>LY '+ktx(F.clkLY)]];
   // counties: main product (big map) and one map per product
   const top={}; Object.entries(F.cty).forEach(([k,c])=>{ const t=Object.entries(c.g).sort((a,b)=>b[1]-a[1])[0]; top[k]={v:c.t,top:t&&gc[t[0]]?gc[t[0]].name:'',g:t?t[0]:''}; });
@@ -40370,12 +40376,12 @@ function flPage(FL,pageNo){
       <div class="tf" role="group" aria-label="Time frame">${FL.frames.map(f=>`<button type="button" data-flf="${f.k}" aria-pressed="${f.k===F.k}">${esc(f.lab)}</button>`).join('')}</div></div>
       <div class="r">AVILA Network weekly report<br>Page ${pageNo} · ${esc(FL.title)} overview<br><b>${esc(F.long)}</b></div></div>
     <div class="kpis">${Kp.map(k=>`<div class="kpi"><div class="eyebrow">${k[0]}</div><div class="v">${k[1]}</div><div class="s">${k[2]}</div></div>`).join('')}</div>
-    <div class="flsh"><span class="eyebrow">Where the cement came from, where it was made, which product, who bought it</span><span class="hint">${esc(F.long)}</span></div>
+    <div class="flsh"><span class="eyebrow">Sub-region · made at · shipped from · product · customer</span><span class="hint">${esc(F.long)}</span></div>
     <div class="flsk">${flSankey(F,FL,736,222)}</div>
     <div class="flm"><div><div class="flsh"><span class="eyebrow">Main cement by county</span><span class="hint">darker = more tonnes</span></div>${bigMap}
       <div class="lg">${G.map(g=>`<span><i style="background:${g.col}"></i>${esc(g.name)}</span>`).join('')}<span><i class="sq"></i>plant</span><span><i class="ci"></i>terminal</span><span><i class="da"></i>north / south</span></div></div>
       <div class="smg">${sm}</div></div>
-    <p class="keys">Shipped tonnes, clinker left out. ${esc(A.join(' / '))} = the sub-region of the origin (Real Sales). County maps = the ship-to's county (Shipments Detail file × Locations file)${FL.county.from?', '+esc(FL.county.from)+' to '+esc(FL.county.to):''}; N / S under each map = the sales area of the counties (Configuration › Locations). BRS / MIA = the plant in the product's name; any other product is imported or purchased. RMX = our ready-mix plants (internal); External = all other customers.
+    <p class="keys">Shipped tonnes of cement and slag, clinker left out. ${esc(A.join(' / '))} = the sub-region of the origin (Real Sales). County maps = the ship-to's county (Shipments Detail file × Locations file)${FL.county.from?', '+esc(FL.county.from)+' to '+esc(FL.county.to):''}; N / S under each map = the sales area of the counties (Configuration › Locations). BRS / MIA = the plant in the product's name; slag (SCM products) is purchased; any other cement is imported. RMX = our ready-mix plants (internal); External = all other customers.
       Roll 12 = last 365 days · YTD = 1 Jan to yesterday · MTD = month to yesterday · Month = month to yesterday + the simulation's demand to the month end; each against the same period last year.${cov.length?' <b>Note:</b> '+cov.join(' · ')+'.':''}</p>
     ${foot()}</div></div>`;
 }
