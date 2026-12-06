@@ -3181,7 +3181,8 @@ const DB = {
   geo_shiptos:        [], // { code (customer Ship-To), name, city, state, zip, fips (county, e.g. 12057), lat, lon } — from the Locations file (Configuration › Locations)
   geo_counties:       [], // { fips, name, area } — the North / South sales area of each Florida county
   geo_locations_meta: {}, // { file, loaded_at, sources, internal, external, counties, no_xy, zip_fill } — the last Locations file read
-  sourcing_settings:  [], // [{ id:'default', road_factor, min_t, extra_mi, classes, lookback_days }]
+  geo_costs:          [], // { abbr, product, fob } — FOB $/t of a product segment at a source (Configuration › Locations › Landed cost)
+  sourcing_settings:  [], // [{ id:'default', road_factor, min_t, extra_mi, classes, lookback_days, min_saving, freight_basis, load_t, est_lanes }]
 
   // Simulation rules — natural language rules interpreted by Claude, stored as structured constraints
   simulation_rules: [], // { id, name, facility_ids[], element_ids[], natural_text, structured:{type,params}, date_from, date_to, status:'active'|'disabled'|'conflicted', conflict_ids:[], created_at }
@@ -3232,6 +3233,9 @@ const DB = {
   real_internal_meta:    {}, // { loaded_at, file, rows, agg_count, plants, date_min, date_max, ship_tos:{soldTo:{shipTo:name}} }
   real_county_ship:      [], // { b: 'YYYY-MM' or 'YYYY-MM-DD', f: county FIPS | 'ST:GA' | '?', p: product (e.g. BRS_IL(12)/BLK), c: 'EXT'|'INT', t } — every cement shipment of the Detail file by ship-to county (Weekly report › Florida)
   real_county_meta:      {}, // { file, loaded_at, date_min, date_max, matched_t, unmatched_t, unmatched:[[code,t]] }
+  real_freight_lanes:    [], // { src, ship_to, product, base, fsc, acc, tons, loads, date } — Avila-freight.xlsx tab trucking, the latest rates of each lane
+  real_transfer_lanes:   [], // { from, to, product, mode, base, fsc, tons, date } — tab transfers, plant → terminal lanes
+  real_freight_meta:     {}, // { file, loaded_at, lanes, transfers, basis, basis_why, date_min, date_max, sheets, cols, unknown_src }
   real_transfers_daily:  [], // { date:'YYYY-MM-DD', origin_facility_id, dest_facility_id, mode:'rail', product_id, volume_t, created_at, updated_at }
   real_silo_transfers_daily: [], // { date:'YYYY-MM-DD', link_id, from_silo_id, to_silo_id, product_id, volume_t, source:'actual', created_at, updated_at } — tonnes actually moved along a silo link that day (wins over the plan)
   real_rail_daily:       [], // { date:'YYYY-MM-DD', facility_id, product_id, type:'loading'|'delivered', cars:N, source:'actual', created_at, updated_at }
@@ -28856,7 +28860,7 @@ const DS_SLOTS = [
   { id:'realDetail',     label:'Real Sales by plant', description:'Avila_Shipments_Detail.xlsx (sheet SalesDetailed) — one row per delivery with the Sold-To. Real Sales reads the Summary, which has no customer; the Network sourcing check (Configuration › Locations, weekly report) and Sales Detail\'s sourcing flags read the internal plants from here. Only the internal rows of the last 180 days are kept.', handler:'dsIngestInternalDetail', dbKey:'real_internal_daily' },
   { id:'demandSales',    label:'Demand — SAP Sales', description:'The raw SAP sales export (Ship Pt, Material, Sold-To, Ship Type, Delivery Date, Report Qty …; .xlsx or .csv). Bind it once — a SharePoint folder synced to this machine is re-read on every refresh. Rows are translated by Configuration → Demand Mapping; Publish there writes the Summary, Detail and Transfers files that Real Sales, the Sales page and Power BI read.', handler:'dsIngestDemandSales', dbKey:'' },
   { id:'realProduction', label:'Real Production',  description:'ProductionReal.xlsx — SAP export with DATE, EQUIPMENT, MATERIAL CODE, PRODUCTION columns. EQUIPMENT must match element names (e.g. BROSFM01, BROSKL02, BROSPK01). MATERIAL CODE matched via the SAP material codes on each product.', handler:'dsIngestProduction', dbKey:'real_production_daily' },
-  { id:'transportCost',  label:'Transport Cost',   description:'Freight and logistics cost matrix',            handler:'dsIngestTransport',  dbKey:'transport_costs' },
+  { id:'transportCost',  label:'Freight lanes',    description:'Avila-freight.xlsx — written into the RealValues folder by Power Automate from the Florida Power BI. Tab trucking: one row per source → ship-to lane with the latest base, FSC and accessorials paid; tab transfers: plant → terminal lanes (base, FSC). With the FOB costs in Configuration › Locations the Network sourcing check compares landed $/t instead of miles.', handler:'dsIngestFreight', dbKey:'real_freight_lanes' },
   { id:'custom',         label:'Custom',           description:'User-defined data file',                       handler:'dsIngestCustom',     dbKey:'custom_data' },
 ];
 
@@ -30476,7 +30480,77 @@ async function dsIngestProduction(buf, name){
 }
 
 // ── Stub handlers for future file types ───────────────
-async function dsIngestTransport(buf, name){  return {rowCount:0}; }
+// Data Sources › Freight lanes: Avila-freight.xlsx, written into the RealValues folder by Power Automate from the Florida
+// Power BI. Tab trucking = one row per source → ship-to lane with the latest base, FSC and accessorials paid; tab transfers =
+// plant → terminal lanes (base, FSC). Column names vary, so each is found by meaning; the rate basis ($/t or $/load) is read
+// from the headers when they say it, else guessed from the size of the rates, and can be set in Configuration › Locations.
+async function dsIngestFreight(buf, fileName){
+  await loadLib('xlsx'); geoEnsure();
+  const wb=XLSX.read(buf,{type:'array',dense:true,cellDates:false});
+  const sheet=re=>wb.SheetNames.find(n=>re.test(n));
+  const snT=sheet(/truck|last|mile|deliver/i)||wb.SheetNames[0], snX=sheet(/transf|rail|inbound/i)||(wb.SheetNames.length>1?wb.SheetNames.find(n=>n!==snT):null);
+  const table=sn=>{ if(!sn) return {H:[],rows:[]}; const A=XLSX.utils.sheet_to_json(wb.Sheets[sn],{header:1,raw:true,defval:''});
+    const h0=A.findIndex((r,i)=>i<15&&r.filter(c=>_plStr(c)).length>=3); if(h0<0) return {H:[],rows:[]};
+    return {H:A[h0].map(c=>_plStr(c).toLowerCase().replace(/[^a-z0-9%$/]+/g,'_').replace(/^_|_$/g,'')),rows:A.slice(h0+1).filter(r=>r&&r.some(c=>_plStr(c)))}; };
+  const NOT=/name|desc|city|state|zip|addr|region|area/;
+  const col=(H,...res)=>{ for(const re of res){ const i=H.findIndex(h=>re.test(h)&&!NOT.test(h)); if(i>=0) return i; } return -1; };
+  const colAny=(H,...res)=>{ for(const re of res){ const i=H.findIndex(h=>re.test(h)); if(i>=0) return i; } return -1; };
+  const ymd=v=>{ if(typeof v==='number'&&v>20000&&v<80000) return new Date(Math.round((v-25569)*864e5)).toISOString().slice(0,10);
+    const t=_plStr(v); if(/^\d{4}-\d{2}/.test(t)) return t.slice(0,10); const m=/^(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(t); if(m) return `${m[3]}-${m[1].padStart(2,'0')}-${m[2].padStart(2,'0')}`;
+    const d=t?new Date(t):null; return d&&!isNaN(d)?d.toISOString().slice(0,10):''; };
+  const prodOf=v=>{ const s=_plStr(v).toUpperCase(); return !s?'':(s.includes('/')?(geoProdParts(s).product||s):s); };
+  const unknown={}; let dmin='', dmax='', skipped=0;
+  const srcOf=v=>{ const a=geoSrcAbbrOf(v); if(!a){ const k=_plStr(v); if(k) unknown[k]=(unknown[k]||0)+1; } return a; };
+  const seen=d=>{ if(!d) return; if(!dmin||d<dmin) dmin=d; if(!dmax||d>dmax) dmax=d; };
+  const r2=v=>Math.round((v||0)*100)/100;
+  // trucking: source → ship-to
+  const T=table(snT), H=T.H;
+  const cS=col(H,/^(source|origin|ship_?p|shipping_?point|supply|from)/,/source|origin|ship_?pt|^plant$/),
+        cD=col(H,/^ship_?to(_?(code|number|no|id))?$/,/^sold_?to(_?(code|number|no|id))?$/,/ship_?to|destination|^dest|customer|^to$|^site/),
+        cP=colAny(H,/product|material|inv_roll|segment/), cB=col(H,/^base|linehaul|line_?haul|base_?rate|freight_?rate|^rate/),
+        cF=col(H,/fsc|fuel/), cA=col(H,/^acc|accessor|other|extra/), cTot=col(H,/total|landed|all_?in|^cost$|amount/),
+        cQ=col(H,/^tons?(_|$)|tonnes|^qty|quantity|volume|weight|net_?wt|^t$|^mt$/), cL=col(H,/loads?|trips?|trucks?|deliveries/), cDt=colAny(H,/date|month|period|week/);
+  if(cS<0||cD<0||(cB<0&&cTot<0)) throw new Error(`${fileName} (${snT}): columns for source, ship-to and base rate not found — headers: ${H.filter(Boolean).join(', ')}`);
+  const lanes={};
+  T.rows.forEach(r=>{ const src=srcOf(r[cS]), to=_plCode(r[cD]); if(!src||!to){ skipped++; return; }
+    const base=cB>=0?_geoNum(r[cB]):null, fsc=cF>=0?_geoNum(r[cF]):null, acc=cA>=0?_geoNum(r[cA]):null, tot=cTot>=0?_geoNum(r[cTot]):null;
+    const b=base!=null?base:(tot!=null?tot-(fsc||0)-(acc||0):null); if(b==null){ skipped++; return; }
+    const d=cDt>=0?ymd(r[cDt]):''; seen(d);
+    const rec={src,ship_to:to,product:cP>=0?prodOf(r[cP]):'',base:r2(b),fsc:r2(fsc),acc:r2(acc),tons:cQ>=0?Math.round((_geoNum(r[cQ])||0)*10)/10:0,loads:cL>=0?Math.round(_geoNum(r[cL])||0):0,date:d};
+    const k=[rec.src,rec.ship_to,rec.product].join('|'), o=lanes[k];
+    if(!o||rec.date>o.date||(rec.date===o.date&&rec.tons>o.tons)) lanes[k]=rec; });
+  // transfers: plant → terminal
+  const X=table(snX), HX=X.H, trf={};
+  if(HX.length){
+    const xF=col(HX,/^(from|origin|source|ship_?p|shipping_?point|supply)/,/from|origin|source|^plant$/), xT=col(HX,/^(to|dest|terminal|receiv|ship_?to)/,/^to|dest|terminal|receiv/),
+          xP=colAny(HX,/product|material|inv_roll|segment/), xB=col(HX,/^base|linehaul|line_?haul|base_?rate|freight_?rate|^rate/), xFs=col(HX,/fsc|fuel/), xTot=col(HX,/total|landed|all_?in|^cost$|amount/),
+          xM=col(HX,/^mode|^type|carrier|rail|truck/), xQ=col(HX,/^tons?(_|$)|tonnes|^qty|quantity|volume|weight|^mt$/), xD=colAny(HX,/date|month|period|week/);
+    if(xF>=0&&xT>=0&&(xB>=0||xTot>=0)) X.rows.forEach(r=>{ const f=srcOf(r[xF]), t=srcOf(r[xT]); if(!f||!t){ skipped++; return; }
+      const base=xB>=0?_geoNum(r[xB]):null, fsc=xFs>=0?_geoNum(r[xFs]):null, tot=xTot>=0?_geoNum(r[xTot]):null, b=base!=null?base:(tot!=null?tot-(fsc||0):null); if(b==null){ skipped++; return; }
+      const d=xD>=0?ymd(r[xD]):''; seen(d);
+      const rec={from:f,to:t,product:xP>=0?prodOf(r[xP]):'',mode:xM>=0?_plStr(r[xM]):'',base:r2(b),fsc:r2(fsc),tons:xQ>=0?Math.round((_geoNum(r[xQ])||0)*10)/10:0,date:d};
+      const k=[f,t,rec.product,rec.mode].join('|'), o=trf[k]; if(!o||rec.date>o.date) trf[k]=rec; });
+  }
+  const rows=Object.values(lanes), xr=Object.values(trf);
+  if(!rows.length) throw new Error(fileName+': no freight lane could be read — the source column must match the Locations list (abbreviation, ship point or name)');
+  // $/t or $/load: the headers when they say so, else the size of the rates
+  const hdrAll=[...H,...HX].join(' ');
+  let basis='t', why;
+  if(/per_?load|\/load|_load\b|per_?truck|\/truck/.test(hdrAll)){ basis='load'; why='the headers say per load'; }
+  else if(/per_?t\b|\/t\b|_t\b|per_?ton|\/ton|_ton|_mt\b/.test(hdrAll)){ why='the headers say per ton'; }
+  else { const med=rows.map(r=>r.base).sort((a,b)=>a-b)[Math.floor(rows.length/2)]; if(med>60){ basis='load'; why='a median base rate of $'+Math.round(med)+' reads as per load'; } else why='a median base rate of $'+Math.round(med)+' reads as $/t'; }
+  DB.real_freight_lanes=rows; DB.real_transfer_lanes=xr;
+  DB.real_freight_meta={file:fileName,loaded_at:_localStamp(),lanes:rows.length,transfers:xr.length,basis,basis_why:why,date_min:dmin,date_max:dmax,
+    sheets:{trucking:snT,transfers:snX||''},cols:{trucking:H.filter(Boolean),transfers:HX.filter(Boolean)},unknown_src:Object.entries(unknown).sort((a,b)=>b[1]-a[1]).slice(0,12)};
+  _geoCostIx=null; _geoCatMemo=null; autoSave();
+  const warnings=[];
+  if(skipped) warnings.push(skipped+' row(s) skipped (no source, ship-to or rate)');
+  if(Object.keys(unknown).length) warnings.push('Sources not in Configuration › Locations: '+Object.keys(unknown).slice(0,8).join(', '));
+  if(!xr.length) warnings.push(snX?'No transfer lane read from '+snX:'No transfers tab');
+  warnings.push('Rates taken as '+(basis==='load'?'$/load (÷ tons per load)':'$/t')+' — '+why+'; change it in Configuration › Locations if wrong');
+  if(typeof geoRender==='function') geoRender();
+  return {rowCount:T.rows.length+X.rows.length,dateMin:dmin||null,dateMax:dmax||null,warnings};
+}
 async function dsIngestCustom(buf, name){     return {rowCount:0}; }
 
 // ── Configure modal UI helpers ────────────────────────
@@ -31805,10 +31879,10 @@ function xlmapRender(){
 }
 
 // Slots kept (code paths intact) but not listed on the Data Sources page (user 11/25):
-//   transportCost, custom — placeholders, their readers load nothing and nothing reads their data;
+//   custom — a placeholder, its reader loads nothing and nothing reads its data;
 //   demandSales — the raw SAP export is translated by the pipeline script on the SAP PC now; the
 //                 slot still feeds the Demand Mapping preview card, where it is chosen.
-const DS_PAGE_HIDDEN=new Set(['transportCost','custom','demandSales']);
+const DS_PAGE_HIDDEN=new Set(['custom','demandSales']);
 // ── Data Sources panel HTML (injected into Configure modal) ──
 function dsCfgPanelHTML(){
   const supported = ('showOpenFilePicker' in window);
@@ -34271,7 +34345,7 @@ const LS_SKIP_ALWAYS = new Set(['real_shipments_daily']);
 // mill_policies and demand_substitutions — and every table added later inherited the
 // bug. Structural/config tables are now kept by default; only volume data is shed.
 const LS_SKIP_COMPACT = new Set([...LS_SKIP_ALWAYS,
-  'real_shipments_meta','real_transfers_file_daily','real_internal_daily','real_county_ship','geo_shiptos','forecast_commitments','plan_demand',
+  'real_shipments_meta','real_transfers_file_daily','real_internal_daily','real_county_ship','geo_shiptos','real_freight_lanes','forecast_commitments','plan_demand',
   'real_production_daily','real_inventory_daily','real_transfers_daily','real_silo_transfers_daily',
   'real_rail_daily','real_shipping_daily','real_unloading_daily']);
 // Rolling window for the high-volume daily tables, applied to the SAVED COPY only.
@@ -34589,6 +34663,9 @@ const _MG_KEYS = {
   geo_shiptos:           r=>['gst', r.code].join('|'),
   geo_counties:          r=>['gc', r.fips].join('|'),
   real_county_ship:      r=>['rcs', r.b, r.f, r.p, r.c].join('|'),
+  geo_costs:             r=>['gco', r.abbr, String(r.product).toUpperCase()].join('|'),
+  real_freight_lanes:    r=>['rfl', r.src, r.ship_to, r.product].join('|'),
+  real_transfer_lanes:   r=>['rtl', r.from, r.to, r.product, r.mode].join('|'),
 };
 function _mgStr(x){ return JSON.stringify(x===undefined?null:x); }
 function _mgRowKey(table, row){
@@ -36257,10 +36334,11 @@ const AC_TABLE_FUNC={
   plan_settings:'demand', plan_versions:'demand', plan_lines:'demand', alloc_keys:'demand', norm_rules:'demand', plan_demand:'demand', plan_imports:'demand', plan_yields:'demand',
   real_inventory_daily:'inventory', actual_inventory:'inventory',
   geo_sources:'topology', geo_jobsites:'topology', sourcing_families:'topology', distance_overrides:'topology', sourcing_settings:'topology',
-  geo_shiptos:'topology', geo_counties:'topology', geo_locations_meta:'topology',
+  geo_shiptos:'topology', geo_counties:'topology', geo_locations_meta:'topology', geo_costs:'topology',
   production_campaigns:'production', production_schedule:'production', mill_policies:'production', mill_product_focus:'production',
   element_maintenance_events:'production', non_working_days:'production',
   real_production_daily:'real', real_shipments_daily:'real', real_shipments_meta:'real', real_transfers_daily:'real', real_transfers_file_daily:'real', real_transfers_file_meta:'real', real_internal_daily:'real', real_internal_meta:'real', real_county_ship:'real', real_county_meta:'real',
+  real_freight_lanes:'real', real_transfer_lanes:'real', real_freight_meta:'real',
   real_silo_transfers_daily:'real', real_rail_daily:'real', real_shipping_daily:'real', real_unloading_daily:'real',
   actual_production:'real', actual_dispatch:'real', actual_vessel_calls:'real', actual_rail_movements:'real',
   vessel_calls:'logistics', vessel_campaigns:'logistics', vessel_sof:'logistics', rail_movements:'logistics', rail_loading_plan:'logistics',
@@ -38593,7 +38671,7 @@ const _CL_TABLE_LABEL={elements:'topology items', connections:'connections', fac
   rail_movements:'rail movements', rail_loading_plan:'rail loading plan', silo_links:'silo links', silo_transfer_plans:'silo transfers', topo_labels:'canvas labels',
   mill_policies:'mill policies', element_maintenance_events:'maintenance events', demand_substitutions:'demand swaps',
   plan_versions:'budget versions', plan_lines:'budget lines', alloc_keys:'allocation keys', norm_rules:'normalisation rules', plan_demand:'budget demand', plan_imports:'budget imports', plan_yields:'budget yields', plan_settings:'budget settings',
-  geo_sources:'source locations', geo_jobsites:'plant locations', sourcing_families:'product families', distance_overrides:'road-mile overrides', sourcing_settings:'sourcing settings', geo_shiptos:'ship-to locations', geo_counties:'county sales areas', [CL_CFG]:'settings'};
+  geo_sources:'source locations', geo_jobsites:'plant locations', sourcing_families:'product families', distance_overrides:'road-mile overrides', sourcing_settings:'sourcing settings', geo_shiptos:'ship-to locations', geo_counties:'county sales areas', geo_costs:'FOB costs', [CL_CFG]:'settings'};
 function _clSummary(n){
   return Object.entries(n||{}).map(([t,[a,m,d]])=>{
     const parts=[]; if(a) parts.push('+'+a); if(m) parts.push('~'+m); if(d) parts.push('−'+d);
@@ -38801,12 +38879,13 @@ const FL_ZIPS='32003,019,30.093,-81.719;32004,109,30.240,-81.386;32006,019,30.10
 //   geo_jobsites       { code, name, city, lat, lon, precision, active }   code = 4-digit SAP plant = internal Ship-To
 //   sourcing_families  { product, family }   product = demand-point product segment, e.g. BRS_IL(12)
 //   distance_overrides { abbr, code, miles } real road miles where the estimate is wrong
-//   sourcing_settings  [{ id:'default', road_factor, min_t, extra_mi, classes, lookback_days }]
+//   sourcing_settings  [{ id:'default', road_factor, min_t, extra_mi, classes, lookback_days, min_saving, freight_basis, load_t, est_lanes }]
+//   geo_costs, real_freight_lanes, real_transfer_lanes — the landed-cost side, see "Landed cost" below
 // Internal vs external comes from Demand Mapping › Customer class (xlmapClassify on the Sold-To).
 // ═══════════════════════════════════════════════════════
 
 const _geoFmt=n=>(n==null||isNaN(n))?'—':Math.round(n).toLocaleString('en-US');
-const GEO_DEFAULTS={id:'default',road_factor:1.25,min_t:100,extra_mi:25,classes:'INT',lookback_days:28};
+const GEO_DEFAULTS={id:'default',road_factor:1.25,min_t:100,extra_mi:25,classes:'INT',lookback_days:28,min_saving:2,freight_basis:'auto',load_t:25,est_lanes:true};
 const GEO_K=Math.cos(28*Math.PI/180);
 const GEO_VIEW='-7365 -3085 335 650';          // Florida peninsula in the map's projected units
 const _geoUi={q:'',onlyShipped:true,limit:150};
@@ -38820,6 +38899,10 @@ function geoEnsure(){
   if(!Array.isArray(DB.geo_shiptos)) DB.geo_shiptos=[];
   if(!Array.isArray(DB.geo_counties)) DB.geo_counties=[];
   if(!DB.geo_locations_meta||typeof DB.geo_locations_meta!=='object') DB.geo_locations_meta={};
+  if(!Array.isArray(DB.geo_costs)) DB.geo_costs=[];
+  if(!Array.isArray(DB.real_freight_lanes)) DB.real_freight_lanes=[];
+  if(!Array.isArray(DB.real_transfer_lanes)) DB.real_transfer_lanes=[];
+  if(!DB.real_freight_meta||typeof DB.real_freight_meta!=='object') DB.real_freight_meta={};
   if(!Array.isArray(DB.distance_overrides)) DB.distance_overrides=[];
   if(!Array.isArray(DB.sourcing_settings)||!DB.sourcing_settings.length) DB.sourcing_settings=[{...GEO_DEFAULTS}];
 }
@@ -38913,18 +38996,22 @@ function geoSourceState(abbr,famKey,from,to){
   return {status:'opp',why:`${abbr} held ${_geoFmt(avg)} t on average${capT?` (${Math.round(avg/capT*100)}% of capacity)`:''}, never below min.`};
 }
 
-// The check itself. Week = the 7 days before dateStr (the report date).
+// The check itself. Week = the 7 days before dateStr (the report date). With FOB costs and freight lanes loaded it
+// compares landed $/t (mode 'cost'); without them, road miles (mode 'miles').
 function geoSourcingCheck(dateStr,overrides){
   geoEnsure();
   const st=geoSettings(), to=_addDays(dateStr,-1), from=_addDays(dateStr,-7), stockFrom=_addDays(from,-(st.lookback_days||28));
+  const ix=geoCostIndex(), costMode=ix.hasCost, fm=geoFreightMeta();
   const srcs=DB.geo_sources.filter(s=>s.active!==false&&_geoHasXY(s)).map(s=>({...s,lat:+s.lat,lon:+s.lon}));
   const srcBy=Object.fromEntries(srcs.map(s=>[s.abbr,s]));
   const sites=Object.fromEntries(DB.geo_jobsites.filter(j=>j.active!==false&&_geoHasXY(j)).map(j=>[String(j.code),{...j,lat:+j.lat,lon:+j.lon}]));
   const all=DB.real_shipments_daily||[], ships=geoIntShips();
   const srcCodes=new Set(DB.geo_sources.map(s=>String(s.code)));
-  // a source "ships" a product family if it shipped it to anyone within the lookback window
-  const stocks={};
-  [all,ships===all?[]:ships].forEach(a=>a.forEach(r=>{ if(r.date>=stockFrom&&r.date<=to) (stocks[r.origin]=stocks[r.origin]||new Set()).add(geoFamKey(r.product)); }));
+  // a source "ships" a product family if it shipped it to anyone within the lookback window — and which products of it
+  const stocks={}, prodsAt={};
+  [all,ships===all?[]:ships].forEach(a=>a.forEach(r=>{ if(r.date<stockFrom||r.date>to) return; const fk=geoFamKey(r.product);
+    (stocks[r.origin]=stocks[r.origin]||new Set()).add(fk);
+    const P=geoProdParts(r.product).product; if(P){ const m=prodsAt[r.origin]=prodsAt[r.origin]||{}; (m[fk]=m[fk]||new Set()).add(P.toUpperCase()); } }));
 
   const groups={}, unlocated={}, unknownSrc={};
   let intT=0;
@@ -38936,35 +39023,59 @@ function geoSourcingCheck(dateStr,overrides){
     intT+=t;
     if(!sites[code]){ const u=unlocated[code]=unlocated[code]||{code,name:geoPlantName(r),t:0}; u.t+=t; return; }
     if(!srcBy[r.origin]){ unknownSrc[r.origin]=(unknownSrc[r.origin]||0)+t; return; }
-    const g=groups[code+'|'+fk]=groups[code+'|'+fk]||{code,fk,byOrigin:{}};
+    const g=groups[code+'|'+fk]=groups[code+'|'+fk]||{code,fk,byOrigin:{},prod:{}};
     g.byOrigin[r.origin]=(g.byOrigin[r.origin]||0)+t;
+    const pk=r.origin+'|'+geoProdParts(r.product).product.toUpperCase(); g.prod[pk]=(g.prod[pk]||0)+t;
   });
 
-  const rows=[]; let evalT=0, nearT=0;
+  const rows=[]; let evalT=0, nearT=0, unkT=0;
   Object.values(groups).forEach(g=>{
     const site=sites[g.code];
     const cands=srcs.filter(s=>stocks[s.abbr]&&stocks[s.abbr].has(g.fk)).map(s=>({s,...geoMiles(s,site)})).sort((a,b)=>a.mi-b.mi);
     if(!cands.length) return;
     const best=cands[0];
+    // cost mode: every able source priced on the products of the family it ships, cheapest landed first
+    const opts=[];
+    if(costMode){ cands.forEach(c=>{ [...((prodsAt[c.s.abbr]||{})[g.fk]||[])].forEach(P=>{ const L=geoLanded(c.s.abbr,P,g.code,site,ix); if(L.total!=null) opts.push({abbr:c.s.abbr,P,L,mi:c.mi}); }); });
+      opts.sort((a,b)=>a.L.total-b.L.total); }
     Object.entries(g.byOrigin).forEach(([o,t])=>{
       const m=geoMiles(srcBy[o],site), extra=m.mi-best.mi;
       evalT+=t;
-      if(extra<=st.extra_mi){ nearT+=t; return; }
-      if(t<st.min_t) return;
-      const auto=geoSourceState(best.s.abbr,g.fk,from,to);
       const key=g.code+'|'+g.fk+'|'+o, ov=overrides&&overrides[key];
-      rows.push({key,code:g.code,name:site.name,city:site.city||'',lat:site.lat,lon:site.lon,fam:g.fk,t:Math.round(t),
-        from:o,fromMi:m.mi,to:best.s.abbr,toMi:best.mi,extra,est:m.est||best.est,
-        status:(ov&&ov.status)||auto.status,auto:auto.status,ov:(ov&&ov.status)||'',
-        why:(ov&&ov.status&&ov.status!==auto.status)?`Set in the meeting. The Roll's reading: ${auto.why}`:auto.why,note:(ov&&ov.note)||'',manual:!!(ov&&ov.status&&ov.status!==auto.status)});
+      const flag=(auto,why,more)=>rows.push({key,code:g.code,name:site.name,city:site.city||'',lat:site.lat,lon:site.lon,fam:g.fk,t:Math.round(t),
+        from:o,fromMi:m.mi,extra,est:m.est||best.est,...more,
+        status:(ov&&ov.status)||auto,auto,ov:(ov&&ov.status)||'',
+        why:(ov&&ov.status&&ov.status!==auto)?`Set in the meeting. The Roll's reading: ${why}`:why,note:(ov&&ov.note)||'',manual:!!(ov&&ov.status&&ov.status!==auto)});
+      if(!costMode){
+        if(extra<=st.extra_mi){ nearT+=t; return; }
+        if(t<st.min_t) return;
+        const a=geoSourceState(best.s.abbr,g.fk,from,to);
+        flag(a.status,a.why,{to:best.s.abbr,toMi:best.mi});
+        return;
+      }
+      // served = landed $/t of what o actually shipped, weighted by tons; best = the cheapest other source
+      const sv=Object.entries(g.prod).filter(([k])=>k.startsWith(o+'|')).map(([k,v])=>{ const P=k.slice(o.length+1); return {P,v,L:geoLanded(o,P,g.code,site,ix)}; });
+      const kn=sv.filter(x=>x.L.total!=null), vT=kn.reduce((a,x)=>a+x.v,0);
+      const served=vT>0?kn.reduce((a,x)=>a+x.L.total*x.v,0)/vT:null, bestC=opts.find(x=>x.abbr!==o)||null, sp=kn[0]?kn[0].L:null;
+      const c={s:_geoR2(served),b:bestC?_geoR2(bestC.L.total):null,to:bestC?bestC.abbr:'',sp:sv.map(x=>x.P).join(', '),bp:bestC?bestC.P:'',
+        est:sv.some(x=>x.L.est)||!!(bestC&&bestC.L.est),sb:sp?[sp.fob,sp.trf,sp.hnd,sp.lm].map(_geoR2):null,bb:bestC?[bestC.L.fob,bestC.L.trf,bestC.L.hnd,bestC.L.lm].map(_geoR2):null,
+        miss:[...new Set(sv.flatMap(x=>x.L.miss))]};
+      if(served!=null&&bestC){ c.sv=_geoR2(served-bestC.L.total); c.svT=Math.round((served-bestC.L.total)*t); }
+      if(served==null){ unkT+=t; if(t<st.min_t) return;
+        flag('review',`Landed cost from ${o} unknown: ${c.miss.join('; ')||'no cost data'} — fill it in Configuration › Locations.`,{to:bestC?bestC.abbr:best.s.abbr,toMi:bestC?bestC.mi:best.mi,c}); return; }
+      if(!bestC||c.sv<st.min_saving){ nearT+=t; return; }
+      if(t<st.min_t) return;
+      const a=geoSourceState(bestC.abbr,g.fk,from,to);
+      flag(a.status,`${bestC.abbr} lands ${bestC.P} at $${c.b.toFixed(2)}/t against $${c.s.toFixed(2)}/t from ${o}${c.est?' (last mile estimated)':''}. ${a.why}`,{to:bestC.abbr,toMi:bestC.mi,c});
     });
   });
   const rank={opp:0,review:1,con:2};
-  rows.sort((a,b)=>rank[a.status]-rank[b.status]||b.t*b.extra-a.t*a.extra);
+  rows.sort((a,b)=>rank[a.status]-rank[b.status]||(costMode?((b.c&&b.c.svT)||0)-((a.c&&a.c.svT)||0):0)||b.t*b.extra-a.t*a.extra);
   rows.forEach((r,i)=>r.n=i+1);
-  const sum=s=>rows.filter(r=>r.status===s).reduce((a,r)=>a+r.t,0);
-  return {from,to,rows,intT:Math.round(intT),evalT:Math.round(evalT),nearT:Math.round(nearT),
-    share:evalT>0?nearT/evalT:null,oppT:sum('opp'),conT:sum('con'),revT:sum('review'),
+  const sum=s=>rows.filter(r=>r.status===s).reduce((a,r)=>a+r.t,0), sumS=s=>Math.round(rows.filter(r=>r.status===s).reduce((a,r)=>a+((r.c&&r.c.svT)||0),0));
+  return {from,to,rows,mode:costMode?'cost':'miles',intT:Math.round(intT),evalT:Math.round(evalT),nearT:Math.round(nearT),unkT:Math.round(unkT),
+    share:evalT-unkT>0?nearT/(evalT-unkT):null,oppT:sum('opp'),conT:sum('con'),revT:sum('review'),oppS:sumS('opp'),conS:sumS('con'),
+    freight:costMode?{file:fm.file||'',basis:geoFreightBasis(),load_t:st.load_t,date_max:fm.date_max||''}:null,
     unlocated:Object.values(unlocated).sort((a,b)=>b.t-a.t),unknownSrc,settings:st,plantData:geoHasPlantData(),dataNote:geoPlantDataNote(to),
     sources:srcs.map(s=>({abbr:s.abbr,lat:s.lat,lon:s.lon,name:s.name})),
     sites:Object.values(sites).filter(j=>Object.values(groups).some(g=>g.code===j.code)).map(j=>({code:j.code,name:j.name,lat:j.lat,lon:j.lon}))};
@@ -39038,15 +39149,16 @@ function geoMapSVG(o){
 // ── Configuration › Locations ───────────────────────────────────────────
 function geoSet(table,key,field,val){
   geoEnsure();
-  const keyOf={geo_sources:r=>r.abbr,geo_jobsites:r=>String(r.code),sourcing_families:r=>r.product,distance_overrides:r=>r.abbr+'|'+r.code,sourcing_settings:r=>r.id}[table];
+  const keyOf={geo_sources:r=>r.abbr,geo_jobsites:r=>String(r.code),sourcing_families:r=>r.product,distance_overrides:r=>r.abbr+'|'+r.code,sourcing_settings:r=>r.id,geo_costs:r=>r.abbr+'|'+String(r.product).toUpperCase()}[table];
   const row=DB[table].find(r=>keyOf(r)===key); if(!row) return;
-  if(['lat','lon','road_factor','min_t','extra_mi','lookback_days','miles'].includes(field)){
+  _geoCostIx=null;
+  if(['lat','lon','road_factor','min_t','extra_mi','lookback_days','miles','fob','handling','min_saving','load_t'].includes(field)){
     const n=_geoNum(val);
     if(val!==''&&n==null){ statMsg('⚠ Not a number: '+val); geoRender(); return; }
     if(field==='lat'&&n!=null&&(n<24||n>31.5)){ statMsg('⚠ Latitude outside Florida (24–31.5)'); geoRender(); return; }
     if(field==='lon'&&n!=null&&(n<-88||n>-79.5)){ statMsg('⚠ Longitude outside Florida (−88 to −79.5)'); geoRender(); return; }
     row[field]=n;
-  } else row[field]=(field==='active')?!!val:String(val).trim();
+  } else row[field]=(field==='active'||field==='est_lanes')?!!val:String(val).trim();
   if(typeof autoSave==='function') autoSave();
   geoRender();
 }
@@ -39075,8 +39187,8 @@ function geoAddOverride(){
   if(typeof autoSave==='function') autoSave(); geoRender();
 }
 function geoDel(table,key){
-  const keyOf={sourcing_families:r=>r.product,distance_overrides:r=>r.abbr+'|'+r.code}[table];
-  DB[table]=DB[table].filter(r=>keyOf(r)!==key);
+  const keyOf={sourcing_families:r=>r.product,distance_overrides:r=>r.abbr+'|'+r.code,geo_costs:r=>r.abbr+'|'+String(r.product).toUpperCase()}[table];
+  DB[table]=DB[table].filter(r=>keyOf(r)!==key); _geoCostIx=null;
   if(typeof autoSave==='function') autoSave(); geoRender();
 }
 // ── Locations file (Avila_Locations.xlsx) ────────────────────────────────
@@ -39132,11 +39244,15 @@ async function geoReadLocations(buf,fileName){
   else { const sn=wb.SheetNames.find(n=>{ const r=rowsOf(n); return r.length&&('ship_to' in r[0]); });
     if(sn){ kind='sap'; st=rowsOf(sn).map(r=>({r,int:/^\d{4}$/.test(_plCode(r.ship_to))})); } }
   if(!st.length&&!snSrc&&!snCty) throw new Error(fileName+' has no Sources, Internal ship-tos, External ship-tos or FL counties sheet, and no ship_to column');
-  const out={sources:[],internal:[],external:[],counties:null,hasExternal:!!snExt||kind==='sap',noXY:0,zipFill:0};
+  const out={sources:[],internal:[],external:[],counties:null,costs:null,hasExternal:!!snExt||kind==='sap',noXY:0,zipFill:0};
   if(snSrc) rowsOf(snSrc).forEach(r=>{ const abbr=_plStr(pick(r,'abbr','origin')).toUpperCase(); if(!abbr) return;
     const a=_plStr(pick(r,'active','use')).toLowerCase();
-    out.sources.push({abbr,code:_plCode(pick(r,'code','ship_point')),name:_plStr(pick(r,'name')),type:_plStr(pick(r,'type')),sales_area:_geoAreaNorm(pick(r,'sales_area','area')),
+    out.sources.push({abbr,code:_plCode(pick(r,'code','ship_point')),name:_plStr(pick(r,'name')),type:_plStr(pick(r,'type')).toLowerCase(),sales_area:_geoAreaNorm(pick(r,'sales_area','area')),
+      handling:_geoNum(pick(r,'handling','handling_$/t','handling_cost','terminal_cost')),
       lat:_geoNum(pick(r,'lat','latitude')),lon:_geoNum(pick(r,'lon','lng','longitude')),active:!(a==='no'||a==='false'||a==='0'||a==='n')}); });
+  const snCost=find(/cost|fob/i);
+  if(snCost){ out.costs=[]; rowsOf(snCost).forEach(r=>{ const abbr=_plStr(pick(r,'abbr','source','origin')).toUpperCase(), P=_plStr(pick(r,'product','segment')).toUpperCase(); if(!abbr||!P) return;
+    out.costs.push({abbr,product:P,fob:_geoNum(pick(r,'fob','fob_$/t','fob_cost','cost'))}); }); }
   st.forEach(({r,int})=>{ const code=_plCode(pick(r,'ship_to','code','plant')); if(!code) return;
     const address=_plStr(pick(r,'address')), zip=_geoZip5(pick(r,'zip','zip_code','postal_code'));
     const m=/,\s*([^,]+),\s*([A-Z]{2})\s+\d{5}(?:-\d{4})?(?:,\s*USA)?\s*$/i.exec(address);
@@ -39159,7 +39275,9 @@ async function geoImportLocations(input){
   let L; try{ L=await geoReadLocations(await f.arrayBuffer(),f.name); }catch(e){ console.error('locations',e); statMsg('⚠ '+e.message); return; }
   L.sources.forEach(s=>{ const o=DB.geo_sources.find(x=>x.abbr===s.abbr);
     const v={...s}; if(v.lat==null||v.lon==null){ delete v.lat; delete v.lon; }
+    if(!v.type) delete v.type; if(!v.sales_area) delete v.sales_area; if(v.handling==null) delete v.handling;   // a blank cell keeps what the Roll has
     if(o) Object.assign(o,v); else DB.geo_sources.push({...v}); });
+  if(L.costs) L.costs.forEach(c=>{ const o=DB.geo_costs.find(x=>x.abbr===c.abbr&&String(x.product).toUpperCase()===c.product); if(o){ if(c.fob!=null) o.fob=c.fob; } else DB.geo_costs.push(c); });
   const byCode=new Map(DB.geo_jobsites.map(j=>[String(j.code),j]));
   L.internal.forEach(r=>{ const o=byCode.get(r.code);
     const v={code:r.code,name:r.name||(o&&o.name)||r.code,city:r.city?r.city.replace(/\b\w+/g,w=>w[0]+w.slice(1).toLowerCase()):(o&&o.city)||'',address:r.address,zip:r.zip,state:r.state,county:r.county,fips:r.fips};
@@ -39167,8 +39285,8 @@ async function geoImportLocations(input){
     if(o) Object.assign(o,v); else { const n={...v,active:true}; if(n.lat==null){ n.lat=null; n.lon=null; n.precision='N'; } DB.geo_jobsites.push(n); byCode.set(r.code,n); } });
   if(L.hasExternal) DB.geo_shiptos=L.external.map(r=>({code:r.code,name:r.name,city:r.city,state:r.state,zip:r.zip,fips:r.fips,lat:r.lat,lon:r.lon}));
   if(L.counties&&L.counties.length) DB.geo_counties=L.counties;
-  DB.geo_locations_meta={file:f.name,loaded_at:_localStamp(),sources:L.sources.length,internal:L.internal.length,external:L.external.length,counties:L.counties?L.counties.length:0,no_xy:L.noXY,zip_fill:L.zipFill};
-  _geoCatMemo=null; autoSave(); geoRender();
+  DB.geo_locations_meta={file:f.name,loaded_at:_localStamp(),sources:L.sources.length,internal:L.internal.length,external:L.external.length,counties:L.counties?L.counties.length:0,costs:L.costs?L.costs.length:0,no_xy:L.noXY,zip_fill:L.zipFill};
+  _geoCatMemo=null; _geoCostIx=null; autoSave(); geoRender();
   statMsg(`Locations read ✓ — ${L.sources.length} sources · ${L.internal.length} internal plants · ${L.external.length} external ship-tos${L.counties?' · '+L.counties.length+' counties':''}`);
   // the county totals are worked out when the Detail file is read: read it again so they use the new locations
   if(DS.handles&&DS.handles.realDetail){ try{ await dsRefreshSlot('realDetail',true); geoRender(); }catch(e){ console.error('realDetail',e); } }
@@ -39177,14 +39295,15 @@ async function geoImportLocations(input){
 async function geoExportLocations(){
   geoEnsure(); await loadLib('xlsx');
   const n=v=>v==null||v===''?'':+v;
-  const src=[['abbr','code','name','type','sales_area','lat','lon','active']].concat(DB.geo_sources.map(s=>[s.abbr,s.code||'',s.name||'',s.type||'',s.sales_area||_geoSrcRegion(s.abbr)||'',n(s.lat),n(s.lon),s.active===false?'no':'yes']));
+  const src=[['abbr','code','name','type','sales_area','handling','lat','lon','active']].concat(DB.geo_sources.map(s=>[s.abbr,s.code||'',s.name||'',geoSrcKind(s),s.sales_area||_geoSrcRegion(s.abbr)||'',n(s.handling),n(s.lat),n(s.lon),s.active===false?'no':'yes']));
+  const costs=[['abbr','product','family','fob']].concat(DB.geo_costs.map(c=>[c.abbr,c.product,geoFamilyOf(c.product),n(c.fob)]));
   const H=['ship_to','ship_to_name','address','zip','city','state','county','county_fips','lat','lon','coord_source'];
   const cty=f=>f&&f.startsWith('12')?(FL_GEO.c[f.slice(2)]||[''])[0]:'';
   const int=[H].concat(DB.geo_jobsites.map(j=>[j.code,j.name||'',j.address||'',j.zip||'',j.city||'',j.state||'FL',j.county||cty(j.fips),j.fips||'',n(j.lat),n(j.lon),GEO_PREC_OUT[j.precision]||j.precision||'']));
   const ext=[H].concat((DB.geo_shiptos||[]).map(s=>[s.code,s.name||'','',s.zip||'',s.city||'',s.state||'',cty(s.fips),s.fips||'',n(s.lat),n(s.lon),'']));
   const cs=[['county_fips','county','sales_area']].concat(geoCounties().map(c=>[c.fips,c.name,c.area]));
   const wb=XLSX.utils.book_new();
-  [['Sources',src],['Internal ship-tos',int],['External ship-tos',ext],['FL counties',cs]].forEach(([nm,a])=>XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(a),nm));
+  [['Sources',src],['Internal ship-tos',int],['External ship-tos',ext],['FL counties',cs],['Costs',costs]].forEach(([nm,a])=>XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(a),nm));
   const url=URL.createObjectURL(new Blob([await _xlsxBytes(wb)],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'})), a=document.createElement('a');
   a.href=url; a.download='Avila_Locations.xlsx'; a.click(); setTimeout(()=>URL.revokeObjectURL(url),2000);
   statMsg('Avila_Locations.xlsx downloaded');
@@ -39240,8 +39359,8 @@ function geoPanelHTML(){
   // preview of this week's check
   const pv=ships.length?geoSourcingCheck(new Date()._ymd()):null;
   const preview=!pv?`<div class="fhint">${(DB.real_shipments_daily||[]).length?GEO_NO_PLANT_MSG:'Import Real Sales and Real Sales by plant (Data Sources) to run the check.'}</div>`
-   :`<div style="font-size:10.5px;color:var(--text)">Last 7 days (${pv.from} → ${pv.to}): <b>${pv.share!=null?(pv.share*100).toFixed(1)+'%':'—'}</b> of internal volume came from the closest source (±${st.extra_mi} mi) ·
-     <b>${pv.rows.length}</b> flagged (${_geoFmt(pv.oppT)} t opportunity, ${_geoFmt(pv.conT)} t constrained, ${_geoFmt(pv.revT)} t to review)
+   :`<div style="font-size:10.5px;color:var(--text)">Last 7 days (${pv.from} → ${pv.to}): <b>${pv.share!=null?(pv.share*100).toFixed(1)+'%':'—'}</b> of internal volume came from the ${pv.mode==='cost'?`lowest landed-cost source (within $${st.min_saving}/t)`:`closest source (±${st.extra_mi} mi)`} ·
+     <b>${pv.rows.length}</b> flagged (${pv.mode==='cost'?`$${_geoFmt(pv.oppS)} on ${_geoFmt(pv.oppT)} t opportunity, $${_geoFmt(pv.conS)} on ${_geoFmt(pv.conT)} t constrained`:`${_geoFmt(pv.oppT)} t opportunity, ${_geoFmt(pv.conT)} t constrained`}, ${_geoFmt(pv.revT)} t to review)${pv.mode==='cost'&&pv.unkT?` · <span style="color:var(--amber)">${_geoFmt(pv.unkT)} t without a landed cost</span>`:''}
      ${pv.unlocated.length?` · <span style="color:var(--amber)">${pv.unlocated.length} internal plant(s) without coordinates</span>`:''}
      ${Object.keys(pv.unknownSrc).length?` · <span style="color:var(--text-dim)">not evaluated — origins without a location: ${Object.entries(pv.unknownSrc).map(([k,v])=>esc(k)+' '+_geoFmt(v)+' t').join(', ')}</span>`:''}
      ${pv.dataNote?` · <span style="color:var(--amber)">${esc(pv.dataNote)}</span>`:''}</div>`;
@@ -39255,11 +39374,11 @@ function geoPanelHTML(){
   const missingFam=shippedProducts.filter(p=>!fams.some(f=>f.product===p)).length;
 
   return `<div class="modal-body" style="max-width:1200px">
-    <div class="fhint" style="margin-bottom:8px">Where the shipping sources and the internal plants are, and how far apart. Used by the <b>Network Sourcing Check</b> in the Weekly Report: an internal plant (customer class ${esc(st.classes)} in Demand Mapping) served from a source more than ${st.extra_mi} mi farther than the closest source shipping the same product family.
+    <div class="fhint" style="margin-bottom:8px">Where the shipping sources and the internal plants are, how far apart, and what each product costs landed. Used by the <b>Network Sourcing Check</b> in the Weekly Report: an internal plant (customer class ${esc(st.classes)} in Demand Mapping) served from a source that lands the product at least $${st.min_saving}/t dearer than the cheapest source able to supply it is flagged — or, while no FOB costs and freight lanes are loaded, a source more than ${st.extra_mi} mi farther than the closest source shipping the same product family.
       Distances are estimated road miles = straight line × ${st.road_factor}; enter real road miles below where the estimate is wrong.</div>
     <div style="background:var(--surface2);border:1px solid var(--border);padding:8px 10px;margin-bottom:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
       <div style="flex:1;min-width:280px;font-size:10.5px">${lm.file?`<b>Locations file</b> ${esc(lm.file)} · read ${esc(String(lm.loaded_at||'').slice(0,16))} — ${_geoFmt(DB.geo_sources.length)} sources · ${_geoFmt(DB.geo_jobsites.length)} internal plants · ${_geoFmt(DB.geo_shiptos.length)} external ship-tos (${_geoFmt(flShip)} in Florida) · ${DB.geo_counties.length?DB.geo_counties.length+' county sales areas':'county sales areas from the closest source'}${lm.no_xy?` · <span style="color:var(--amber)">${_geoFmt(lm.no_xy)} without a position</span>`:''}`
-        :`<b>Locations file</b> — not read yet. Avila_Locations.xlsx holds the sources, the internal plants, every customer ship-to and the county sales areas; the Florida page of the Weekly report maps shipments by county from it.`}</div>
+        :`<b>Locations file</b> — not read yet. Avila_Locations.xlsx holds the sources, the internal plants, every customer ship-to, the county sales areas and the FOB costs; the Florida page of the Weekly report maps shipments by county from it.`}</div>
       <label class="btn" style="cursor:pointer">Import Avila_Locations.xlsx…<input type="file" accept=".xlsx,.xls,.csv" style="display:none" onchange="geoImportLocations(this)"></label>
       <span class="btn" onclick="geoExportLocations()" title="Download the locations as they are now, with the same sheets, to edit and read back">Export to Excel</span>
     </div>
@@ -39276,14 +39395,18 @@ function geoPanelHTML(){
           <div class="ff"><div class="fl">Customer classes</div>${inp('sourcing_settings','default','classes',st.classes,'100%','INT')}</div>
           <div class="ff"><div class="fl">Stock lookback (d)</div>${inp('sourcing_settings','default','lookback_days',st.lookback_days)}</div>
         </div>
-        <div class="fhint">A source counts as able to supply a product family if it shipped that family to anyone during the lookback.</div>
+        <div class="fhint">A source counts as able to supply a product family if it shipped that family to anyone during the lookback. Extra miles only matter while no landed cost is loaded.</div>
 
         ${sec('Sources — shipment origins')}
-        <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Origin')}${th('Ship point')}${th('Name')}${th('Lat')}${th('Lon')}</tr></thead><tbody>
+        <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Origin')}${th('Ship point')}${th('Name')}${th('Type')}${th('Handling $/t')}${th('Lat')}${th('Lon')}</tr></thead><tbody>
         ${srcs.map(s=>`<tr>${td(chk('geo_sources',s.abbr,s.active))}${td('<b>'+esc(s.abbr)+'</b>')}${td(esc(s.code))}${td(esc(s.name||''))}
+          ${td(`<select class="fi" style="padding:2px 4px;font-size:10px" onchange="geoSet('geo_sources','${esc(s.abbr)}','type',this.value)"><option value="plant"${geoSrcKind(s)==='plant'?' selected':''}>plant</option><option value="terminal"${geoSrcKind(s)==='terminal'?' selected':''}>terminal</option></select>`)}
+          ${td(geoSrcKind(s)==='terminal'?inp('geo_sources',s.abbr,'handling',s.handling,'60px','$/t'):'<span style="color:var(--text-dim)">—</span>')}
           ${td(inp('geo_sources',s.abbr,'lat',s.lat,'80px'))}${td(inp('geo_sources',s.abbr,'lon',s.lon,'80px'))}</tr>`).join('')}
         </tbody></table>
-        <div class="fhint">Origins are the Ship-point sources in Demand Mapping. TITAN S/N are purchased supply — off by default; tick them to include.</div>
+        <div class="fhint">Origins are the Ship-point sources in Demand Mapping. TITAN S/N are purchased supply — off by default; tick them to include. Handling is the $/t through a terminal, added to our own product transferred there.</div>
+
+        ${geoCostPanelHTML(inp,th,td,sec,st)}
 
         ${sec(`Product families ${missingFam?`<span style="color:var(--amber);font-size:9px">· ${missingFam} shipped product(s) on the automatic guess</span>`:''}`)}
         <div class="fhint">Products in the same family can replace each other (e.g. BRS_IL(12) and MIA_IL(11) → IL). Unlisted products use the automatic guess: drop the plant prefix and the (…) grade. Bulk and packed are never mixed.</div>
@@ -39341,6 +39464,152 @@ function geoPanelHTML(){
   </div>`;
 }
 
+// ── Landed cost ──────────────────────────────────────────────────────────
+// The best source for a plant is the one that lands the product cheapest, not the closest one:
+//   landed $/t = FOB at the source + transfer plant → terminal (base + FSC) + terminal handling + last mile (base + FSC + accessorials)
+//   geo_costs            { abbr, product, fob }  FOB $/t of a product segment (BRS_IL(12)) at a source. At a plant: the making cost. At a
+//                        terminal: a purchased or imported product that arrives there (TITAN_IL(10) at TAM). Our own product at a terminal
+//                        is the making plant's FOB + the transfer lane + the terminal's handling instead.
+//   geo_sources.handling $/t through a terminal (empty at plants); geo_sources.type plant | terminal.
+//   real_freight_lanes   { src, ship_to, product, base, fsc, acc, tons, loads, date }  Avila-freight.xlsx, tab trucking: one row per lane
+//   real_transfer_lanes  { from, to, product, mode, base, fsc, tons, date }            tab transfers: plant → terminal lanes
+//   real_freight_meta    { file, loaded_at, lanes, transfers, basis, basis_why, date_min, date_max, sheets, cols, unknown_src }
+// Rates are kept as the file gives them; freight_basis (auto | t | load) and load_t turn per-load rates into $/t when used.
+function geoFreightMeta(){ return DB.real_freight_meta||{}; }
+function geoFreightBasis(){ const b=String(geoSettings().freight_basis||'auto'); return (b==='t'||b==='load')?b:(geoFreightMeta().basis||'t'); }
+function geoPerT(v){ const n=_geoNum(v); if(n==null) return 0; return geoFreightBasis()==='load'?n/Math.max(1,_geoNum(geoSettings().load_t)||25):n; }
+const _geoR2=v=>v==null?null:Math.round(v*100)/100;
+// plant | terminal: the Sources sheet's type, else the Roll's facility, else the name
+function geoSrcKind(s){
+  const t=String(s.type||'').toLowerCase(); if(t) return /term/.test(t)?'terminal':'plant';
+  const f=(DB.facilities||[]).find(x=>x.name===s.abbr); if(f&&f.type) return f.type==='plant'?'plant':'terminal';
+  return /terminal/i.test(s.name||'')?'terminal':'plant';
+}
+// the plant that makes a product, from its prefix (BRS_IL(12) → BRS) when that prefix is one of our plants
+function geoMakerOf(P){ const m=/^([A-Z]{2,4})_/.exec(String(P||'').toUpperCase()); if(!m) return ''; const s=(DB.geo_sources||[]).find(x=>x.abbr===m[1]); return s&&geoSrcKind(s)==='plant'?m[1]:''; }
+// a source named the way the freight file names it: abbreviation, ship point or (part of) the name
+function geoSrcAbbrOf(v){
+  const s=_plStr(v).toUpperCase(), c=_plCode(v), srcs=DB.geo_sources||[]; if(!s) return '';
+  const hit=srcs.find(x=>String(x.abbr).toUpperCase()===s)||srcs.find(x=>c&&String(x.code)===c)||srcs.find(x=>x.name&&String(x.name).toUpperCase()===s)
+    ||srcs.find(x=>x.name&&String(x.name).toUpperCase().includes(s))||srcs.find(x=>x.name&&String(x.name).toUpperCase().split(/[^A-Z0-9]+/).filter(w=>w.length>3&&w!=='PLANT'&&w!=='TERMINAL').some(w=>s.includes(w)));
+  return hit?hit.abbr:'';
+}
+// the codes a plant's deliveries may carry in the freight file: its Sold-To and the Ship-Tos the Detail file saw for it
+function geoPlantLaneCodes(code){ const m=(DB.real_internal_meta||{}).ship_tos||{}; return [String(code),...Object.keys(m[String(code)]||{})]; }
+// the lane for a product: the product itself, then its family, then a lane without product, then any lane; the latest wins
+function geoLaneFind(rows,P){
+  const up=String(P||'').toUpperCase(), fam=up?geoFamilyOf(up):'';
+  const pick=f=>{ const c=rows.filter(f); return c.length?c.slice().sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))||(b.tons||0)-(a.tons||0))[0]:null; };
+  return pick(r=>r.product===up)||(fam?pick(r=>r.product&&geoFamilyOf(r.product)===fam):null)||pick(r=>!r.product)||pick(()=>true);
+}
+let _geoCostIx=null;
+function geoCostIndex(){
+  geoEnsure();
+  const L=DB.real_freight_lanes||[], T=DB.real_transfer_lanes||[], st=geoSettings();
+  const k=[L.length,T.length,JSON.stringify(DB.geo_costs),JSON.stringify(DB.geo_sources.map(s=>[s.abbr,s.type,s.handling,s.lat,s.lon,s.active])),st.freight_basis,st.load_t,st.est_lanes,st.road_factor,
+    geoFreightMeta().loaded_at,DB.geo_jobsites.length,DB.distance_overrides.length,JSON.stringify(DB.sourcing_families)].join('|');
+  if(_geoCostIx&&_geoCostIx.k===k) return _geoCostIx.v;
+  const srcBy=Object.fromEntries(DB.geo_sources.filter(s=>_geoHasXY(s)).map(s=>[s.abbr,{...s,lat:+s.lat,lon:+s.lon}]));
+  const fob=new Map(); DB.geo_costs.forEach(c=>{ const v=_geoNum(c.fob); if(v!=null&&c.abbr&&c.product) fob.set(c.abbr+'|'+String(c.product).toUpperCase(),v); });
+  const lanes=new Map(); L.forEach(r=>{ const key=r.src+'|'+r.ship_to; if(!lanes.has(key)) lanes.set(key,[]); lanes.get(key).push(r); });
+  const trf=new Map(); T.forEach(r=>{ const key=r.from+'|'+r.to; if(!trf.has(key)) trf.set(key,[]); trf.get(key).push(r); });
+  const plantOf={}; Object.entries((DB.real_internal_meta||{}).ship_tos||{}).forEach(([p,m])=>Object.keys(m).forEach(s=>{ plantOf[s]=p; }));
+  const siteBy=Object.fromEntries(DB.geo_jobsites.filter(j=>_geoHasXY(j)).map(j=>[String(j.code),{...j,lat:+j.lat,lon:+j.lon}]));
+  const extBy=new Map((DB.geo_shiptos||[]).filter(_geoHasXY).map(s=>[String(s.code),{code:s.code,lat:+s.lat,lon:+s.lon}]));
+  const siteOf=code=>siteBy[code]||siteBy[plantOf[code]]||extBy.get(code)||null;
+  // $/t against road miles per source, to estimate the lanes that were never paid: a straight fit when there are enough
+  // lanes spread over distance, else the average $/t per mile
+  const fit={};
+  Object.keys(srcBy).forEach(a=>{ const pts=[];
+    lanes.forEach((rows,key)=>{ if(!key.startsWith(a+'|')) return; const site=siteOf(key.slice(a.length+1)); if(!site) return;
+      const r=geoLaneFind(rows,''), c=geoPerT(r.base)+geoPerT(r.fsc)+geoPerT(r.acc); if(c>0) pts.push([geoMiles(srcBy[a],site).mi,c]); });
+    if(!pts.length) return;
+    const n=pts.length, mx=pts.reduce((s,p)=>s+p[0],0)/n, my=pts.reduce((s,p)=>s+p[1],0)/n;
+    const sxx=pts.reduce((s,p)=>s+(p[0]-mx)**2,0), sxy=pts.reduce((s,p)=>s+(p[0]-mx)*(p[1]-my),0);
+    if(n>=4&&sxx>400){ const b=sxy/sxx, a0=my-b*mx; if(b>0&&a0>-5){ fit[a]={a:a0,b,n}; return; } }
+    fit[a]={a:0,b:my/Math.max(1,mx),n}; });
+  const v={srcBy,fob,lanes,trf,fit,siteOf,plantOf,hasCost:fob.size>0&&L.length>0};
+  _geoCostIx={k,v}; return v;
+}
+// Landed $/t of product P (a segment, BRS_IL(12)) from source abbr to the plant code. Pieces left null are unknown and
+// listed in miss; total is null until the FOB and the last mile are both known.
+function geoLanded(abbr,P,code,site,ix){
+  ix=ix||geoCostIndex();
+  const st=geoSettings(), src=ix.srcBy[abbr], out={fob:null,trf:0,hnd:0,lm:null,est:false,miss:[],note:[],total:null};
+  if(!src){ out.miss.push(abbr+' not located'); return out; }
+  const up=String(P||'').toUpperCase(), maker=geoMakerOf(up), term=geoSrcKind(src)==='terminal';
+  if(ix.fob.has(abbr+'|'+up)) out.fob=ix.fob.get(abbr+'|'+up);
+  else if(maker&&maker!==abbr&&ix.fob.has(maker+'|'+up)){
+    out.fob=ix.fob.get(maker+'|'+up);
+    const tl=ix.trf.get(maker+'|'+abbr), lane=tl?geoLaneFind(tl,up):null;
+    if(lane) out.trf=geoPerT(lane.base)+geoPerT(lane.fsc); else out.miss.push(`no transfer lane ${maker}→${abbr}`);
+    out.hnd=_geoNum(src.handling)||0; if(!(out.hnd>0)) out.note.push(`no handling cost at ${abbr}`);
+  } else out.miss.push(`no FOB for ${up} at ${abbr}${maker&&maker!==abbr?' or '+maker:''}`);
+  if(term&&!out.hnd&&ix.fob.has(abbr+'|'+up)) out.hnd=_geoNum(src.handling)||0;
+  let lane=null;
+  for(const c of geoPlantLaneCodes(code)){ const rows=ix.lanes.get(abbr+'|'+c); if(rows){ lane=geoLaneFind(rows,up); if(lane) break; } }
+  if(lane) out.lm=geoPerT(lane.base)+geoPerT(lane.fsc)+geoPerT(lane.acc);
+  else if(st.est_lanes!==false&&site&&_geoHasXY(site)&&ix.fit[abbr]){ const f=ix.fit[abbr]; out.lm=Math.max(0,f.a+f.b*geoMiles(src,site).mi); out.est=true; }
+  else out.miss.push(`no freight lane ${abbr}→${code}`);
+  if(out.fob!=null&&out.lm!=null) out.total=out.fob+out.trf+out.hnd+out.lm;
+  return out;
+}
+// Configuration › Locations: one FOB row per source × product shipped in the last 90 days
+function geoAddCosts(){
+  geoEnsure();
+  const have=new Set(DB.geo_costs.map(c=>c.abbr+'|'+String(c.product).toUpperCase()));
+  const all=DB.real_shipments_daily||[], last=all.reduce((m,r)=>r.date>m?r.date:m,''), since=last?_addDays(last,-89):'';
+  const srcs=new Set(DB.geo_sources.map(s=>s.abbr)); let n=0;
+  all.forEach(r=>{ if(r.date<since||!srcs.has(r.origin)) return; const P=geoProdParts(r.product).product; if(!P) return;
+    const k=r.origin+'|'+P.toUpperCase(); if(have.has(k)) return; have.add(k);
+    const mk=geoMakerOf(P); if(mk&&mk!==r.origin) return;   // our own product at a terminal: the plant's FOB + transfer + handling
+    DB.geo_costs.push({abbr:r.origin,product:P,fob:null}); n++; });
+  DB.geo_costs.sort((a,b)=>a.abbr.localeCompare(b.abbr)||String(a.product).localeCompare(String(b.product)));
+  _geoCostIx=null; if(typeof autoSave==='function') autoSave(); geoRender(); statMsg(n?n+' source·product row(s) added — enter the FOB $/t':'Every shipped source·product is already listed');
+}
+function geoAddCost(){
+  geoEnsure();
+  const abbr=document.getElementById('geo-cost-src')?.value, P=String(document.getElementById('geo-cost-prod')?.value||'').trim().toUpperCase(), fob=_geoNum(document.getElementById('geo-cost-fob')?.value);
+  if(!abbr||!P){ statMsg('⚠ Pick a source and type the product segment (e.g. TITAN_IL(10))'); return; }
+  const ex=DB.geo_costs.find(c=>c.abbr===abbr&&String(c.product).toUpperCase()===P);
+  if(ex) ex.fob=fob; else DB.geo_costs.push({abbr,product:P,fob});
+  _geoCostIx=null; if(typeof autoSave==='function') autoSave(); geoRender();
+}
+// The Locations panel's "Landed cost" block
+function geoCostPanelHTML(inp,th,td,sec,st){
+  const fm=geoFreightMeta(), srcs=DB.geo_sources, ix=geoCostIndex();
+  const all=DB.real_shipments_daily||[], last=all.reduce((m,r)=>r.date>m?r.date:m,''), since=last?_addDays(last,-89):'';
+  const t90={}; all.forEach(r=>{ if(r.date>=since){ const k=r.origin+'|'+geoProdParts(r.product).product.toUpperCase(); t90[k]=(t90[k]||0)+(parseFloat(r.volume)||0); } });
+  const basis=geoFreightBasis();
+  const file=fm.file?`<b>Freight lanes</b> ${esc(fm.file)} · read ${esc(String(fm.loaded_at||'').slice(0,16))} — ${_geoFmt(fm.lanes)} trucking lanes (${esc(fm.sheets?.trucking||'')})${fm.transfers?` · ${_geoFmt(fm.transfers)} transfer lanes (${esc(fm.sheets?.transfers||'')})`:' · <span style="color:var(--amber)">no transfer lanes</span>'}${fm.date_min?` · ${esc(fm.date_min)} → ${esc(fm.date_max)}`:''}
+      · rates read as <b>${basis==='load'?'$/load ÷ '+(st.load_t||25)+' t':'$/t'}</b> (${esc(fm.basis_why||'')})${fm.unknown_src&&fm.unknown_src.length?` · <span style="color:var(--amber)">sources not in the list above: ${fm.unknown_src.map(u=>esc(u[0])+' ×'+u[1]).join(', ')}</span>`:''}`
+    :`<b>Freight lanes</b> — not read yet. Bind Avila-freight.xlsx (tabs trucking and transfers, one row per lane, from the Florida Power BI) in Data Sources › Freight lanes.`;
+  const fits=Object.entries(ix.fit).map(([a,f])=>`${esc(a)} $${f.a.toFixed(2)} + $${f.b.toFixed(3)}/mi (${f.n} lanes)`).join(' · ');
+  const noFob=DB.geo_costs.filter(c=>_geoNum(c.fob)==null).length;
+  return `${sec('Landed cost')}
+    <div class="fhint">Landed $/t = <b>FOB</b> at the source + <b>transfer</b> plant → terminal (base + FSC) + terminal <b>handling</b> + <b>last mile</b> (base + FSC + accessorials). With FOB costs and freight lanes loaded the check compares landed costs instead of miles; a plant is flagged when another source able to supply the family lands it at least the minimum saving cheaper.</div>
+    <div style="background:var(--surface2);border:1px solid var(--border);padding:6px 10px;margin:6px 0;font-size:10.5px">${file}</div>
+    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px">
+      <div class="ff"><div class="fl">Min saving $/t to flag</div>${inp('sourcing_settings','default','min_saving',st.min_saving)}</div>
+      <div class="ff"><div class="fl">Freight rates are</div><select class="fi" style="padding:3px 6px;font-size:10px" onchange="geoSet('sourcing_settings','default','freight_basis',this.value)">
+        ${[['auto','as the file says ('+(fm.basis||'t')+')'],['t','$ per ton'],['load','$ per load']].map(([v,l])=>`<option value="${v}"${String(st.freight_basis||'auto')===v?' selected':''}>${l}</option>`).join('')}</select></div>
+      <div class="ff"><div class="fl">Tons per load</div>${inp('sourcing_settings','default','load_t',st.load_t)}</div>
+      <div class="ff"><div class="fl">Lanes never paid</div><label style="font-size:10px;display:block;padding-top:5px"><input type="checkbox" ${st.est_lanes!==false?'checked':''} onchange="geoSet('sourcing_settings','default','est_lanes',this.checked)"> estimate from the source's $/t per mile (marked est.)</label></div>
+    </div>
+    ${fits?`<div class="fhint">Last-mile pattern from the paid lanes: ${fits}.</div>`:''}
+    <table style="width:100%;border-collapse:collapse;margin-top:8px"><thead><tr>${th('Source')}${th('Product')}${th('Family')}${th('FOB $/t')}${th('Tons 90d')}${th('')}</tr></thead><tbody>
+    ${DB.geo_costs.map(c=>{ const k=c.abbr+'|'+String(c.product).toUpperCase(), s=srcs.find(x=>x.abbr===c.abbr), mk=geoMakerOf(c.product);
+      return `<tr>${td('<b>'+esc(c.abbr)+'</b>'+(s&&geoSrcKind(s)==='terminal'?' <span style="color:var(--text-dim)">terminal</span>':''))}${td(esc(c.product)+(mk&&mk!==c.abbr?` <span style="color:var(--text-dim)" title="Made at ${esc(mk)}: this FOB replaces ${esc(mk)}'s FOB + transfer + handling">made at ${esc(mk)}</span>`:''))}
+        ${td(esc(geoFamilyOf(c.product)),'color:var(--text-dim)')}${td(inp('geo_costs',k,'fob',c.fob,'70px','$/t'))}${td(t90[k]?_geoFmt(t90[k]):'—','text-align:right;color:var(--text-dim)')}
+        ${td(`<span class="tbl-act del" onclick="geoDel('geo_costs','${esc(k)}')">✕</span>`)}</tr>`; }).join('')||`<tr>${td('<span style="color:var(--text-dim)">No FOB costs yet — list the shipped products below and enter the $/t at each plant; purchased products get their FOB at the terminal they arrive at.</span>')}</tr>`}
+    <tr>${td(`<select class="fi" id="geo-cost-src" style="padding:3px 6px;font-size:10px">${srcs.map(s=>`<option>${esc(s.abbr)}</option>`).join('')}</select>`)}
+      ${td('<input class="fi" id="geo-cost-prod" placeholder="e.g. TITAN_IL(10)" style="padding:3px 6px;font-size:10px;width:130px">')}${td('')}
+      ${td('<input class="fi" id="geo-cost-fob" placeholder="$/t" style="padding:3px 6px;font-size:10px;width:70px">')}${td('')}${td('<span class="tbl-act" onclick="geoAddCost()">+ Add</span>')}</tr>
+    </tbody></table>
+    <span class="tbl-act" onclick="geoAddCosts()">+ List every shipped source · product (90 days)</span>${noFob?` <span style="font-size:10px;color:var(--amber)">· ${noFob} row(s) without a FOB are not costed</span>`:''}
+    <div class="fhint">A terminal's own product (BRS_IL(12) at TAM) costs the making plant's FOB + the transfer lane BRS → TAM + TAM's handling. Give the terminal its own FOB row only for a product that is bought or imported there. Handling $/t is entered per source in the table above.</div>`;
+}
+
 // ── Weekly report: the "Network sourcing check" page ─────────────────────
 // The report dialog lists the flagged rows with the status the Roll worked out; a status
 // changed there (what the meeting said) is kept per report week in this browser.
@@ -39360,12 +39629,12 @@ function _wrSrcModalHTML(asof){
   if(!geoHasPlantData()) return `<div style="font-size:10px;color:var(--amber)">${esc(geoPlantSlotStatus())} Without it no internal plant can be matched (Real Sales comes from the Summary file, which has no Sold-To), so the sourcing page will only say that.</div>`;
   let chk; try{ chk=_wrSrcCheck(asof); }catch(e){ console.error('sourcing check',e); return `<div style="font-size:10px;color:var(--red)">Sourcing check failed — see console.</div>`; }
   const note=chk.dataNote?`<div style="font-size:10px;color:var(--amber);margin-bottom:4px">${esc(chk.dataNote)}</div>`:'';
-  if(!chk.rows.length) return note+`<div style="font-size:10px;color:var(--text-dim)">${chk.from} → ${chk.to}: ${chk.intT?`every internal plant (${_geoFmt(chk.intT)} t) was served from its closest source.`:'no internal shipments by plant in this week.'}</div>`;
+  if(!chk.rows.length) return note+`<div style="font-size:10px;color:var(--text-dim)">${chk.from} → ${chk.to}: ${chk.intT?`every internal plant (${_geoFmt(chk.intT)} t) was served from its ${chk.mode==='cost'?'lowest landed-cost':'closest'} source.`:'no internal shipments by plant in this week.'}</div>`;
   const opt=(v,cur,lab)=>`<option value="${v}" ${v===cur?'selected':''}>${lab}</option>`;
-  return note+`<div style="font-size:10px;color:var(--text-dim);margin-bottom:4px">${chk.from} → ${chk.to}: internal plants served from a farther source. The status comes from the closer source's stock; change it if the meeting said otherwise.</div>
+  return note+`<div style="font-size:10px;color:var(--text-dim);margin-bottom:4px">${chk.from} → ${chk.to}: internal plants served from a ${chk.mode==='cost'?'dearer source (landed $/t)':'farther source'}. The status comes from the ${chk.mode==='cost'?'cheaper':'closer'} source's stock; change it if the meeting said otherwise.</div>
     ${chk.rows.map(r=>{ const cur=r.ov;
       return `<div style="display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--border);padding:3px 0;font-size:10.5px">
-        <div style="flex:1;min-width:0"><b>${esc(r.name)}</b> <span style="color:var(--text-dim)">${esc(r.fam)} · ${_geoFmt(r.t)} t · ${esc(r.from)}→${esc(r.to)} +${r.extra} mi</span></div>
+        <div style="flex:1;min-width:0"><b>${esc(r.name)}</b> <span style="color:var(--text-dim)">${esc(r.fam)} · ${_geoFmt(r.t)} t · ${esc(r.from)}→${esc(r.to)} ${r.c&&r.c.sv!=null?`$${r.c.s.toFixed(2)}→$${r.c.b.toFixed(2)}/t · $${_geoFmt(r.c.svT)}`:(r.c?'landed cost unknown':'+'+r.extra+' mi')}</span></div>
         <select class="fi" style="width:150px;padding:2px 4px;font-size:10px" onchange="_wrSrcSet('${chk.from}','${esc(r.key)}',this.value)">
           ${opt('',cur,'Auto · '+GEO_ST_LABEL[r.auto])}${opt('opp',cur,'Opportunity')}${opt('con',cur,'Constrained')}${opt('review',cur,'Review')}</select></div>`; }).join('')}`;
 }
@@ -39389,12 +39658,12 @@ function _wrSrcData(asof){
   const map=geoMapSVG({sources:c.sources,sites:c.sites,flows:rows,highlight:new Set(rows.map(r=>String(r.code))),
     c:{sea:'var(--surf)',land:'var(--grid)',nb:'var(--surf)',coast:'var(--axis)',muted:'var(--ink2)',closest:'var(--ilx)',ink:'var(--ink)',surf:'var(--surf)',
        opp:'var(--warn)',con:'var(--ink2)',review:'var(--axis)',oppBadge:'var(--warn)',conBadge:'var(--ink2)',reviewBadge:'var(--axis)',badgeTx:'var(--surf)'}});
-  return {from:c.from,to:c.to,share:c.share,evalT:c.evalT,oppT:c.oppT,conT:c.conT,revT:c.revT,more:c.rows.length-rows.length,
+  return {from:c.from,to:c.to,mode:c.mode,share:c.share,evalT:c.evalT,unkT:c.unkT,oppT:c.oppT,conT:c.conT,revT:c.revT,oppS:c.oppS,conS:c.conS,freight:c.freight,more:c.rows.length-rows.length,
     counts:{opp:c.rows.filter(r=>r.status==='opp').length,con:c.rows.filter(r=>r.status==='con').length,review:c.rows.filter(r=>r.status==='review').length},
-    rows:rows.map(r=>({n:r.n,name:r.name,code:r.code,city:r.city,fam:r.fam,t:r.t,from:r.from,fromMi:r.fromMi,to:r.to,toMi:r.toMi,extra:r.extra,est:r.est,status:r.status,why:r.why,manual:r.manual})),
+    rows:rows.map(r=>({n:r.n,name:r.name,code:r.code,city:r.city,fam:r.fam,t:r.t,from:r.from,fromMi:r.fromMi,to:r.to,toMi:r.toMi,extra:r.extra,est:r.est,status:r.status,why:r.why,manual:r.manual,c:r.c||null})),
     unloc:{n:c.unlocated.length,t:Math.round(c.unlocated.reduce((a,u)=>a+u.t,0))},
     unknown:Object.entries(c.unknownSrc).map(([k,v])=>k+' '+_geoFmt(v)+' t'),dataNote:c.dataNote,
-    st:{min_t:c.settings.min_t,extra_mi:c.settings.extra_mi,road_factor:c.settings.road_factor,classes:c.settings.classes},map};
+    st:{min_t:c.settings.min_t,extra_mi:c.settings.extra_mi,road_factor:c.settings.road_factor,classes:c.settings.classes,min_saving:c.settings.min_saving,lookback_days:c.settings.lookback_days},map};
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -40059,6 +40328,8 @@ svg text{font-family:var(--sans)}
 .srct .nb.opp{background:var(--warn)}.srct .nb.con{background:var(--ink2)}.srct .nb.review{background:var(--axis);color:var(--ink)}
 .srct .w{font-size:10px;color:var(--ink2);margin-top:2px}
 .srct .cl{color:var(--ilx)}
+.srct.cost{table-layout:fixed}.srct.cost th{white-space:normal}.srct.cost th:nth-child(1){width:26px}.srct.cost th:nth-child(3){width:42px}.srct.cost th:nth-child(4){width:88px}.srct.cost th:nth-child(5){width:74px}.srct.cost th:nth-child(6){width:96px}
+.srct.cost td.why{padding-top:0;font-size:10px;color:var(--ink2)}
 /* overview page */
 .tf{display:inline-flex;border:1px solid var(--axis);border-radius:4px;overflow:hidden;margin-top:6px}
 .tf button{font:600 10.5px/1 var(--mono);letter-spacing:.6px;text-transform:uppercase;padding:6px 10px;border:0;background:var(--surf);color:var(--ink2);cursor:pointer}
@@ -40277,33 +40548,47 @@ function srcPage(S,pageNo){
     <section class="sec"><div class="sh"><h3>No plant-level shipments in the Roll</h3></div><p class="keys">${esc(S.missing)}</p></section>
     ${foot()}</div></div>`;
   const W={opp:'Opportunity',con:'Constrained',review:'Review'}, M={opp:'▲',con:'●',review:'?'};
+  const C=S.mode==='cost', $2=v=>v==null?'—':'$'+(Math.round(v*100)/100).toFixed(2), $0=v=>'$'+fmt(v);
   const top=S.rows.find(r=>r.status==='opp');
-  const headline=top?`${top.name} got ${fmt(top.t)} t of ${top.fam} from ${top.from} — ${top.to} is ${top.extra} mi closer and had stock`
-    :(S.rows.length?'Every off-closest shipment this week was forced by supply at the closer source':'Every internal plant was served from its closest source');
+  const headline=top?(C?`${top.name} got ${fmt(top.t)} t of ${top.fam} from ${top.from} at ${$2(top.c.s)}/t landed — ${top.to} lands it at ${$2(top.c.b)}/t, ${$0(top.c.svT)} this week, and had stock`
+      :`${top.name} got ${fmt(top.t)} t of ${top.fam} from ${top.from} — ${top.to} is ${top.extra} mi closer and had stock`)
+    :(S.rows.length?(C?'Every shipment from a dearer source this week was forced by supply at the cheaper one':'Every off-closest shipment this week was forced by supply at the closer source')
+      :(C?'Every internal plant was served from its lowest landed-cost source':'Every internal plant was served from its closest source'));
   const st=S.counts.opp?'warn':'good', pct=S.share!=null?Math.round(S.share*1000)/10:null;
-  const Kp=[['From closest source',pct,'%','of '+fmt(S.evalT)+' t internal','closest ± '+S.st.extra_mi+' mi'],
+  const Kp=C?[['From best source',pct,'%','of '+fmt(S.evalT-S.unkT)+' t costed','lowest landed ± $'+S.st.min_saving+'/t'],
+    ['Opportunity',S.oppS,'$',fmt(S.oppT)+' t · '+S.counts.opp+' plant·product','cheaper source had stock'],
+    ['Constrained',S.conS,'$',fmt(S.conT)+' t · '+S.counts.con+' plant·product','cheaper source was short'],
+    ['To review',S.revT,'t',S.counts.review+' plant·product',S.unkT?fmt(S.unkT)+' t without a landed cost':'no stock data in the Roll'],
+    ['Not located',S.unloc.t,'t',S.unloc.n+' plant(s)','add them in Locations']]
+   :[['From closest source',pct,'%','of '+fmt(S.evalT)+' t internal','closest ± '+S.st.extra_mi+' mi'],
     ['Opportunity',S.oppT,'t',S.counts.opp+' plant·product','closer source had stock'],
     ['Constrained',S.conT,'t',S.counts.con+' plant·product','closer source was short'],
     ['To review',S.revT,'t',S.counts.review+' plant·product','no stock data in the Roll'],
     ['Not located',S.unloc.t,'t',S.unloc.n+' plant(s)','add them in Locations']];
-  const rows=S.rows.map(r=>`<tr><td><span class="nb ${r.status}">${r.n}</span></td>
-    <td><b>${esc(r.name)}</b><div class="w">${esc(r.code)} · ${esc(r.fam)}${r.city?' · '+esc(r.city):''}</div><div class="w">${esc(r.why)}</div></td>
+  const parts=p=>p?`FOB ${$2(p[0])}${p[1]?' + transfer '+$2(p[1]):''}${p[2]?' + handling '+$2(p[2]):''} + last mile ${$2(p[3])}`:'';
+  const rows=S.rows.map(r=>`<tr${C?' style="border-bottom:0"':''}><td><span class="nb ${r.status}">${r.n}</span></td>
+    <td><b>${esc(r.name)}</b><div class="w">${esc(r.code)} · ${esc(r.fam)}${r.city?' · '+esc(r.city):''}</div>${C?'':`<div class="w">${esc(r.why)}</div>`}</td>
     <td class="r">${fmt(r.t)}</td>
-    <td class="r"><b>${esc(r.from)}</b> ${r.fromMi}<br><span class="cl"><b>${esc(r.to)}</b> ${r.toMi}</span></td>
-    <td class="r"><b>+${r.extra}</b>${r.est?'<div class="w">est.</div>':''}</td>
-    <td><span class="chip ${r.status}"><span aria-hidden="true">${M[r.status]}</span>${W[r.status]}</span>${r.manual?'<div class="w">set in meeting</div>':''}</td></tr>`).join('');
+    ${C?`<td class="r"><b>${esc(r.from)}</b> ${$2(r.c&&r.c.s)}<br><span class="cl" title="${esc(parts(r.c&&r.c.bb))}"><b>${esc(r.to)}</b> ${$2(r.c&&r.c.b)}</span></td>
+    <td class="r">${r.c&&r.c.sv!=null?`<b>${$2(r.c.sv)}</b><div class="w">${$0(r.c.svT)}</div>`:'—'}${r.c&&r.c.est?'<div class="w">last mile est.</div>':''}</td>`
+      :`<td class="r"><b>${esc(r.from)}</b> ${r.fromMi}<br><span class="cl"><b>${esc(r.to)}</b> ${r.toMi}</span></td>
+    <td class="r"><b>+${r.extra}</b>${r.est?'<div class="w">est.</div>':''}</td>`}
+    <td><span class="chip ${r.status}"><span aria-hidden="true">${M[r.status]}</span>${W[r.status]}</span>${r.manual?'<div class="w">set in meeting</div>':''}</td></tr>${C?`<tr><td></td><td colspan="5" class="why">${esc(r.why)}</td></tr>`:''}`).join('');
   const notes=[S.more>0?`${S.more} more flagged row(s) not shown — see Configuration › Locations in the Roll`:'',
     S.unknown.length?'Origins without a location, not evaluated: '+esc(S.unknown.join(', ')):'',S.dataNote?esc(S.dataNote):''].filter(Boolean).join(' · ');
   return `<div class="scroll"><div class="sheet">
     ${head('Network · Sourcing','Network sourcing check','Page '+pageNo+' · Network sourcing')}
     <div class="lead one"><div>${chip(st)}<h2>${esc(headline)}</h2></div></div>
-    <div class="kpis">${Kp.map(k=>`<div class="kpi"><div class="eyebrow">${k[0]}</div><div class="v">${k[1]==null?'—':(k[2]==='%'?k[1]:fmt(k[1]))}<small>${k[2]}</small></div><div class="s">${esc(k[3])}<br>${esc(k[4])}</div></div>`).join('')}</div>
-    <section class="sec" style="flex:1;min-height:0"><div class="sh"><h3>Internal plants served from a farther source</h3><span>Shipments ${esc(S.from)} → ${esc(S.to)} · road miles</span></div>
-      ${S.rows.length?`<div class="srcg"><div class="srcm">${S.map}</div><div><table class="srct"><thead><tr><th></th><th>Plant</th><th class="r">Tons</th><th class="r">From · closest</th><th class="r">Extra</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>
-        <div class="legend" style="margin-top:8px"><span><i style="background:var(--warn)"></i>served from · opportunity</span><span><i style="background:var(--ink2)"></i>served from · constrained</span><span><i style="background:var(--ilx)"></i>closest source (dashed)</span></div>
+    <div class="kpis">${Kp.map(k=>`<div class="kpi"><div class="eyebrow">${k[0]}</div><div class="v">${k[1]==null?'—':(k[2]==='%'?k[1]:(k[2]==='$'?'$'+fmt(k[1]):fmt(k[1])))}<small>${k[2]==='$'?'':k[2]}</small></div><div class="s">${esc(k[3])}<br>${esc(k[4])}</div></div>`).join('')}</div>
+    <section class="sec" style="flex:1;min-height:0"><div class="sh"><h3>Internal plants served from a ${C?'dearer':'farther'} source</h3><span>Shipments ${esc(S.from)} → ${esc(S.to)} · ${C?'landed $/t':'road miles'}</span></div>
+      ${S.rows.length?`<div class="srcg"><div class="srcm">${S.map}</div><div><table class="srct${C?' cost':''}"><thead><tr><th></th><th>Plant</th><th class="r">Tons</th>${C?'<th class="r">Landed $/t · from · best</th><th class="r">Saving $/t · $</th>':'<th class="r">From · closest</th><th class="r">Extra</th>'}<th>Status</th></tr></thead><tbody>${rows}</tbody></table>
+        <div class="legend" style="margin-top:8px"><span><i style="background:var(--warn)"></i>served from · opportunity</span><span><i style="background:var(--ink2)"></i>served from · constrained</span><span><i style="background:var(--ilx)"></i>${C?'cheapest landed':'closest source'} (dashed)</span></div>
         ${notes?`<p class="keys" style="margin-top:6px">${notes}</p>`:''}</div></div>`:`<p class="keys">Nothing to flag this week.${notes?' '+notes:''}</p>`}</section>
-    <p class="keys">Internal = customer class ${esc(S.st.classes)} in Demand Mapping. Flagged when a plant received at least <b>${fmt(S.st.min_t)} t</b> of a product family in the week from a source more than <b>${S.st.extra_mi} mi</b> farther than the closest source that shipped that family in the last weeks.
-      <b>Opportunity</b> = the closer source stayed above its silo minimum all week · <b>Constrained</b> = it went below · <b>Review</b> = the Roll has no stock readings for it. Miles are straight line × ${S.st.road_factor} unless a real road distance is set (est. = estimated). No landing cost here — that analysis stays in Power BI.</p>
+    ${C?`<p class="keys">Internal = customer class ${esc(S.st.classes)} in Demand Mapping. Flagged when a plant received at least <b>${fmt(S.st.min_t)} t</b> of a product family in the week from a source landing it at least <b>$${S.st.min_saving}/t</b> dearer than the cheapest source that shipped that family in the last ${S.st.lookback_days} days.
+      Landed $/t = FOB at the source + transfer plant → terminal (base + FSC) + terminal handling + last mile (base + FSC + accessorials): FOB and handling from Configuration › Locations, lanes from ${esc(S.freight.file)}${S.freight.date_max?' to '+esc(S.freight.date_max):''} (rates ${S.freight.basis==='load'?'per load ÷ '+S.freight.load_t+' t':'per ton'}); est. = a lane never paid, estimated from that source's $/t per mile.
+      <b>Opportunity</b> = the cheaper source stayed above its silo minimum all week · <b>Constrained</b> = it went below · <b>Review</b> = the Roll has no stock readings for it, or no landed cost for the serving source.</p>`
+    :`<p class="keys">Internal = customer class ${esc(S.st.classes)} in Demand Mapping. Flagged when a plant received at least <b>${fmt(S.st.min_t)} t</b> of a product family in the week from a source more than <b>${S.st.extra_mi} mi</b> farther than the closest source that shipped that family in the last weeks.
+      <b>Opportunity</b> = the closer source stayed above its silo minimum all week · <b>Constrained</b> = it went below · <b>Review</b> = the Roll has no stock readings for it. Miles are straight line × ${S.st.road_factor} unless a real road distance is set (est. = estimated). Load FOB costs (Configuration › Locations) and the freight lanes (Data Sources) to compare landed $/t instead.</p>`}
     ${foot()}</div></div>`;
 }
 
