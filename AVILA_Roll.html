@@ -39616,18 +39616,37 @@ async function _wrSrcEnsurePlants(){
 }
 function _wrSrcRefresh(){ const el=document.getElementById('wr-src'); if(el) el.innerHTML=_wrSrcModalHTML(document.getElementById('wr-date')?.value||new Date()._ymd()); }
 
+// Cost mode prints one line per plant: its families and origins folded together, $/t weighted by tons. The current
+// source and the best option name the origins by tons (BRS+MIA when two served it); the status is the plant's best
+// case (an opportunity on one product is still an opportunity); the reason is kept only where the cost is unknown.
+function _wrSrcByPlant(rows){
+  const P=new Map(), rank={opp:0,review:1,con:2};
+  rows.forEach(r=>{ let g=P.get(r.code); if(!g){ g={code:r.code,name:r.name,city:r.city,lat:r.lat,lon:r.lon,fams:[],t:0,fromT:{},toT:{},sT:0,sS:0,sB:0,svT:0,est:false,status:r.status,manual:false,why:[]}; P.set(r.code,g); }
+    if(!g.fams.includes(r.fam)) g.fams.push(r.fam);
+    g.t+=r.t; g.fromT[r.from]=(g.fromT[r.from]||0)+r.t; if(r.to) g.toT[r.to]=(g.toT[r.to]||0)+r.t;
+    const c=r.c||{}; if(c.s!=null&&c.b!=null){ g.sT+=r.t; g.sS+=c.s*r.t; g.sB+=c.b*r.t; g.svT+=c.svT||0; g.est=g.est||!!c.est; }
+    else g.why.push(r.why);
+    if(rank[r.status]<rank[g.status]) g.status=r.status; g.manual=g.manual||!!r.manual; });
+  const top=o=>Object.entries(o).sort((a,b)=>b[1]-a[1]).map(e=>e[0]), lab=o=>{ const k=top(o); return k.length>2?k[0]+'+'+(k.length-1):k.join('+'); };
+  const out=[...P.values()].map(g=>({code:g.code,name:g.name,city:g.city,lat:g.lat,lon:g.lon,fam:g.fams.join(', '),t:g.t,from:top(g.fromT)[0]||'',fromLab:lab(g.fromT),to:top(g.toT)[0]||'',toLab:lab(g.toT),
+    est:g.est,status:g.status,manual:g.manual,why:g.why.join(' '),
+    c:g.sT>0?{s:_geoR2(g.sS/g.sT),b:_geoR2(g.sB/g.sT),sv:_geoR2((g.sS-g.sB)/g.sT),svT:Math.round(g.svT),est:g.est}:null}));
+  out.sort((a,b)=>rank[a.status]-rank[b.status]||((b.c&&b.c.svT)||0)-((a.c&&a.c.svT)||0)||b.t-a.t);
+  out.forEach((r,i)=>r.n=i+1);
+  return out;
+}
 // The numbers and the map for the report page (drawn by srcPage in the wr-template).
 const WR_SRC_MAXROWS=12;
 function _wrSrcData(asof){
   if(!(DB.real_shipments_daily||[]).length) return {missing:'No Real Sales imported in the Roll.'};
   if(!geoHasPlantData()) return {missing:geoPlantSlotStatus()+' Real Sales comes from the Summary file, which has no Sold-To, so no internal plant could be matched this week.'};
-  const c=_wrSrcCheck(asof), rows=c.rows.slice(0,WR_SRC_MAXROWS);
+  const c=_wrSrcCheck(asof), all=c.mode==='cost'?_wrSrcByPlant(c.rows):c.rows, rows=all.slice(0,WR_SRC_MAXROWS);
   const map=geoMapSVG({sources:c.sources,sites:c.sites,flows:rows,highlight:new Set(rows.map(r=>String(r.code))),
     c:{sea:'var(--surf)',land:'var(--grid)',nb:'var(--surf)',coast:'var(--axis)',muted:'var(--ink2)',closest:'var(--ilx)',ink:'var(--ink)',surf:'var(--surf)',
        opp:'var(--warn)',con:'var(--ink2)',review:'var(--axis)',oppBadge:'var(--warn)',conBadge:'var(--ink2)',reviewBadge:'var(--axis)',badgeTx:'var(--surf)'}});
-  return {from:c.from,to:c.to,mode:c.mode,share:c.share,evalT:c.evalT,unkT:c.unkT,oppT:c.oppT,conT:c.conT,revT:c.revT,oppS:c.oppS,conS:c.conS,freight:c.freight,more:c.rows.length-rows.length,
-    counts:{opp:c.rows.filter(r=>r.status==='opp').length,con:c.rows.filter(r=>r.status==='con').length,review:c.rows.filter(r=>r.status==='review').length},
-    rows:rows.map(r=>({n:r.n,name:r.name,code:r.code,city:r.city,fam:r.fam,t:r.t,from:r.from,fromMi:r.fromMi,to:r.to,toMi:r.toMi,extra:r.extra,est:r.est,status:r.status,why:r.why,manual:r.manual,c:r.c||null})),
+  return {from:c.from,to:c.to,mode:c.mode,share:c.share,evalT:c.evalT,unkT:c.unkT,oppT:c.oppT,conT:c.conT,revT:c.revT,oppS:c.oppS,conS:c.conS,freight:c.freight,more:all.length-rows.length,
+    counts:{opp:all.filter(r=>r.status==='opp').length,con:all.filter(r=>r.status==='con').length,review:all.filter(r=>r.status==='review').length},
+    rows:rows.map(r=>({n:r.n,name:r.name,code:r.code,city:r.city,fam:r.fam,t:r.t,from:r.from,fromLab:r.fromLab||r.from,fromMi:r.fromMi,to:r.to,toLab:r.toLab||r.to,toMi:r.toMi,extra:r.extra,est:r.est,status:r.status,why:r.why,manual:r.manual,c:r.c||null})),
     unloc:{n:c.unlocated.length,t:Math.round(c.unlocated.reduce((a,u)=>a+u.t,0))},
     unknown:Object.entries(c.unknownSrc).map(([k,v])=>k+' '+_geoFmt(v)+' t'),dataNote:c.dataNote,
     st:{min_t:c.settings.min_t,extra_mi:c.settings.extra_mi,road_factor:c.settings.road_factor,classes:c.settings.classes,min_saving:c.settings.min_saving,lookback_days:c.settings.lookback_days},map};
@@ -40295,8 +40314,8 @@ svg text{font-family:var(--sans)}
 .srct .nb.opp{background:var(--warn)}.srct .nb.con{background:var(--ink2)}.srct .nb.review{background:var(--axis);color:var(--ink)}
 .srct .w{font-size:10px;color:var(--ink2);margin-top:2px}
 .srct .cl{color:var(--ilx)}
-.srct.cost{table-layout:fixed}.srct.cost th{white-space:normal}.srct.cost th:nth-child(1){width:26px}.srct.cost th:nth-child(3){width:42px}.srct.cost th:nth-child(4){width:88px}.srct.cost th:nth-child(5){width:74px}.srct.cost th:nth-child(6){width:96px}
-.srct.cost td.why{padding-top:0;font-size:10px;color:var(--ink2)}
+.srct.cost{table-layout:fixed}.srct.cost th{white-space:normal}.srct.cost th:nth-child(1){width:26px}.srct.cost th:nth-child(3){width:40px}.srct.cost th:nth-child(4),.srct.cost th:nth-child(5){width:74px}.srct.cost th:nth-child(6){width:56px}.srct.cost th:nth-child(7){width:62px}
+.srct.cost td{white-space:normal}.srct.cost td.r{white-space:nowrap}
 /* overview page */
 .tf{display:inline-flex;border:1px solid var(--axis);border-radius:4px;overflow:hidden;margin-top:6px}
 .tf button{font:600 10.5px/1 var(--mono);letter-spacing:.6px;text-transform:uppercase;padding:6px 10px;border:0;background:var(--surf);color:var(--ink2);cursor:pointer}
@@ -40517,43 +40536,47 @@ function srcPage(S,pageNo){
   const W={opp:'Opportunity',con:'Constrained',review:'Review'}, M={opp:'▲',con:'●',review:'?'};
   const C=S.mode==='cost', $2=v=>v==null?'—':'$'+(Math.round(v*100)/100).toFixed(2), $0=v=>'$'+fmt(v);
   const top=S.rows.find(r=>r.status==='opp');
-  const headline=top?(C?`${top.name} got ${fmt(top.t)} t of ${top.fam} from ${top.from} at ${$2(top.c.s)}/t landed — ${top.to} lands it at ${$2(top.c.b)}/t, ${$0(top.c.svT)} this week, and had stock`
+  const headline=top?(C?`${top.name} got ${fmt(top.t)} t of ${top.fam} from ${top.fromLab} at US${$2(top.c.s)}/STn landed — ${top.toLab} lands it at US${$2(top.c.b)}/STn, US${$0(top.c.svT)} this week, and had stock`
       :`${top.name} got ${fmt(top.t)} t of ${top.fam} from ${top.from} — ${top.to} is ${top.extra} mi closer and had stock`)
     :(S.rows.length?(C?'Every shipment from a dearer source this week was forced by supply at the cheaper one':'Every off-closest shipment this week was forced by supply at the closer source')
       :(C?'Every internal plant was served from its lowest landed-cost source':'Every internal plant was served from its closest source'));
   const st=S.counts.opp?'warn':'good', pct=S.share!=null?Math.round(S.share*1000)/10:null;
-  const Kp=C?[['From best source',pct,'%','of '+fmt(S.evalT-S.unkT)+' t costed','lowest landed ± $'+S.st.min_saving+'/t'],
-    ['Opportunity',S.oppS,'$',fmt(S.oppT)+' t · '+S.counts.opp+' plant·product','cheaper source had stock'],
-    ['Constrained',S.conS,'$',fmt(S.conT)+' t · '+S.counts.con+' plant·product','cheaper source was short'],
-    ['To review',S.revT,'t',S.counts.review+' plant·product',S.unkT?fmt(S.unkT)+' t without a landed cost':'no stock data in the Roll'],
+  const Kp=C?[['From best source',pct,'%','of '+fmt(S.evalT-S.unkT)+' t costed','lowest landed ± US$'+S.st.min_saving+'/STn'],
+    ['Opportunity',S.oppS,'$',fmt(S.oppT)+' t · '+S.counts.opp+' plant'+(S.counts.opp===1?'':'s'),'cheaper source had stock'],
+    ['Constrained',S.conS,'$',fmt(S.conT)+' t · '+S.counts.con+' plant'+(S.counts.con===1?'':'s'),'cheaper source was short'],
+    ['To review',S.revT,'t',S.counts.review+' plant'+(S.counts.review===1?'':'s'),S.unkT?fmt(S.unkT)+' t without a landed cost':'no stock data in the Roll'],
     ['Not located',S.unloc.t,'t',S.unloc.n+' plant(s)','add them in Locations']]
    :[['From closest source',pct,'%','of '+fmt(S.evalT)+' t internal','closest ± '+S.st.extra_mi+' mi'],
     ['Opportunity',S.oppT,'t',S.counts.opp+' plant·product','closer source had stock'],
     ['Constrained',S.conT,'t',S.counts.con+' plant·product','closer source was short'],
     ['To review',S.revT,'t',S.counts.review+' plant·product','no stock data in the Roll'],
     ['Not located',S.unloc.t,'t',S.unloc.n+' plant(s)','add them in Locations']];
-  const parts=p=>p?`FOB ${$2(p[0])}${p[1]?' + transfer '+$2(p[1]):''}${p[2]?' + handling '+$2(p[2]):''} + last mile ${$2(p[3])}`:'';
-  const rows=S.rows.map(r=>`<tr${C?' style="border-bottom:0"':''}><td><span class="nb ${r.status}">${r.n}</span></td>
-    <td><b>${esc(r.name)}</b><div class="w">${esc(r.code)} · ${esc(r.fam)}${r.city?' · '+esc(r.city):''}</div>${C?'':`<div class="w">${esc(r.why)}</div>`}</td>
+  const rows=S.rows.map(r=>C?`<tr><td><span class="nb ${r.status}">${r.n}</span></td>
+    <td><b>${esc(r.name)}</b><div class="w">${esc(r.code)} · ${esc(r.fam)}${r.city?' · '+esc(r.city):''} · ${W[r.status].toLowerCase()}${r.manual?' (set in meeting)':''}${r.c&&r.c.est?' · last mile est.':''}${r.status==='review'&&r.why?' — '+esc(r.why):''}</div></td>
     <td class="r">${fmt(r.t)}</td>
-    ${C?`<td class="r"><b>${esc(r.from)}</b> ${$2(r.c&&r.c.s)}<br><span class="cl" title="${esc(parts(r.c&&r.c.bb))}"><b>${esc(r.to)}</b> ${$2(r.c&&r.c.b)}</span></td>
-    <td class="r">${r.c&&r.c.sv!=null?`<b>${$2(r.c.sv)}</b><div class="w">${$0(r.c.svT)}</div>`:'—'}${r.c&&r.c.est?'<div class="w">last mile est.</div>':''}</td>`
-      :`<td class="r"><b>${esc(r.from)}</b> ${r.fromMi}<br><span class="cl"><b>${esc(r.to)}</b> ${r.toMi}</span></td>
-    <td class="r"><b>+${r.extra}</b>${r.est?'<div class="w">est.</div>':''}</td>`}
-    <td><span class="chip ${r.status}"><span aria-hidden="true">${M[r.status]}</span>${W[r.status]}</span>${r.manual?'<div class="w">set in meeting</div>':''}</td></tr>${C?`<tr><td></td><td colspan="5" class="why">${esc(r.why)}</td></tr>`:''}`).join('');
+    <td class="r"><b>${esc(r.fromLab)}</b> ${$2(r.c&&r.c.s)}</td>
+    <td class="r"><b class="cl">${esc(r.toLab)}</b> ${$2(r.c&&r.c.b)}</td>
+    <td class="r">${r.c&&r.c.sv!=null?`<b>${$2(r.c.sv)}</b>`:'—'}</td>
+    <td class="r">${r.c&&r.c.svT!=null?`<b>${$0(r.c.svT)}</b>`:'—'}</td></tr>`
+   :`<tr><td><span class="nb ${r.status}">${r.n}</span></td>
+    <td><b>${esc(r.name)}</b><div class="w">${esc(r.code)} · ${esc(r.fam)}${r.city?' · '+esc(r.city):''}</div><div class="w">${esc(r.why)}</div></td>
+    <td class="r">${fmt(r.t)}</td>
+    <td class="r"><b>${esc(r.from)}</b> ${r.fromMi}<br><span class="cl"><b>${esc(r.to)}</b> ${r.toMi}</span></td>
+    <td class="r"><b>+${r.extra}</b>${r.est?'<div class="w">est.</div>':''}</td>
+    <td><span class="chip ${r.status}"><span aria-hidden="true">${M[r.status]}</span>${W[r.status]}</span>${r.manual?'<div class="w">set in meeting</div>':''}</td></tr>`).join('');
   const notes=[S.more>0?`${S.more} more flagged row(s) not shown — see Configuration › Locations in the Roll`:'',
     S.unknown.length?'Origins without a location, not evaluated: '+esc(S.unknown.join(', ')):'',S.dataNote?esc(S.dataNote):''].filter(Boolean).join(' · ');
   return `<div class="scroll"><div class="sheet">
     ${head('Network · Sourcing','Network sourcing check','Page '+pageNo+' · Network sourcing')}
     <div class="lead one"><div>${chip(st)}<h2>${esc(headline)}</h2></div></div>
     <div class="kpis">${Kp.map(k=>`<div class="kpi"><div class="eyebrow">${k[0]}</div><div class="v">${k[1]==null?'—':(k[2]==='%'?k[1]:(k[2]==='$'?'$'+fmt(k[1]):fmt(k[1])))}<small>${k[2]==='$'?'':k[2]}</small></div><div class="s">${esc(k[3])}<br>${esc(k[4])}</div></div>`).join('')}</div>
-    <section class="sec" style="flex:1;min-height:0"><div class="sh"><h3>Internal plants served from a ${C?'dearer':'farther'} source</h3><span>Shipments ${esc(S.from)} → ${esc(S.to)} · ${C?'landed $/t':'road miles'}</span></div>
-      ${S.rows.length?`<div class="srcg"><div class="srcm">${S.map}</div><div><table class="srct${C?' cost':''}"><thead><tr><th></th><th>Plant</th><th class="r">Tons</th>${C?'<th class="r">Landed $/t · from · best</th><th class="r">Saving $/t · $</th>':'<th class="r">From · closest</th><th class="r">Extra</th>'}<th>Status</th></tr></thead><tbody>${rows}</tbody></table>
-        <div class="legend" style="margin-top:8px"><span><i style="background:var(--warn)"></i>served from · opportunity</span><span><i style="background:var(--ink2)"></i>served from · constrained</span><span><i style="background:var(--ilx)"></i>${C?'cheapest landed':'closest source'} (dashed)</span></div>
+    <section class="sec" style="flex:1;min-height:0"><div class="sh"><h3>Internal plants served from a ${C?'dearer':'farther'} source</h3><span>Shipments ${esc(S.from)} → ${esc(S.to)} · ${C?'landed US$/STn, one line per plant':'road miles'}</span></div>
+      ${S.rows.length?`<div class="srcg"><div class="srcm">${S.map}</div><div><table class="srct${C?' cost':''}"><thead><tr><th></th><th>Plant</th><th class="r">Tons</th>${C?'<th class="r">Current source US$/STn</th><th class="r">Best option US$/STn</th><th class="r">Saving US$/STn</th><th class="r">Total savings</th>':'<th class="r">From · closest</th><th class="r">Extra</th><th>Status</th>'}</tr></thead><tbody>${rows}</tbody></table>
+        <div class="legend" style="margin-top:8px"><span><i style="background:var(--warn)"></i>served from · opportunity</span><span><i style="background:var(--ink2)"></i>served from · constrained</span><span><i style="background:var(--ilx)"></i>${C?'best option':'closest source'} (dashed)</span>${C?'<span>row colour = opportunity · constrained · review</span>':''}</div>
         ${notes?`<p class="keys" style="margin-top:6px">${notes}</p>`:''}</div></div>`:`<p class="keys">Nothing to flag this week.${notes?' '+notes:''}</p>`}</section>
     ${C?`<p class="keys">Internal = customer class ${esc(S.st.classes)} in Demand Mapping. Flagged when a plant received at least <b>${fmt(S.st.min_t)} t</b> of a product family in the week from a source landing it at least <b>$${S.st.min_saving}/t</b> dearer than the cheapest source that shipped that family in the last ${S.st.lookback_days} days.
       Landed $/t = FOB at the source + transfer plant → terminal (base + FSC) + terminal handling + last mile (base + FSC + accessorials): FOB per product and handling per terminal from Configuration › Locations, lanes from ${esc(S.freight.file)}${S.freight.date_max?' to '+esc(S.freight.date_max):''} (rates ${S.freight.basis==='load'?'per load ÷ '+S.freight.load_t+' t':'per ton'}); est. = a lane never paid, estimated from that source's $/t per mile.
-      <b>Opportunity</b> = the cheaper source stayed above its silo minimum all week · <b>Constrained</b> = it went below · <b>Review</b> = the Roll has no stock readings for it, or no landed cost for the serving source.</p>`
+      One line per plant: its product families and origins folded together, US$/STn weighted by tons (BRS+MIA = two sources served it). <b>Opportunity</b> = the cheaper source stayed above its silo minimum all week · <b>Constrained</b> = it went below · <b>Review</b> = the Roll has no stock readings for it, or no landed cost for the serving source.</p>`
     :`<p class="keys">Internal = customer class ${esc(S.st.classes)} in Demand Mapping. Flagged when a plant received at least <b>${fmt(S.st.min_t)} t</b> of a product family in the week from a source more than <b>${S.st.extra_mi} mi</b> farther than the closest source that shipped that family in the last weeks.
       <b>Opportunity</b> = the closer source stayed above its silo minimum all week · <b>Constrained</b> = it went below · <b>Review</b> = the Roll has no stock readings for it. Miles are straight line × ${S.st.road_factor} unless a real road distance is set (est. = estimated). Load FOB costs (Configuration › Locations) and the freight lanes (Data Sources) to compare landed $/t instead.</p>`}
     ${foot()}</div></div>`;
