@@ -39773,6 +39773,8 @@ function _wrFlorida(asofStr, regions){
     const L=new Map(), addL=(a,b,v)=>L.set(a+'>'+b,(L.get(a+'>'+b)||0)+v);
     ty.forEach(r=>{ const ar='A:'+r.area, m='M:'+madeAt(r.seg), ch='C:'+r.ch, g='G:'+grp(r.seg); const o='O:'+r.o; addL('T',ar,r.t); addL(ar,m,r.t); addL(m,o,r.t); addL(o,g,r.t); addL(g,ch,r.t); });
     const links=[...L].filter(x=>x[1]>0).map(([k,v])=>{ const [s,t]=k.split('>'); return [s,t,R(v)]; });
+    const PM=new Map(); ty.forEach(r=>{ const k=[r.area,madeAt(r.seg),r.o,grp(r.seg),r.ch].join('\u001f'); PM.set(k,(PM.get(k)||0)+r.t); });
+    const paths=[...PM].map(([k,v])=>[...k.split('\u001f'),R(v)]).filter(p=>p[5]>0);
     // clinker made in the frame (kilns of the selected sub-regions), and last year
     const kil=new Set((DB.elements||[]).filter(e=>e.type==='kiln'&&areaOfFac(DB.facilities.find(x=>x.id===(e.assigned_facility_id||e.facility_id)))).map(e=>e.id));
     let clk=0, clkLY=0; (DB.real_production_daily||[]).forEach(r=>{ if(!kil.has(r.element_id)) return; const d=String(r.date||'').slice(0,10), v=num(r.volume_t); if(d>=f.a&&d<=f.b) clk+=v; if(d>=f.la&&d<=f.lb) clkLY+=v; });
@@ -39786,7 +39788,7 @@ function _wrFlorida(asofStr, regions){
     Object.values(cty).forEach(c=>{ c.t=R(c.t); Object.keys(c.g).forEach(g=>c.g[g]=R(c.g[g])); });
     const gT={}; G.forEach(g=>gT[g.k]=R(S_(ty,r=>grp(r.seg)===g.k)));
     return {k:f.k,lab:f.lab,long:f.long,tot:R(tot),totLY:R(totLY),byArea:Object.fromEntries(Object.entries(byArea).map(([a,v])=>[a,R(v)])),intl:R(intl),imp:R(imp),slg:R(slg),fc:R(fct),
-      clk:R(clk),clkLY:R(clkLY),links,gT,cty,ns:nsG,ctT:R(ctT),unk:R(unk),out:Object.entries(out).map(([s,v])=>[s,R(v)]).sort((a,b)=>b[1]-a[1]),
+      clk:R(clk),clkLY:R(clkLY),links,paths,gT,cty,ns:nsG,ctT:R(ctT),unk:R(unk),out:Object.entries(out).map(([s,v])=>[s,R(v)]).sort((a,b)=>b[1]-a[1]),
       cfrom:cm.date_min&&cm.date_min>f.a?cm.date_min:'', cto:cm.date_max&&cm.date_max<f.b?cm.date_max:''};
   });
   // the map: counties, the North / South line, the coast, the sources
@@ -40072,6 +40074,7 @@ svg text{font-family:var(--sans)}
 .smh{display:flex;justify-content:space-between;align-items:baseline;gap:6px;font-size:10.5px;border-bottom:1px solid var(--line)}.smh b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .nsbar{display:flex;height:6px}.nsl2{font:600 8.5px/1.4 var(--mono);color:var(--ink2)}
 .skn{font:650 9.5px var(--sans);fill:var(--ink)}.skv{font:500 9px var(--sans);fill:var(--ink2)}.flsk svg{display:block}
+.flsk .nd,.flsk .lk{cursor:pointer}.flsk svg.hl .lk:not(.on){stroke-opacity:.06}.flsk svg.hl .lk.on{stroke-opacity:.5}.flsk svg.hl .nd:not(.on){opacity:.3}
 </style>
 
 <div class="outer" id="root"></div>
@@ -40305,7 +40308,7 @@ function srcPage(S,pageNo){
 
 // Florida overview: KPIs, the flow sub-region → made at → shipped from → product → customer, and shipments by
 // ship-to county. The frame buttons redraw this page only.
-let FLF='r12';
+let FLF='r12', FLPATHS=[];   // the frame shown, and its flows as node chains (for the click-to-follow)
 const kt=v=>v>=1e6?(v/1e6).toFixed(2)+'<small>Mt</small>':v>=1e4?fmt(v/1e3)+'<small>kt</small>':fmt(v)+'<small>t</small>';
 const ktx=v=>kt(v).replace(/<\/?small>/g,' ').replace(/ +$/,'').replace(/ (\w+)$/,' $1');
 const pc=(a,b)=>b>0?Math.round(a/b*100):0;
@@ -40321,19 +40324,27 @@ function flSankey(F,FL,W,H){
   const L=F.links.map(([s,t,v])=>({s,t,v})).filter(l=>nm[l.s]&&nm[l.t]);
   const val={}; ord.forEach(k=>{ const i=L.filter(l=>l.t===k).reduce((a,l)=>a+l.v,0), o=L.filter(l=>l.s===k).reduce((a,l)=>a+l.v,0); val[k]=Math.max(i,o); });
   const nodes=ord.filter(k=>val[k]>0), cols=[0,1,2,3,4,5].map(c=>nodes.filter(k=>lvl[k]===c));
-  const LW=104, pad=7, nw=5, x=c=>2+c*(W-LW-nw-2)/5;
-  const k=Math.min(...cols.filter(c=>c.length).map(c=>(H-8-pad*(c.length-1))/c.reduce((a,n)=>a+val[n],0)));
-  const pos={}; cols.forEach((c,ci)=>{ let y=4; c.forEach(n=>{ const h=Math.max(1,val[n]*k); pos[n]={x0:x(ci),y0:y,y1:y+h,so:0,ti:0}; y+=h+pad; }); });
-  const oi=k=>ord.indexOf(k);
+  const LW=130, pad=7, nw=5, x=c=>2+c*(W-LW-nw-2)/5;
+  FLPATHS=(F.paths||[]).map(p=>['T','A:'+p[0],'M:'+p[1],'O:'+p[2],'G:'+p[3],'C:'+p[4]]);
+  const oi=k=>ord.indexOf(k), inOf=n=>L.filter(l=>l.t===n).sort((a,b)=>oi(a.s)-oi(b.s));
+  // the last column lists what reached each customer type, so its nodes need room for the list; the scale shrinks until it fits
+  const labH=n=>lvl[n]===5?24+inOf(n).length*10:0;
+  let k=Math.min(...cols.filter(c=>c.length).map(c=>(H-8-pad*(c.length-1))/c.reduce((a,n)=>a+val[n],0))), pos;
+  for(let it=0;it<60;it++){ pos={}; let over=false;
+    cols.forEach((c,ci)=>{ let y=4; c.forEach(n=>{ const h=Math.max(1,val[n]*k); pos[n]={x0:x(ci),y0:y,y1:y+h,so:0,ti:0}; y+=Math.max(h,labH(n))+pad; }); if(y-pad>H-4) over=true; });
+    if(!over) break; k*=0.97; }
   let s=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(FL.title)} cement flow: sub-region, where it was made, facility that shipped, product, customer type">`;
   [...L].sort((a,b)=>oi(a.s)-oi(b.s)||oi(a.t)-oi(b.t)).forEach(l=>{ l.y0=pos[l.s].y0+pos[l.s].so+l.v*k/2; pos[l.s].so+=l.v*k; });
   [...L].sort((a,b)=>oi(a.t)-oi(b.t)||oi(a.s)-oi(b.s)).forEach(l=>{ l.y1=pos[l.t].y0+pos[l.t].ti+l.v*k/2; pos[l.t].ti+=l.v*k; });
   L.forEach(l=>{ const x0=pos[l.s].x0+nw, x1=pos[l.t].x0, xm=(x0+x1)/2;
-    s+=`<path d="M${x0} ${l.y0.toFixed(1)}C${xm} ${l.y0.toFixed(1)} ${xm} ${l.y1.toFixed(1)} ${x1} ${l.y1.toFixed(1)}" fill="none" stroke="${lvl[l.s]===1||lvl[l.s]===3?col[l.t]:col[l.s]}" stroke-opacity="${lvl[l.s]>=2?.24:.17}" stroke-width="${Math.max(1,l.v*k).toFixed(1)}"><title>${esc(nm[l.s])} → ${esc(nm[l.t])}: ${ktx(l.v)}</title></path>`; });
-  nodes.forEach(n=>{ const p=pos[n], h=p.y1-p.y0, big=h>18, tx=p.x0+nw+4, ty=(p.y0+p.y1)/2, sh=big&&lvl[n]!==0&&lvl[n]!==4?' · '+pc(val[n],F.tot)+'%':'';
-    s+=`<rect x="${p.x0}" y="${p.y0.toFixed(1)}" width="${nw}" height="${h.toFixed(1)}" fill="${col[n]}"/>`;
-    s+=big?`<text x="${tx}" y="${ty-1}" class="skn">${esc(nm[n])}</text><text x="${tx}" y="${ty+10}" class="skv">${ktx(val[n])}${sh}</text>`
-      :`<text x="${tx}" y="${ty+3.5}" class="skn">${esc(nm[n])} <tspan class="skv">${ktx(val[n])}${sh}</tspan></text>`; });
+    s+=`<path class="lk" data-s="${esc(l.s)}" data-t="${esc(l.t)}" d="M${x0} ${l.y0.toFixed(1)}C${xm} ${l.y0.toFixed(1)} ${xm} ${l.y1.toFixed(1)} ${x1} ${l.y1.toFixed(1)}" fill="none" stroke="${lvl[l.s]===1||lvl[l.s]===3?col[l.t]:col[l.s]}" stroke-opacity="${lvl[l.s]>=2?.24:.17}" stroke-width="${Math.max(1,l.v*k).toFixed(1)}"><title>${esc(nm[l.s])} → ${esc(nm[l.t])}: ${ktx(l.v)}</title></path>`; });
+  nodes.forEach(n=>{ const p=pos[n], h=p.y1-p.y0, big=h>18, tx=p.x0+nw+4, ty=(p.y0+p.y1)/2, sh=(big||lvl[n]===5)&&lvl[n]!==0&&lvl[n]!==4?' · '+pc(val[n],F.tot)+'%':'';
+    s+=`<g class="nd" data-n="${esc(n)}"><rect x="${p.x0}" y="${p.y0.toFixed(1)}" width="${nw}" height="${h.toFixed(1)}" fill="${col[n]}"/>`;
+    if(lvl[n]===5) s+=`<text x="${tx}" y="${p.y0+8}" class="skn">${esc(nm[n])}</text><text x="${tx}" y="${p.y0+18}" class="skv">${ktx(val[n])}${sh}</text>`
+      +inOf(n).map((l,i)=>`<rect x="${tx}" y="${p.y0+23+i*10}" width="6" height="6" fill="${col[l.s]}"/><text x="${tx+9}" y="${p.y0+29+i*10}" class="skv">${esc(nm[l.s])} ${ktx(l.v)}</text>`).join('');
+    else s+=big?`<text x="${tx}" y="${ty-1}" class="skn">${esc(nm[n])}</text><text x="${tx}" y="${ty+10}" class="skv">${ktx(val[n])}${sh}</text>`
+      :`<text x="${tx}" y="${ty+3.5}" class="skn">${esc(nm[n])} <tspan class="skv">${ktx(val[n])}${sh}</tspan></text>`;
+    s+='</g>'; });
   return s+'</svg>';
 }
 // label: the frame's tonnes, written large in the Gulf west of Tampa (x = lon·cos 28°·100, y = −lat·100: −7334, −2722 ≈ 83.1°W 27.2°N)
@@ -40377,7 +40388,7 @@ function flPage(FL,pageNo){
       <div class="tf" role="group" aria-label="Time frame">${FL.frames.map(f=>`<button type="button" data-flf="${f.k}" aria-pressed="${f.k===F.k}">${esc(f.lab)}</button>`).join('')}</div></div>
       <div class="r">AVILA Network weekly report<br>Page ${pageNo} · ${esc(FL.title)} overview<br><b>${esc(F.long)}</b></div></div>
     <div class="kpis">${Kp.map(k=>`<div class="kpi"><div class="eyebrow">${k[0]}</div><div class="v">${k[1]}</div><div class="s">${k[2]}</div></div>`).join('')}</div>
-    <div class="flsh"><span class="eyebrow">Sub-region · made at · shipped from · product · customer</span><span class="hint">${esc(F.long)}</span></div>
+    <div class="flsh"><span class="eyebrow">Sub-region · made at · shipped from · product · customer</span><span class="hint">${esc(F.long)} · click a bar or a band to follow its flow</span></div>
     <div class="flsk">${flSankey(F,FL,736,222)}</div>
     <div class="flm"><div><div class="flsh"><span class="eyebrow">Main cement by county</span><span class="hint">darker = more tonnes</span></div>${bigMap}
       <div class="lg">${G.map(g=>`<span><i style="background:${g.col}"></i>${esc(g.name)}</span>`).join('')}<span><i class="sq"></i>plant</span><span><i class="ci"></i>terminal</span><span><i class="da"></i>north / south</span></div></div>
@@ -40428,6 +40439,17 @@ if('IntersectionObserver' in window){ const links=[...root.querySelectorAll('.ju
   const io=new IntersectionObserver(es=>{ es.forEach(e=>seen.set(e.target.id,e.intersectionRatio));
     let best=null, r=0; seen.forEach((v,k)=>{ if(v>r){ r=v; best=k; } }); if(best) links.forEach(a=>a.classList.toggle('cur',a.getAttribute('href')==='#'+best)); },{threshold:[0,.25,.5,.75,1]});
   pages.forEach(pg=>io.observe(pg.el)); }
+// a click on a bar or a band of the overview's flow lights up every flow that passes through it, end to end; a second click clears it
+document.addEventListener('click',ev=>{ const svg=ev.target.closest('.flsk svg'); if(!svg) return;
+  const nd=ev.target.closest('.nd'), lk=ev.target.closest('.lk');
+  const key=nd?'n:'+nd.dataset.n:lk?'l:'+lk.dataset.s+'>'+lk.dataset.t:'';
+  svg.querySelectorAll('.on').forEach(e=>e.classList.remove('on'));
+  if(!key||svg.dataset.hl===key){ svg.classList.remove('hl'); delete svg.dataset.hl; return; }
+  const hit=nd?p=>p.includes(nd.dataset.n):p=>{ const i=p.indexOf(lk.dataset.s); return i>=0&&p[i+1]===lk.dataset.t; };
+  const pairs=new Set(), nn=new Set(); FLPATHS.filter(hit).forEach(p=>{ for(let i=0;i<p.length-1;i++) pairs.add(p[i]+'>'+p[i+1]); p.forEach(n=>nn.add(n)); });
+  svg.querySelectorAll('.lk').forEach(l=>l.classList.toggle('on',pairs.has(l.dataset.s+'>'+l.dataset.t)));
+  svg.querySelectorAll('.nd').forEach(g=>g.classList.toggle('on',nn.has(g.dataset.n)));
+  svg.classList.add('hl'); svg.dataset.hl=key; });
 // the overview's time frame buttons redraw that page
 document.addEventListener('click',ev=>{ const b=ev.target.closest('[data-flf]'); if(!b) return; FLF=b.getAttribute('data-flf');
   const i=pages.findIndex(p=>p.fl); if(i>=0){ render(pages[i],i); const n=pages[i].el.querySelector('[data-flf="'+FLF+'"]'); if(n) n.focus(); } });
