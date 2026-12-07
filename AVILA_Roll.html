@@ -14940,7 +14940,7 @@ function renderVesselTable(){
         const legRate=leg.unload_rate_tph||0;
         const legBerthRate=parseFloat(legBerth?.props?.max_unload_rate_tph)||0;
         const effRate=legRate>0?Math.min(legRate,legBerthRate||legRate):legBerthRate;
-        const legDays=effRate>0?Math.ceil((leg.quantity_t||0)/(effRate*24)):1;
+        const legDays=effRate>0?Math.ceil((leg.quantity_t||0)/(effRate*24)+0.5):1; // arrival day = half-rate day
         // Legs can advance independently only once parent is past In Transit
         const parentPastInTransit=TRANSPORT_STATUSES.findIndex(s=>s.id===(v.status||'Planned'))>
                                    TRANSPORT_STATUSES.findIndex(s=>s.id==='In Transit');
@@ -18280,24 +18280,28 @@ function _planRailShipments(rBase){
 // and earlier.) The simulator's berth-yield swap is not modelled (one product per berth).
 function _projectShipSilo(vessels, startInv, siloMax, outflow, horizon, projInv, intake){
   const vs=vessels.slice().sort((a,b)=>a.arr-b.arr);
-  let vi=0, cur=null, rem=0, inv=startInv;
+  let vi=0, cur=null, rem=0, inv=startInv, firstDay=false;
   for(let d=1;d<=horizon;d++){
     projInv[d]=inv;
     if(!cur||rem<=0){
-      if(vi<vs.length&&vs[vi].arr<=d){cur=vs[vi++];rem=cur.qty;} else cur=null;
+      if(vi<vs.length&&vs[vi].arr<=d){cur=vs[vi++];rem=cur.qty;firstDay=true;} else cur=null;
     }
     let take=0;
     if(cur&&rem>0){
+      // First day at the berth (arrival / same-day handoff) discharges at 50% of the
+      // daily rate — mirrors the engine's first-day rule.
+      const dayCap=cur.perDay*(firstDay?0.5:1);
       if(cur.fills===false){
         // Berth blocker — another product's vessel (or another leg) holds the berth and
         // discharges into ITS silo at its own rate; nothing lands here, and our vessels
         // queue behind it at anchorage (FIFO).
-        rem-=Math.min(cur.perDay,rem);
+        rem-=Math.min(dayCap,rem);
       }else{
-        const fullDaily=Math.min(cur.perDay, rem), space=Math.max(0,siloMax-inv+outflow[d]);
+        const fullDaily=Math.min(dayCap, rem), space=Math.max(0,siloMax-inv+outflow[d]);
         take=space>=fullDaily?fullDaily:(fullDaily>siloMax?space:0);
         rem-=take;
       }
+      firstDay=false;
     }
     intake[d]=take;
     inv=Math.max(0,Math.min(siloMax,inv+take-outflow[d]));
@@ -18327,9 +18331,12 @@ function _propVesselsFromToday(vs,todayD){
   const out=[];
   vs.forEach(v=>{
     if(v.arr>=todayD){out.push(v);return;}
-    const ud=v.perDay>0?Math.ceil(v.qty/v.perDay):0;
+    // Discharge starts ON the arrival day at half rate (first-day rule), full rate after:
+    // after n elapsed days the vessel has discharged (n − 0.5) × perDay.
+    const ud=v.perDay>0?Math.ceil(v.qty/v.perDay+0.5):0;
     if(v.arr+ud>todayD){
-      const rem=Math.max(0,v.qty-(todayD-v.arr)*v.perDay);
+      const dUsed=Math.max(0,todayD-v.arr);
+      const rem=Math.max(0,v.qty-(dUsed>0?(dUsed-0.5)*v.perDay:0));
       if(rem>0) out.push({...v,arr:todayD,qty:rem});
     }
   });
@@ -18412,10 +18419,10 @@ function _writeProposedVesselCalls(r){
       const primaryBerth=primary.berth;
       const primaryQty=primary.qty;
       const berthRate=parseFloat(primaryBerth.props.max_unload_rate_tph)||0;
-      const unloadDays=berthRate>0?Math.ceil(primaryQty/(berthRate*24)):3;
+      const unloadDays=berthRate>0?Math.ceil(primaryQty/(berthRate*24)+0.5):3; // +0.5: arrival day is a half-rate day
       // Each leg discharges at ITS OWN berth's rate; the legs called before the primary
       // one delay it, so the first port must be hit that many days earlier.
-      const legDays=ab=>{const lr=parseFloat(ab.berth.props.max_unload_rate_tph)||0;return lr>0?Math.ceil(ab.qty/(lr*24)):3;};
+      const legDays=ab=>{const lr=parseFloat(ab.berth.props.max_unload_rate_tph)||0;return lr>0?Math.ceil(ab.qty/(lr*24)+0.5):3;};
       const primaryIdx=allocBerths.indexOf(primary);
       const primaryOffset=allocBerths.slice(0,primaryIdx).reduce((s,ab)=>s+legDays(ab),0);
 
@@ -18553,7 +18560,7 @@ function _writeProposedVesselCalls(r){
     // Individual berth mode (no allocation config or single berth)
     downBerths.forEach(berth=>{
       const berthRate=parseFloat(berth.props.max_unload_rate_tph)||0;
-      const unloadDays=berthRate>0?Math.ceil(typicalVol/(berthRate*24)):3;
+      const unloadDays=berthRate>0?Math.ceil(typicalVol/(berthRate*24)+0.5):3; // +0.5: arrival day is a half-rate day
 
       // Target silo for this product
       const downSilos=(dn[berth.id]||[]).map(id=>elMap[id]).filter(e=>e&&e.type==='bulk_silo');
@@ -18603,7 +18610,7 @@ function _writeProposedVesselCalls(r){
         const arrDay=dateToDayOffset(v.arrival_date,S.simCfg.start_date)+1;
         if(arrDay<1) return;
         const rate=parseFloat(v.unload_rate_tph)||berthRate;
-        const ud=rate>0?Math.ceil((v.quantity_t||0)/(rate*24)):unloadDays;
+        const ud=rate>0?Math.ceil((v.quantity_t||0)/(rate*24)+0.5):unloadDays;
         lockedVs.push({arr:arrDay, qty:v.quantity_t||0, perDay:rate>0?rate*24:(v.quantity_t||0)/ud});
       });
 
@@ -18882,6 +18889,7 @@ function simulate(elements, connections, horizon, includeProposed=false){
       state[el.id].berthQueue={};    // {productId: tonnes} — stock waiting to unload (rail: the LOCAL YARD)
       state[el.id].vesselPending=[]; // [{productId, quantity_t, name, rateTPH}] — vessels waiting for berth
       state[el.id].currentVessel=null;
+      state[el.id].dockedDay=0;      // sim day the current vessel took the berth; ===today → first-day 50% discharge
       r.berthArrivalHistory[el.id]=[];
       r.berthUnloadHistory[el.id]=[];
       r.berthVesselHistory[el.id]=[];
@@ -20741,8 +20749,11 @@ function simulate(elements, connections, horizon, includeProposed=false){
     // ── STEP 6b: BERTH ARRIVALS & UNLOADING ──────────────
     // Order of operations matters:
     // 1. If a ship berth queue is empty, load the NEXT pending vessel that already arrived
-    //    in a previous day (not today's). This starts unloading the day AFTER arrival.
-    // 2. Add today's vessel arrivals to vesselPending (will unload from tomorrow).
+    //    in a previous day (not today's) — it gets a FULL discharge day.
+    // 2. Add today's vessel arrivals to vesselPending; if the berth is FREE the vessel
+    //    docks the SAME day and discharges HALF a day's rate (the arrival day counts as
+    //    a discharge day). Same rule on a mid-day handoff: when the docked vessel
+    //    finishes or is forced out, the next waiting vessel docks that same day at 50%.
     // 3. Rail transit arrivals go straight to berthQueue (same-day processing).
     // 4. Unload from berthQueue at rate limit → downstream silo.
 
@@ -20793,6 +20804,25 @@ function simulate(elements, connections, horizon, includeProposed=false){
     //  i.e. its transit ended today — shows AT THE RAIL YARD today, on the same day as the
     //  Transfer/Arrival row. See the note by the snapshot.)
 
+    // Shared docking helper: promote the first pending vessel NOT held by an active
+    // 'anchorage' campaign to the berth. sameDay=true marks the vessel as having docked
+    // TODAY (bs.dockedDay=day) — its first day discharges at 50% of the daily rate (see
+    // the unload loop below). sameDay=false is the overnight promotion: full day.
+    const _promoteNextVessel=(bs,sameDay)=>{
+      const idx=(bs.vesselPending||[]).findIndex(p=>{
+        const act=p.vesselCallId?_vesselCampaignAction(p.vesselCallId,day):null;
+        return act!=='anchorage';
+      });
+      if(idx<0) return false;
+      const next=bs.vesselPending.splice(idx,1)[0];
+      bs.currentVessel=next.name;
+      bs.currentVesselRate=next.rateTPH;
+      bs.currentVesselCallId=next.vesselCallId||null;
+      bs.berthQueue[next.productId]=(bs.berthQueue[next.productId]||0)+next.quantity_t;
+      bs.dockedDay=sameDay?day:0;
+      return true;
+    };
+
     // Step A: Promote yesterday's pending vessels to berthQueue (they arrived before today).
     // A vessel under an active 'anchorage' campaign stays in vesselPending — reported as
     // anchorage — even if the berth is otherwise free. Holistic across any number of vessels:
@@ -20803,24 +20833,15 @@ function simulate(elements, connections, horizon, includeProposed=false){
       const bs=state[berth.id];
       const queued=Object.values(bs.berthQueue||{}).reduce((a,b)=>a+b,0);
       if(queued<=0&&(bs.vesselPending||[]).length>0){
-        const idx=bs.vesselPending.findIndex(p=>{
-          const act=p.vesselCallId?_vesselCampaignAction(p.vesselCallId,day):null;
-          return act!=='anchorage';
-        });
-        if(idx>=0){
-          const next=bs.vesselPending.splice(idx,1)[0];
-          bs.currentVessel=next.name;
-          bs.currentVesselRate=next.rateTPH;
-          bs.currentVesselCallId=next.vesselCallId||null;
-          bs.berthQueue[next.productId]=(bs.berthQueue[next.productId]||0)+next.quantity_t;
-        }
+        _promoteNextVessel(bs,false); // berth free since yesterday → full discharge day
         // Note: arrival history was already marked in Step B on the actual arrival day — don't re-mark here
       }
       const nowQueued=Object.values(bs.berthQueue||{}).reduce((a,b)=>a+b,0);
       if(nowQueued<=0){ bs.currentVessel=null; bs.currentVesselCallId=null; }
     });
 
-    // Step B: Add today's vessel arrivals to vesselPending — they start unloading tomorrow
+    // Step B: Add today's vessel arrivals to vesselPending. If the berth is free they dock
+    // the SAME day (Step B2 below) and discharge half a day's rate; otherwise they wait.
     (vesselArrivalsByDay[day]||[]).forEach(arr=>{
       const bs=state[arr.berthId]; if(!bs) return;
       bs.vesselPending.push({productId:arr.productId, quantity_t:arr.quantity_t, rateTPH:arr.rateTPH, name:arr.name, vesselCallId:arr.vesselCallId});
@@ -20833,6 +20854,15 @@ function simulate(elements, connections, horizon, includeProposed=false){
         if(!bs2._vesselArrivalBySilo) bs2._vesselArrivalBySilo={};
         bs2._vesselArrivalBySilo[arrivalSilo.id]=(bs2._vesselArrivalBySilo[arrivalSilo.id]||0)+arr.quantity_t;
       }
+    });
+
+    // Step B2: SAME-DAY DOCKING — a vessel that arrives to a FREE ship berth docks
+    // immediately and discharges HALF a day's rate today: the arrival day counts as a
+    // discharge day (dockedDay=day → the unload loop halves the daily cap).
+    elements.filter(e=>e.type==='berth'&&(e.props.berth_type||'Ship Berth')==='Ship Berth').forEach(berth=>{
+      const bs=state[berth.id];
+      const queued=Object.values(bs.berthQueue||{}).reduce((a,b)=>a+b,0);
+      if(queued<=0&&(bs.vesselPending||[]).length>0) _promoteNextVessel(bs,true);
     });
 
     // Rail in-transit: pre-built movements that DEPART today (locked schedules / other
@@ -20999,10 +21029,16 @@ function simulate(elements, connections, horizon, includeProposed=false){
             bs.vesselPending.unshift({productId:curProd, quantity_t:bs.berthQueue[curProd], rateTPH:bs.currentVesselRate, name:bs.currentVessel, vesselCallId:bs.currentVesselCallId});
             bs.berthQueue={};
           }
-          bs.currentVessel=null; bs.currentVesselRate=0; bs.currentVesselCallId=null;
+          bs.currentVessel=null; bs.currentVesselRate=0; bs.currentVesselCallId=null; bs.dockedDay=0;
           bs.status='anchorage';
-          r.berthUnloadHistory[berth.id].push(0);
-          return;
+          // The berth frees up mid-day: the first waiting vessel not itself held by an
+          // anchorage campaign docks NOW and discharges half a day (the vacated vessel
+          // was just unshifted but its own campaign makes the promoter skip it).
+          if(!_promoteNextVessel(bs,true)){
+            r.berthUnloadHistory[berth.id].push(0);
+            return;
+          }
+          // fall through — the newcomer unloads below at the first-day 50% rate
         }
         if(_act==='unloading') _forcedUnload=true;
       }
@@ -21020,22 +21056,23 @@ function simulate(elements, connections, horizon, includeProposed=false){
           if(!s) s=ds[0];
           return s||null;
         };
-        const _canFullDay=(productId,qty,rateTPH)=>{
+        const _canFullDay=(productId,qty,rateTPH,frac)=>{
           const sil=_pickSilo(productId); if(!sil) return false;
           const berthTPH=parseFloat(berth.props.max_unload_rate_tph)||99999;
           const vTPH=rateTPH>0?parseFloat(rateTPH):Infinity;
-          const cap=Math.min(berthTPH,vTPH)*24*(parseFloat(berth.props.simultaneous_points)||1);
+          const cap=Math.min(berthTPH,vTPH)*24*(parseFloat(berth.props.simultaneous_points)||1)*(frac||1);
           const fullDaily=Math.min(cap,qty);
           const inv=state[sil.id]?.inventory||0, max=state[sil.id]?.maxCap||Infinity;
           const space=Math.max(0,max-inv-(siloInflow[sil.id]||0)+(todayDemandPull[sil.id]||0));
           return space>=fullDaily || fullDaily>max;
         };
         const curProd=Object.keys(bs.berthQueue||{}).find(pid=>(bs.berthQueue[pid]||0)>0);
-        if(curProd && !_canFullDay(curProd,bs.berthQueue[curProd],bs.currentVesselRate) && (bs.vesselPending||[]).length){
+        if(curProd && !_canFullDay(curProd,bs.berthQueue[curProd],bs.currentVesselRate,bs.dockedDay===day?0.5:1) && (bs.vesselPending||[]).length){
           // A vessel held under an active 'anchorage' campaign is not an eligible swap-in —
-          // forcing it out defeats the whole point of the override.
+          // forcing it out defeats the whole point of the override. The swap-in docks TODAY,
+          // so it only needs room for (and only gets) HALF a day's discharge.
           const idx=bs.vesselPending.findIndex(p=>
-            (p.quantity_t||0)>0 && _canFullDay(p.productId,p.quantity_t,p.rateTPH) &&
+            (p.quantity_t||0)>0 && _canFullDay(p.productId,p.quantity_t,p.rateTPH,0.5) &&
             !(p.vesselCallId&&_vesselCampaignAction(p.vesselCallId,day)==='anchorage'));
           if(idx>=0){
             const demoted={productId:curProd, quantity_t:bs.berthQueue[curProd], rateTPH:bs.currentVesselRate, name:bs.currentVessel, vesselCallId:bs.currentVesselCallId, _bumped:true};
@@ -21044,20 +21081,32 @@ function simulate(elements, connections, horizon, includeProposed=false){
             bs.vesselPending.unshift(demoted);
             bs.berthQueue={}; bs.berthQueue[incoming.productId]=(incoming.quantity_t||0);
             bs.currentVessel=incoming.name; bs.currentVesselRate=incoming.rateTPH; bs.currentVesselCallId=incoming.vesselCallId||null;
+            bs.dockedDay=day; // takes the berth mid-day → first-day 50% rate
             logStop(berth.id,berth.name,day,'berth_yield',`${demoted.name||'vessel'} yielded berth (silo full) → ${incoming.name||'vessel'} berthed to unload`);
           }
         }
       }
 
-      const queued=Object.values(bs.berthQueue||{}).reduce((a,b)=>a+b,0);
-      if(queued<=0){
+      const _openQueued=Object.values(bs.berthQueue||{}).reduce((a,b)=>a+b,0);
+      if(_openQueued<=0){
         if(bs.status!=='maintenance') bs.status='idle';
         r.berthUnloadHistory[berth.id].push(0);
         return;
       }
 
-      // Daily unload capacity — based on berth type
       const berthType=berth.props.berth_type||'Ship Berth';
+      const isShipBerth=berthType==='Ship Berth';
+
+      // Ship berths hand the berth over MID-DAY: when the docked vessel finishes, the next
+      // waiting vessel docks the SAME day and discharges HALF a day's rate — the same
+      // first-day rule as an arrival-day docking. So the unload runs as a small loop:
+      // at most the finishing vessel's discharge, then the newcomer's half day.
+      let _unloadedToday=0,_ranToday=false,_guard=0;
+      while(_guard++<3){
+      const queued=Object.values(bs.berthQueue||{}).reduce((a,b)=>a+b,0);
+      if(queued<=0) break;
+
+      // Daily unload capacity — based on berth type
       let dailyCap;
       if(berthType==='Rail Receiving'){
         // RAIL: no rate limit. Planning assumption — whatever was received at the terminal
@@ -21080,6 +21129,9 @@ function simulate(elements, connections, horizon, includeProposed=false){
         const simPoints=parseFloat(berth.props.simultaneous_points)||1;
         dailyCap=effectiveTPH*24*simPoints;
       }
+      // FIRST (PARTIAL) DAY AT THE BERTH: a vessel that docked TODAY — on its arrival day,
+      // or taking over a berth freed today — discharges at 50% of the full daily rate.
+      if(isShipBerth&&bs.dockedDay===day) dailyCap*=0.5;
 
       // Find the downstream bulk_silo that accepts the vessel's product.
       // For ship berths with a specific vessel product, prefer the product-matched silo.
@@ -21099,7 +21151,7 @@ function simulate(elements, connections, horizon, includeProposed=false){
       if(!downSilo) downSilo=downSilos.find(s=>(state[s.id]?.inventory||0)<(state[s.id]?.maxCap||Infinity)*0.99);
       // Last resort: first downstream silo
       if(!downSilo) downSilo=downSilos[0];
-      if(!downSilo){ bs.status='blocked'; r.berthUnloadHistory[berth.id].push(0); return; }
+      if(!downSilo){ bs.status='blocked'; break; }
 
       const siloInv=state[downSilo.id]?.inventory||0;
       const siloMax=state[downSilo.id]?.maxCap||Infinity;
@@ -21107,17 +21159,18 @@ function simulate(elements, connections, horizon, includeProposed=false){
       const expectedDrainToday=todayDemandPull[downSilo.id]||0;
       const siloSpace=Math.max(0,siloMax-siloInv-alreadyInflowing+expectedDrainToday);
 
-      // Ship berths: ALL-OR-NOTHING daily discharge — unload a full day at the defined rate,
-      // or nothing. If a full day's discharge would push the silo over max, the vessel waits
-      // at anchorage (0 unloaded) until demand frees enough space, then returns and resumes
-      // at the rate (the remainder unloads once it fits). Rail/Truck keep partial top-off.
+      // Ship berths: ALL-OR-NOTHING daily discharge — unload a full day at the defined rate
+      // (half a day for a vessel that docked today), or nothing. If the day's discharge
+      // would push the silo over max, the vessel waits at anchorage (0 unloaded) until
+      // demand frees enough space, then returns and resumes at the rate (the remainder
+      // unloads once it fits). Rail/Truck keep partial top-off.
       // A forced-unloading campaign also gets partial top-off instead of all-or-nothing — it
       // gets priority (see the yield-exemption above) but never overflows the silo either.
-      const isShipBerth=berthType==='Ship Berth';
+      const _forcedNow=isShipBerth&&bs.currentVesselCallId&&_vesselCampaignAction(bs.currentVesselCallId,day)==='unloading';
       let canUnload;
-      if(isShipBerth&&!_forcedUnload){
+      if(isShipBerth&&!_forcedNow){
         const fullDaily=Math.min(dailyCap,queued);
-        if(siloSpace>=fullDaily)   canUnload=fullDaily;             // full day's discharge fits
+        if(siloSpace>=fullDaily)   canUnload=fullDaily;             // the day's discharge fits
         else if(fullDaily>siloMax) canUnload=Math.max(0,siloSpace); // anti-deadlock: a day's rate exceeds total silo capacity
         else                       canUnload=0;                     // not enough space → anchorage
       } else {
@@ -21130,8 +21183,7 @@ function simulate(elements, connections, horizon, includeProposed=false){
         } else {
           bs.status=siloSpace<=0?'blocked':'idle';
         }
-        r.berthUnloadHistory[berth.id].push(0);
-        return;
+        break;
       }
 
       // Deduct from berth queue proportionally by product, add to silo inflow + composition
@@ -21143,23 +21195,30 @@ function simulate(elements, connections, horizon, includeProposed=false){
         siloInflow[downSilo.id]=(siloInflow[downSilo.id]||0)+deduct;
         state[downSilo.id].composition[pid]=(state[downSilo.id].composition[pid]||0)+deduct;
       });
-      r.berthUnloadHistory[berth.id].push(Math.round(canUnload));
+      _unloadedToday+=canUnload; _ranToday=true;
       bs.status='running';
-      bs.runDays=(bs.runDays||0)+1;
       // Record daily unload amount against the specific silo (retroactively update today's slot)
       if(r.siloUnloadHistory[downSilo.id]!==undefined){
         const lastIdx=r.siloUnloadHistory[downSilo.id].length-1;
         if(lastIdx>=0) r.siloUnloadHistory[downSilo.id][lastIdx]=(r.siloUnloadHistory[downSilo.id][lastIdx]||0)+Math.round(canUnload);
       }
 
-      // If queue is now empty, vessel has finished unloading — clear vessel state.
-      // The next pending vessel (if any) will be promoted by Step A tomorrow.
+      // If queue is now empty, the vessel has finished unloading — clear vessel state and,
+      // for ship berths, hand the berth to the next waiting vessel THE SAME DAY: it docks
+      // now (dockedDay=day) and the loop runs once more for its half-day discharge.
       const afterQueued=Object.values(bs.berthQueue).reduce((a,b)=>a+b,0);
       if(afterQueued<0.1){
+        bs.berthQueue={};
         bs.currentVessel=null;
         bs.currentVesselRate=0;
         bs.currentVesselCallId=null;
+        bs.dockedDay=0;
+        if(isShipBerth&&(bs.vesselPending||[]).length&&_promoteNextVessel(bs,true)) continue;
       }
+      break;
+      }
+      if(_ranToday) bs.runDays=(bs.runDays||0)+1;
+      r.berthUnloadHistory[berth.id].push(Math.round(_unloadedToday));
     });
 
     // ── SPOTTING (rail berths): RAIL YARD → LOCAL YARD — runs AFTER unloading ───
@@ -26880,7 +26939,7 @@ const SIM_RULEBOOK={
       ]},
       {title:'Arrival & berth queue', rules:[
         {t:'One ship at a time per berth. Ships wait in arrival order (first come, first served).'},
-        {t:'Discharge starts the day after arrival at the earliest. When a ship finishes, the next one discharges the following day.'},
+        {t:'Discharge starts the day the ship arrives, if the berth is free: the arrival day counts as a discharge day at 50% of the daily rate. When a ship finishes or leaves the berth, the next waiting ship docks the same day and also starts at 50% that day; full rate from the next day on.'},
         {t:'A ship that is waiting with room in its silo may take the berth from a docked ship that cannot discharge (berth yield).'},
       ]},
       {title:'Discharge', rules:[
@@ -26895,7 +26954,7 @@ const SIM_RULEBOOK={
       ]},
     ],
     issues:[
-      'The auto-proposer uses its own simplified projection (starting stock, demand and discharge only — no real stock, production or rail), and lets a ship discharge on its arrival day, so proposals run about a day late against the simulation.',
+      'The auto-proposer uses its own simplified projection (starting stock, demand and discharge only — no real stock, production or rail). It models the arrival-day 50% discharge, but hands the berth over the next day rather than the same day, so proposals can run about half a day late against the simulation.',
       'A vessel call whose arrival date is before the simulation start date is dropped, even if it is still discharging.',
       'Berth maintenance does not stop discharge.',
       'A real unloading of 0 t is ignored, so the forecast discharge runs that day anyway.',
