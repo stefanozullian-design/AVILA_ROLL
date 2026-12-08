@@ -39405,7 +39405,7 @@ const FL_ZIPS='32003,019,30.093,-81.719;32004,109,30.240,-81.386;32006,019,30.10
 // than the closest one that ships the same product.
 //
 // Tables (saved with the scenario, seeded on first use):
-//   geo_sources        { abbr, code, name, lat, lon, active }   abbr = the shipment origin (ship-point source)
+//   geo_sources        { abbr, code, name, lat, lon, active, type, handling, products:[{product,pres}] }   abbr = the shipment origin (ship-point source); products = added by hand, able to supply
 //   geo_jobsites       { code, name, city, lat, lon, precision, active }   code = 4-digit SAP plant = internal Ship-To
 //   sourcing_families  { product, family }   product = demand-point product segment, e.g. BRS_IL(12)
 //   distance_overrides { abbr, code, miles } real road miles where the estimate is wrong
@@ -39418,7 +39418,40 @@ const _geoFmt=n=>(n==null||isNaN(n))?'—':Math.round(n).toLocaleString('en-US')
 const GEO_DEFAULTS={id:'default',road_factor:1.25,min_t:100,extra_mi:25,classes:'INT',lookback_days:28,min_saving:2,freight_basis:'auto',load_t:25,est_lanes:true};
 const GEO_K=Math.cos(28*Math.PI/180);
 const GEO_VIEW='-7365 -3085 335 650';          // Florida peninsula in the map's projected units
-const _geoUi={q:'',onlyShipped:true,limit:150};
+const _geoUi={q:'',onlyShipped:true,limit:150,open:{},fold:{}};
+// Locations sections that fold: closed unless opened (kept across redraws)
+function _geoFold(key,title,body,openByDefault){
+  const o=_geoUi.fold[key]!=null?_geoUi.fold[key]:!!openByDefault;
+  return `<details ${o?'open':''} ontoggle="_geoUi.fold['${key}']=this.open" style="margin-top:14px"><summary class="modal-sec-title" style="cursor:pointer;margin:0;list-style:none">${o?'▾':'▸'} ${title}</summary>${body}</details>`;
+}
+function geoToggleSrc(abbr){ _geoUi.open[abbr]=!_geoUi.open[abbr]; geoRender(); }
+// A product a source can supply though it has not shipped it (yet): counted as able to supply by the sourcing check
+function geoAddSrcProduct(abbr){
+  const s=DB.geo_sources.find(x=>x.abbr===abbr); if(!s) return;
+  const id=abbr.replace(/[^A-Za-z0-9]/g,'_'), P=String(document.getElementById('geo-np-'+id)?.value||'').trim().toUpperCase(), pres=document.getElementById('geo-npp-'+id)?.value||'BLK';
+  if(!P){ statMsg('Type the product (e.g. BRS_IL(12))'); return; }
+  s.products=s.products||[];
+  if(s.products.some(x=>x.product===P&&x.pres===pres)){ statMsg(P+' '+pres+' is already listed at '+abbr); return; }
+  s.products.push({product:P,pres});
+  _geoCostIx=null; _geoCatMemo=null; if(typeof autoSave==='function') autoSave();
+  statMsg(P+' '+pres+' added to '+abbr); geoRender();
+}
+function geoDelSrcProduct(abbr,P,pres){
+  const s=DB.geo_sources.find(x=>x.abbr===abbr); if(!s||!s.products) return;
+  s.products=s.products.filter(x=>!(x.product===P&&x.pres===pres));
+  _geoCostIx=null; _geoCatMemo=null; if(typeof autoSave==='function') autoSave(); geoRender();
+}
+// Family / FOB of a product edited under a source: the product's row in Product families, created when missing
+function geoSetFam(product,field,val){
+  geoEnsure();
+  let row=DB.sourcing_families.find(f=>f.product===product);
+  if(!row){ row={product,family:geoAutoFamily(product)}; DB.sourcing_families.push(row); }
+  if(field==='fob'){ const n=_geoNum(val); if(val!==''&&n==null){ statMsg('⚠ Not a number: '+val); geoRender(); return; } row.fob=n; }
+  else row.family=String(val||'').trim().toUpperCase();
+  _geoCostIx=null; _geoCatMemo=null; if(typeof _geoSpFamMemo!=='undefined') _geoSpFamMemo=null;
+  if(typeof autoSave==='function') autoSave();
+  geoRender();
+}
 
 function geoEnsure(){
   if(!Array.isArray(DB.geo_sources)||!DB.geo_sources.length)
@@ -39541,6 +39574,10 @@ function geoSourcingCheck(dateStr,overrides){
   [all,ships===all?[]:ships].forEach(a=>a.forEach(r=>{ if(r.date<stockFrom||r.date>to) return; const fk=geoFamKey(r.product);
     (stocks[r.origin]=stocks[r.origin]||new Set()).add(fk);
     const P=geoProdParts(r.product).product; if(P){ const m=prodsAt[r.origin]=prodsAt[r.origin]||{}; (m[fk]=m[fk]||new Set()).add(P.toUpperCase()); } }));
+  // products added by hand to a source (Locations › Sources): it can supply them even if it has not shipped them yet
+  DB.geo_sources.forEach(s=>(s.products||[]).forEach(x=>{ const P=String(x.product||'').toUpperCase(); if(!P) return;
+    const fk=geoFamilyOf(P)+(x.pres?' '+x.pres:''); (stocks[s.abbr]=stocks[s.abbr]||new Set()).add(fk);
+    const m=prodsAt[s.abbr]=prodsAt[s.abbr]||{}; (m[fk]=m[fk]||new Set()).add(P); }));
 
   const groups={}, unlocated={}, unknownSrc={};
   let intT=0;
@@ -39932,6 +39969,20 @@ function geoPanelHTML(){
   const t90={}, last90=(DB.real_shipments_daily||[]).reduce((m,r)=>r.date>m?r.date:m,''), since90=last90?_addDays(last90,-89):'';
   (DB.real_shipments_daily||[]).forEach(r=>{ if(r.date>=since90){ const k=geoProdParts(r.product).product.toUpperCase(); t90[k]=(t90[k]||0)+(parseFloat(r.volume)||0); } });
   const noFob=shippedProducts.filter(p=>t90[p.toUpperCase()]>0&&!fams.some(f=>f.product===p&&_geoNum(f.fob)!=null)).length;
+  // what each source shipped in those 90 days: product · presentation → tons
+  const bySrc={}, famRow=P=>fams.find(f=>f.product===P);
+  [DB.real_shipments_daily||[], (DB.real_internal_daily||[]).length&&!(DB.real_shipments_daily||[]).length?DB.real_internal_daily:[]].forEach(a=>a.forEach(r=>{
+    if(!r.origin||!r.product||r.date<since90) return; const pp=geoProdParts(r.product); if(!pp.product) return;
+    const m=bySrc[r.origin]=bySrc[r.origin]||{}, k=pp.product+'|'+(pp.pres||''); m[k]=(m[k]||0)+(parseFloat(r.volume)||0); }));
+  const srcProds=a=>{ const m={...(bySrc[a]||{})}, man=new Set();
+    ((DB.geo_sources.find(x=>x.abbr===a)||{}).products||[]).forEach(x=>{ const k=x.product+'|'+(x.pres||''); man.add(k); if(!(k in m)) m[k]=0; });
+    return Object.entries(m).map(([k,t])=>{ const [P,pres]=k.split('|'), f=famRow(P); return {P,pres,t,man:man.has(k),fam:geoFamilyOf(P),fob:f?_geoNum(f.fob):null,auto:!(f&&String(f.family||'').trim())}; }).sort((x,y)=>y.t-x.t); };
+  const knownProds=[...new Set([...fams.map(f=>f.product),...shippedProducts])].sort();
+  const pill=t=>`<span style="background:var(--surface2);border:1px solid var(--border);padding:0 5px;margin-right:3px;font-family:var(--mono);font-size:9px;white-space:nowrap">${esc(t)}</span>`;
+  const srcMark=s=>{ const k=geoSrcKind(s); return k==='purchase'?'<span style="display:inline-block;width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:9px solid #d23a3a;margin-right:5px"></span>'
+    :`<span style="display:inline-block;width:8px;height:8px;border-radius:1.5px;background:${k==='terminal'?'#2f6fd0':'#d23a3a'};margin-right:5px"></span>`; };
+  const shippedByAny=new Set(Object.values(bySrc).flatMap(m=>Object.keys(m).map(k=>k.split('|')[0])));
+  const famUnshipped=fams.filter(f=>!shippedByAny.has(f.product)).length;
 
   return `<div class="modal-body" style="max-width:1200px">
     <div class="fhint" style="margin-bottom:8px">Where the shipping sources and the internal plants are, how far apart, and what each product costs landed. Used by the <b>Network Sourcing Check</b> in the Weekly Report: an internal plant (customer class ${esc(st.classes)} in Demand Mapping) served from a source that lands the product at least $${st.min_saving}/t dearer than the cheapest source able to supply it is flagged — or, while no FOB costs and freight lanes are loaded, a source more than ${st.extra_mi} mi farther than the closest source shipping the same product family.
@@ -39957,28 +40008,43 @@ function geoPanelHTML(){
         </div>
         <div class="fhint">A source counts as able to supply a product family if it shipped that family to anyone during the lookback. Extra miles only matter while no landed cost is loaded.</div>
 
-        ${sec('Sources — shipment origins')}
-        <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Origin')}${th('Ship point')}${th('Name')}${th('Type')}${th('Handling $/t')}${th('Lat')}${th('Lon')}${th('')}</tr></thead><tbody>
-        ${srcs.map(s=>`<tr>${td(chk('geo_sources',s.abbr,s.active))}${td('<b>'+esc(s.abbr)+'</b>')}${td(inp('geo_sources',s.abbr,'code',s.code,'70px','code'))}${td(inp('geo_sources',s.abbr,'name',s.name||'','100%','name'))}
+        ${sec(`Sources — shipment origins and their products <span style="font-size:9px;color:var(--text-dim);text-transform:none;letter-spacing:0">· click an origin for what it shipped (90 d)</span>`)}
+        <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Origin')}${th('Ship point')}${th('Name')}${th('Type')}${th('Handling $/t')}${th('Lat')}${th('Lon')}${th('Families shipped')}${th('')}</tr></thead><tbody>
+        ${srcs.map(s=>{ const op=!!_geoUi.open[s.abbr], pr=srcProds(s.abbr), nf=pr.filter(x=>x.fob==null).length, fl=[...new Set(pr.map(x=>x.fam))];
+          const kid=!op?'':`<tr><td></td><td colspan="9" style="padding:2px 6px 10px;background:var(--surface2);border-bottom:1px solid var(--border)">${pr.length?`<table style="width:auto;min-width:60%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)"><thead><tr>${th('Product')}${th('Pres.')}${th('Family')}${th('FOB $/t')}${th('Tons 90d')}</tr></thead><tbody>
+            ${pr.map(x=>`<tr>${td(esc(x.P),'text-align:left')}${td(esc(x.pres||'—'))}
+              ${td(`<input class="fi" style="padding:2px 5px;font-size:10px;width:100px;text-align:center${x.auto?';color:var(--text-dim)':''}" value="${esc(x.fam)}" title="${x.auto?'automatic guess — type to set':''}" onchange="geoSetFam('${esc(x.P)}','family',this.value)">`)}
+              ${td(`<input class="fi" style="padding:2px 5px;font-size:10px;width:70px;text-align:center${x.fob==null?';border-color:var(--amber)':''}" value="${x.fob??''}" placeholder="$/t" onchange="geoSetFam('${esc(x.P)}','fob',this.value)">`)}
+              ${td(x.man?`${x.t?_geoFmt(x.t):'<span style="color:var(--text-dim)">added</span>'} <span class="tbl-act del" style="margin:0 0 0 6px" title="Remove this product from ${esc(s.abbr)}" onclick="geoDelSrcProduct('${esc(s.abbr)}','${esc(x.P)}','${esc(x.pres)}')">✕</span>`:_geoFmt(x.t))}</tr>`).join('')}</tbody></table>`
+            :'<div class="fhint" style="margin:4px 0">No shipments from '+esc(s.abbr)+' in the last 90 days.</div>'}
+            <div style="display:flex;gap:6px;align-items:center;margin-top:6px">
+              <input class="fi" id="geo-np-${s.abbr.replace(/[^A-Za-z0-9]/g,'_')}" list="geo-prod-list" placeholder="product, e.g. BRS_IL(12)" style="padding:2px 6px;font-size:10px;width:170px">
+              <select class="fi" id="geo-npp-${s.abbr.replace(/[^A-Za-z0-9]/g,'_')}" style="padding:2px 4px;font-size:10px"><option>BLK</option><option>PAK</option></select>
+              <span class="tbl-act" style="margin:0" onclick="geoAddSrcProduct('${esc(s.abbr)}')">+ Add product</span></div>
+            <div class="fhint" style="margin:4px 0 0">A product's family and FOB are one value for the whole network: changing it here changes it under every origin that ships it. A product added by hand counts as one this origin can supply, even before it ships it.</div></td></tr>`;
+          return `<tr style="${op?'background:var(--surface2)':''}">${td(chk('geo_sources',s.abbr,s.active))}${td(`<span style="cursor:pointer;white-space:nowrap" onclick="geoToggleSrc('${esc(s.abbr)}')"><span style="color:var(--text-dim);display:inline-block;width:11px">${op?'▾':'▸'}</span>${srcMark(s)}<b>${esc(s.abbr)}</b></span>`,'text-align:left')}${td(inp('geo_sources',s.abbr,'code',s.code,'70px','code'))}${td(inp('geo_sources',s.abbr,'name',s.name||'','100%','name'))}
           ${td(`<select class="fi" style="padding:2px 4px;font-size:10px" onchange="geoSet('geo_sources','${esc(s.abbr)}','type',this.value)"><option value="plant"${geoSrcKind(s)==='plant'?' selected':''}>plant</option><option value="terminal"${geoSrcKind(s)==='terminal'?' selected':''}>terminal</option><option value="purchase"${geoSrcKind(s)==='purchase'?' selected':''}>purchase</option></select>`)}
           ${td(geoSrcKind(s)==='terminal'?inp('geo_sources',s.abbr,'handling',s.handling,'60px','$/t'):'<span style="color:var(--text-dim)">—</span>')}
-          ${td(inp('geo_sources',s.abbr,'lat',s.lat,'80px'))}${td(inp('geo_sources',s.abbr,'lon',s.lon,'80px'))}${td(`<span class="tbl-act del" style="margin:0" title="Remove this origin" onclick="geoDelSource('${esc(s.abbr)}')">✕</span>`)}</tr>`).join('')}
+          ${td(inp('geo_sources',s.abbr,'lat',s.lat,'80px'))}${td(inp('geo_sources',s.abbr,'lon',s.lon,'80px'))}${td(fl.map(pill).join('')+(nf?`<span style="color:var(--amber);font-size:9px;white-space:nowrap"> ${nf} without FOB</span>`:''),'text-align:left')}${td(`<span class="tbl-act del" style="margin:0" title="Remove this origin" onclick="geoDelSource('${esc(s.abbr)}')">✕</span>`)}</tr>${kid}`; }).join('')}
         </tbody></table>
+        <datalist id="geo-prod-list">${knownProds.map(P=>`<option value="${esc(P)}">`).join('')}</datalist>
         <div style="padding:6px 0"><span class="tbl-act" style="margin:0" onclick="geoAddSource()">+ Add origin</span></div>
         <div class="fhint">Origins are the Ship-point sources in Demand Mapping. TITAN S/N are purchased supply — off by default; tick them to include. Type: <b>plant</b> makes our own product (a product named after it, BRS_IL(12), is costed from it plus the transfer when it leaves from elsewhere) · <b>terminal</b> adds its handling $/t · <b>purchase</b> is third-party supply bought where it is picked up: no handling, no transfer. On the map: plant ■ red · terminal ■ blue · purchase ▲ red.</div>
 
-        ${geoCostPanelHTML(inp,th,td,sec,st)}
+        ${(()=>{ const fm=geoFreightMeta(), ms=(fm.missing_src||[]).length;
+          return _geoFold('cost',`Landed cost · freight lanes <span style="font-size:9px;color:var(--text-dim);text-transform:none;letter-spacing:0">· ${_geoFmt((DB.real_freight_lanes||[]).length)} lanes${ms?` · <span style="color:var(--amber)">${ms} source(s) to add</span>`:''}</span>`,
+            geoCostPanelHTML(inp,th,td,()=>'',st),false); })()}
 
-        ${sec(`Product families ${missingFam?`<span style="color:var(--amber);font-size:9px">· ${missingFam} shipped product(s) on the automatic guess</span>`:''}`)}
+        ${_geoFold('fam',`Product families <span style="font-size:9px;color:var(--text-dim);text-transform:none;letter-spacing:0">· ${fams.length} products · ${famUnshipped} not shipped by any origin in 90 d</span>${missingFam?` <span style="color:var(--amber);font-size:9px;text-transform:none;letter-spacing:0">· ${missingFam} shipped product(s) on the automatic guess</span>`:''}`,`
         <div class="fhint">Products in the same family can replace each other (e.g. BRS_IL(12) and MIA_IL(11) → IL). Unlisted products use the automatic guess: drop the plant prefix and the (…) grade. Bulk and packed are never mixed. FOB $/t = the product's cost at the plant that makes it (its prefix), or the delivered price of a purchased product.${noFob?` <span style="color:var(--amber)">${noFob} shipped product(s) without a FOB are not costed.</span>`:''}</div>
         <table style="width:100%;border-collapse:collapse;margin-top:4px"><thead><tr>${th('Product')}${th('Family')}${th('Automatic guess')}${th('FOB $/t')}${th('Made at')}${th('Tons 90d')}${th('')}</tr></thead><tbody>
         ${fams.map(f=>{ const mk=geoMakerOf(f.product); return `<tr>${td(esc(f.product))}${td(inp('sourcing_families',f.product,'family',f.family,'110px'))}${td(esc(geoAutoFamily(f.product)),'color:var(--text-dim)')}
           ${td(inp('sourcing_families',f.product,'fob',f.fob,'70px','$/t'))}${td(mk||(()=>{ const m=/^([A-Z]{2,4})_/.exec(String(f.product).toUpperCase()), t=m&&DB.geo_sources.find(x=>x.abbr===m[1]); return t?esc(m[1])+' <span style="color:var(--text-dim)">terminal · imported</span>':'<span style="color:var(--text-dim)">purchased</span>'; })())}${td(t90[String(f.product).toUpperCase()]?_geoFmt(t90[String(f.product).toUpperCase()]):'—','text-align:center;color:var(--text-dim)')}
           ${td(`<span class="tbl-act del" onclick="geoDel('sourcing_families','${esc(f.product)}')">✕</span>`)}</tr>`; }).join('')||`<tr>${td('<span style="color:var(--text-dim)">None yet — every product uses the automatic guess. List them to enter the FOB $/t.</span>')}</tr>`}
         </tbody></table>
-        <span class="tbl-act" onclick="geoAddFamilies()">+ List every shipped product</span>
+        <span class="tbl-act" onclick="geoAddFamilies()">+ List every shipped product</span>`,false)}
 
-        ${sec('Road-mile overrides')}
+        ${_geoFold('ovr',`Road-mile overrides <span style="font-size:9px;color:var(--text-dim);text-transform:none;letter-spacing:0">· ${DB.distance_overrides.length}</span>`,`
         <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Origin')}${th('Plant')}${th('Road miles')}${th('Estimate')}${th('')}</tr></thead><tbody>
         ${DB.distance_overrides.map(o=>{ const s=active.find(x=>x.abbr===o.abbr), j=DB.geo_jobsites.find(x=>String(x.code)===String(o.code));
           const est=s&&_geoHasXY(j)?Math.round(geoMiles({...s,abbr:'__'},{...j,lat:+j.lat,lon:+j.lon}).mi):null;
@@ -39988,18 +40054,18 @@ function geoPanelHTML(){
           ${td('<input class="fi" id="geo-ov-code" placeholder="plant code" style="padding:3px 6px;font-size:10px;width:90px">')}
           ${td('<input class="fi" id="geo-ov-mi" placeholder="miles" style="padding:3px 6px;font-size:10px;width:70px">')}
           ${td('<span class="tbl-act" onclick="geoAddOverride()">+ Add</span>')}${td('')}</tr>
-        </tbody></table>
+        </tbody></table>`,false)}
       </div>
     </div>
 
-    ${unlocated.length?`${sec(`<span style="color:var(--amber)">Internal plants with shipments but no location (${unlocated.length})</span>`)}
+    ${unlocated.length?_geoFold('unloc',`<span style="color:var(--amber)">Internal plants with shipments but no location (${unlocated.length})</span>`,`
       <div class="fhint">Not part of the check until they have coordinates. Right-click the spot in Google Maps to copy latitude, longitude.</div>
       <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Plant (Sold-To)')}${th('Name')}${th('Ship-To')}${th('Tons 90d')}${th('Lat')}${th('Lon')}${th('')}</tr></thead><tbody>
       ${unlocated.slice(0,40).map(k=>`<tr>${td('<b>'+esc(k)+'</b>')}${td(esc(intName[k]||''))}${td(stCell(k),'color:var(--text-dim)')}${td(_geoFmt(intT[k]),'text-align:center')}
         ${td(`<input class="fi" id="geo-add-lat-${esc(k)}" placeholder="28.15" style="padding:3px 6px;font-size:10px;width:80px">`)}
         ${td(`<input class="fi" id="geo-add-lon-${esc(k)}" placeholder="-80.64" style="padding:3px 6px;font-size:10px;width:80px">`)}
         ${td(`<span class="tbl-act" onclick="geoAddJobsite('${esc(k)}','${esc(String(intName[k]||'').replace(/'/g,''))}')">+ Add</span>`)}</tr>`).join('')}
-      </tbody></table>`:''}
+      </tbody></table>`,false):''}
 
     ${sec('Sales area of each Florida county')}
     <div class="fhint">The Florida page of the Weekly report splits the county maps North / South with this. ${DB.geo_counties.length?'Set from the Locations file or here.':'Not set yet: each county takes the area of its closest source — check it against Segmentation_2026.'}
