@@ -841,6 +841,41 @@ td.sx-dm.sx-nwd>input.dem-cell{border:1px dashed rgba(var(--red-rgb),.5);}
 .tp-table.logi-tree th .rp-mini{font-family:var(--mono);font-size:8px;color:var(--text-dim);background:var(--surface2);border:1px solid var(--border2);border-radius:2px;padding:1px 5px;margin-left:4px;cursor:pointer;}
 .tp-table.logi-tree th .rp-mini:hover{color:var(--text);border-color:var(--blue);}
 .rp-push-inp{width:38px;background:var(--surface2);border:1px solid var(--border2);color:var(--text);font-family:var(--mono);font-size:9px;padding:1px 2px;text-align:center;}
+/* In-Transit popup — one editable row per batch rolling toward a terminal. */
+.rt-wrap{font-family:var(--mono);font-size:9px;color:var(--text);}
+.rt-wrap:focus{outline:none;}
+.rt-tbl{width:100%;border-collapse:collapse;margin-top:4px;}
+.rt-tbl th{font-size:8px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--text-dim);text-align:center;
+  padding:6px 6px;border-bottom:1px solid var(--border2);white-space:nowrap;}
+.rt-tbl td{text-align:center;padding:10px 6px 14px;border-bottom:1px solid var(--border);white-space:nowrap;vertical-align:middle;}
+.rt-tbl tr.rt-ro td{opacity:.55;}
+.rt-tbl tr.rt-dirty td:first-child{box-shadow:inset 3px 0 0 var(--amber);}
+.rt-tbl tfoot td{border-bottom:none;border-top:1px solid var(--border2);font-weight:700;color:var(--text-dim);padding-top:7px;}
+.rt-num{width:42px;background:var(--surface2);border:1px solid var(--border2);color:var(--text);font-family:var(--mono);
+  font-size:9px;text-align:center;padding:3px 2px;border-radius:2px;outline:none;}
+.rt-num:focus,.rt-date:focus-within{border-color:var(--blue);}
+.rt-num::-webkit-inner-spin-button,.rt-num::-webkit-outer-spin-button{-webkit-appearance:none;margin:0;}
+.rt-num{-moz-appearance:textfield;appearance:textfield;}
+.rt-trw{position:relative;display:inline-block;}
+.rt-trw .rt-rst{position:absolute;left:100%;top:50%;transform:translateY(-50%);margin-left:3px;}
+.rt-trw .rt-dev{position:absolute;left:50%;top:100%;transform:translateX(-50%);margin-top:1px;white-space:nowrap;}
+.rt-date{position:relative;display:inline-block;min-width:74px;padding:3px 6px;background:var(--surface2);border:1px solid var(--border2);
+  border-radius:2px;cursor:pointer;text-align:center;}
+.rt-date input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;border:0;padding:0;}
+.rt-num.rt-chg,.rt-date.rt-chg{border-color:var(--amber);background:rgba(var(--amber-rgb),.10);}
+.rt-num.rt-bad,.rt-date.rt-bad{border-color:var(--red);background:rgba(var(--red-rgb),.10);}
+.rt-real{color:var(--teal);font-weight:700;}
+.rt-fc{color:var(--simulated);}
+.rt-dev{display:block;font-size:7px;margin-top:2px;letter-spacing:.03em;}
+.rt-dev.late{color:var(--red);} .rt-dev.early{color:var(--teal);}
+.rt-st{display:inline-flex;border:1px solid var(--border2);border-radius:10px;overflow:hidden;}
+.rt-st span{padding:2px 6px;font-size:7.5px;letter-spacing:.04em;color:var(--text-dim);opacity:.45;}
+.rt-st span+span{border-left:1px solid var(--border2);}
+.rt-st span.on{opacity:1;font-weight:700;color:var(--on-lime);}
+.rt-st span.on.s-pl{background:var(--simulated);} .rt-st span.on.s-dp{background:var(--blue);} .rt-st span.on.s-av{background:var(--teal);}
+.rt-rst{background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:11px;padding:0 2px;}
+.rt-rst:hover{color:var(--text);}
+.rt-btn{padding:5px 12px;font-family:var(--mono);font-size:9px;cursor:pointer;border-radius:2px;}
 /* Push-cell state colour code: purple dashed = proposed by the simulation (not saved),
    amber = edited draft (unsaved), blue = planned (confirmed ✓), green = real (actual),
    red = the switch total exceeds the cars available. */
@@ -16081,18 +16116,139 @@ function _railClearPlacement(facId, pid, ds){
 }
 
 // ── In-Transit popup (destination side) ──────────────────────────────────────
-// Click the transit bar / strip on an "Available to pull" cell: every batch rolling toward
-// this terminal on that date, with its origin, cars, switch-out and arrival — all editable.
-// Cars and dates write back to the batch's own record (a rail_movement, or a real
-// 'dispatched' row), and an edited arrival sets THAT record's transit_days only: the lane's
-// default transit stays, so future shipments are unaffected. Blank dates leave a row as is.
+// Click the transit bar / strip on an "Available to pull" cell: one row per batch rolling
+// toward this terminal on that date — Depart · Origin · Destination · Product · Cars ·
+// Transit · Arrival · Next switch · Status. Depart, Cars, Transit and Arrival are editable and
+// linked (transit ⇄ arrival; moving the departure carries the arrival with it); Next switch
+// and Status follow live. Save writes only the rows that changed, back to the batch's own
+// record (a rail_movement, or a real 'dispatched' row): an edited arrival sets THAT record's
+// transit_days only — the lane's default transit stays, so future shipments are unaffected.
+function _rtDayOf(ds){ return Math.round((new Date(ds+'T00:00:00')-new Date(S.simCfg.start_date+'T00:00:00'))/864e5)+1; }
+function _rtAddDays(ds,n){ const d=new Date(ds+'T00:00:00'); d.setDate(d.getDate()+n); return d._ymd(); }
+function _rtFmt(ds){
+  if(!ds) return '—';
+  const d=new Date(ds+'T00:00:00'); if(isNaN(d)) return '—';
+  return ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][d.getDay()]+' '+d.getDate()+'-'+d.toLocaleString('en-US',{month:'short'});
+}
+// Planned → Departed → Avlb (at the destination rail yard), judged against today. A real
+// dispatch has left the siding by definition, so it is never "Planned".
+function _rtStatus(b,c){
+  const t=new Date()._ymd();
+  if(c.arr&&c.arr<=t) return 'av';
+  if((c.dep&&c.dep<=t)||b.status==='Real') return 'dp';
+  return 'pl';
+}
+// First switch day at the destination on/after arrival — when the cars can be pulled.
+function _rtNextSwitch(ctx,arrDs){
+  if(!arrDs) return null;
+  const a=_rtDayOf(arrDs);
+  for(let d=a;d<a+15;d++) if(ctx.pulls.isPullDay(d)) return rpDayDate(d);
+  return null;
+}
+function _rtRowState(b){
+  const c=b.cur, o=b.orig;
+  const bad={cars:!(c.cars>=0),tr:!(c.tr>=1),dep:!c.dep,arr:!c.arr||!(c.tr>=1)};
+  const chg={cars:c.cars!==o.cars,tr:c.tr!==o.tr,dep:c.dep!==o.dep,arr:c.arr!==o.arr};
+  return {bad,chg,dirty:Object.values(chg).some(Boolean),invalid:Object.values(bad).some(Boolean)};
+}
+function _rtRowHtml(ctx,b,i){
+  const _facNm=id=>DB.facilities.find(f=>f.id===id)?.name||id||'?';
+  const c=b.cur, real=b.status==='Real', pc=real?'rt-real':'rt-fc';
+  const recSt=real?'real dispatch':String(b.status||'Planned').toLowerCase();
+  const origin=`<span class="${pc}" title="${esc(_facNm(b.fromFacId))} · ${esc(recSt)}${b.unmatched?' · ⚠ no rail dispatch point serves this terminal — the simulation does not ship it':''}">${esc(_facNm(b.fromFacId))}</span>${b.unmatched?' <span style="color:var(--red)">⚠</span>':''}`;
+  const st=`<span class="rt-st" id="rt-st-${i}"></span>`;
+  const nxt=`<span class="rt-fc" id="rt-nx-${i}"></span>`;
+  if(!b.rec){ // nothing to write back to — show it, read-only
+    return `<tr class="rt-ro" id="rt-row-${i}" title="No editable record behind this batch">
+      <td>${_rtFmt(c.dep)}</td><td>${origin}</td><td>${esc(ctx.destNm)}</td><td>${esc(ctx.prodNm)}</td>
+      <td>${c.cars}</td><td>${c.tr}</td><td>${_rtFmt(c.arr)}</td><td>${nxt}</td><td>${st} 🔒</td></tr>`;
+  }
+  const dt=(f,val)=>`<label class="rt-date ${pc}" id="rt-${f}-box-${i}" title="Click to pick a date">
+      <span id="rt-${f}-lbl-${i}">${_rtFmt(val)}</span>
+      <input type="date" id="rt-${f}-${i}" value="${val}" onclick="try{this.showPicker()}catch(e){}" onchange="_rtEdit(${i},'${f}',this.value)"></label>`;
+  return `<tr id="rt-row-${i}">
+    <td>${dt('dep',c.dep)}</td>
+    <td>${origin}</td>
+    <td>${esc(ctx.destNm)}</td>
+    <td>${esc(ctx.prodNm)}</td>
+    <td><input class="rt-num ${pc}" id="rt-cars-${i}" type="number" min="0" step="1" value="${c.cars}" oninput="_rtEdit(${i},'cars',this.value)"
+         title="${b.cc} t per car"></td>
+    <td><span class="rt-trw"><input class="rt-num ${pc}" id="rt-tr-${i}" type="number" min="1" step="1" value="${c.tr}" oninput="_rtEdit(${i},'tr',this.value)"
+         title="${b.laneT?`Lane default: ${b.laneT} days`:'Days from departure to arrival'}"><button class="rt-rst" id="rt-rst-${i}" title="Back to the lane default (${b.laneT||'—'} d)" onclick="_rtEdit(${i},'tr',${b.laneT||0})" style="visibility:hidden">↺</button><span class="rt-dev" id="rt-dev-${i}"></span></span></td>
+    <td>${dt('arr',c.arr)}</td>
+    <td>${nxt}</td>
+    <td>${st}</td>
+  </tr>`;
+}
+// Refresh everything derived from one row's current values — labels, linked inputs, change
+// and error markers, lane deviation, next switch, status — without re-rendering the row,
+// so the field being typed into keeps focus.
+function _rtRefreshRow(i){
+  const ctx=window._railTransCtx, b=ctx.batches[i], c=b.cur, s=_rtRowState(b);
+  const $=id=>document.getElementById(id);
+  const row=$('rt-row-'+i); if(!row) return;
+  row.classList.toggle('rt-dirty',s.dirty);
+  if(b.rec){
+    ['dep','arr'].forEach(f=>{
+      const lbl=$(`rt-${f}-lbl-${i}`), inp=$(`rt-${f}-${i}`), box=$(`rt-${f}-box-${i}`);
+      if(lbl) lbl.textContent=_rtFmt(c[f]);
+      if(inp&&inp.value!==c[f]) inp.value=c[f]||'';
+      if(box){ box.classList.toggle('rt-chg',s.chg[f]&&!s.bad[f]); box.classList.toggle('rt-bad',s.bad[f]); }
+    });
+    ['cars','tr'].forEach(f=>{
+      const inp=$(`rt-${f}-${i}`); if(!inp) return;
+      if(document.activeElement!==inp&&String(inp.value)!==String(c[f])) inp.value=c[f];
+      inp.classList.toggle('rt-chg',s.chg[f]&&!s.bad[f]); inp.classList.toggle('rt-bad',s.bad[f]);
+    });
+    const dev=$('rt-dev-'+i), rst=$('rt-rst-'+i);
+    const off=b.laneT&&c.tr>=1?c.tr-b.laneT:0;
+    if(dev){ dev.className='rt-dev'+(off>0?' late':off<0?' early':'');
+      dev.textContent=off>0?`+${off}d late`:off<0?`${-off}d early`:(b.laneT?'on time':''); }
+    if(rst) rst.style.visibility=off?'visible':'hidden';
+  }
+  const nx=$('rt-nx-'+i); if(nx){ const n=_rtNextSwitch(ctx,c.arr); nx.textContent=n?_rtFmt(n):'—';
+    nx.title=n?(n===c.arr?'Switch day on arrival — pulled the same day':'First switch day after arrival'):'No switch day within two weeks of arrival'; }
+  const stEl=$('rt-st-'+i); if(stEl){ const k=_rtStatus(b,c);
+    stEl.innerHTML=[['pl','Planned'],['dp','Departed'],['av','Avlb']].map(([key,lbl])=>`<span class="s-${key}${key===k?' on':''}">${lbl}</span>`).join(''); }
+}
+function _rtRefreshFoot(){
+  const ctx=window._railTransCtx; if(!ctx) return;
+  const st=ctx.batches.map(_rtRowState);
+  const nChg=ctx.batches.filter((b,i)=>b.rec&&st[i].dirty).length;
+  const bad=ctx.batches.some((b,i)=>b.rec&&st[i].invalid);
+  const cars=ctx.batches.reduce((s,b)=>s+(b.cur.cars>=0?b.cur.cars:0),0);
+  const t=ctx.batches.reduce((s,b)=>s+(b.cur.cars>=0?b.cur.cars*b.cc:0),0);
+  const $=id=>document.getElementById(id);
+  if($('rt-tot-cars')) $('rt-tot-cars').textContent=cars;
+  if($('rt-tot-t')) $('rt-tot-t').textContent=`${Math.round(t).toLocaleString()} t`;
+  const btn=$('rt-save'); if(btn){
+    btn.disabled=!nChg||bad;
+    btn.style.opacity=btn.disabled?'.45':'1'; btn.style.cursor=btn.disabled?'default':'pointer';
+    btn.textContent=bad?'Fix the red fields':nChg?`✅ Save ${nChg} change${nChg===1?'':'s'}`:'No changes';
+  }
+}
+function _rtEdit(i,f,val){
+  const ctx=window._railTransCtx; if(!ctx) return;
+  const c=ctx.batches[i].cur;
+  if(f==='cars') c.cars=val===''?NaN:parseInt(val);
+  else if(f==='tr'){ c.tr=val===''?NaN:parseInt(val); if(c.tr>=1&&c.dep) c.arr=_rtAddDays(c.dep,c.tr); }
+  else if(f==='arr'){ c.arr=val||''; if(c.arr&&c.dep) c.tr=_rtDayOf(c.arr)-_rtDayOf(c.dep); }
+  else if(f==='dep'){ c.dep=val||''; if(c.dep&&c.tr>=1) c.arr=_rtAddDays(c.dep,c.tr); }
+  if(f==='tr'){ const inp=document.getElementById('rt-tr-'+i); if(inp&&String(inp.value)!==String(c.tr)) inp.value=c.tr; }
+  _rtRefreshRow(i); _rtRefreshFoot();
+}
+function _rtKey(e){
+  if(e.key==='Escape'){ e.preventDefault(); closeCampaignPopup(); }
+  else if(e.key==='Enter'&&e.target?.type!=='date'){ const b=document.getElementById('rt-save'); if(b&&!b.disabled){ e.preventDefault(); _railTransitSave(); } }
+}
 function showRailTransitPopup(destFacId, pid, ds){
   const fac=DB.facilities.find(f=>f.id===destFacId);
   const prod=DB.products.find(p=>p.id===pid);
-  const dayN=Math.round((new Date(ds+'T00:00:00')-new Date(S.simCfg.start_date+'T00:00:00'))/864e5)+1;
+  const dayN=_rtDayOf(ds);
   const arrMap=rpPlannedArrivalsForDest(destFacId,null,{allProducts:true});
   const carCap=parseFloat((DB.elements||[]).find(e=>e.type==='berth'&&(e.props?.berth_type||'')==='Rail Receiving'
     &&(e.assigned_facility_id||e.facility_id)===destFacId)?.props?.car_capacity_t)||RAIL_CAR_T_DEFAULT;
+  const origins=rpGetOriginsForDest(destFacId);
   const batches=[];
   Object.keys(arrMap).forEach(ad=>arrMap[ad].forEach(e=>{
     if((e.productId||'')!==pid) return;
@@ -16100,43 +16256,44 @@ function showRailTransitPopup(destFacId, pid, ds){
     batches.push({...e,arrDay:+ad});
   }));
   batches.sort((a,b)=>a.depDay-b.depDay||a.arrDay-b.arrDay);
-  window._railTransCtx={destFacId,pid,ds,batches,carCap};
-  const _facNm=id=>DB.facilities.find(f=>f.id===id)?.name||id||'?';
-  const rows=batches.length?batches.map((b,i)=>{
-    const cars=Math.round((b.tonnes||0)/carCap);
-    const editable=!!b.rec;
-    const inp=(id,type,val,w)=>editable
-      ?`<input class="fi" id="${id}" type="${type}" ${type==='number'?'min="0" step="1"':''} value="${val}" style="width:${w}px">`
-      :`<span style="opacity:.7">${type==='number'?val+' cars':val}</span>`;
-    return `<div class="fr s2" style="align-items:center;gap:8px;flex-wrap:wrap">
-      <div style="flex:1;min-width:90px">${esc(_facNm(b.fromFacId))} <span style="opacity:.5">· ${b.status==='Real'?'real dispatch':String(b.status||'Planned').toLowerCase()}</span>${b.unmatched?' <span style="color:var(--red)">⚠ not counted</span>':''}</div>
-      ${inp('rt-cars-'+i,'number',cars,58)}
-      ${inp('rt-dep-'+i,'date',rpDayDate(b.depDay),118)}
-      <span style="opacity:.5">→</span>
-      ${inp('rt-arr-'+i,'date',rpDayDate(b.arrDay),118)}
-    </div>`;
-  }).join('')
-  :`<div style="color:var(--text-dim)">No batches in transit on this date.</div>`;
+  batches.forEach(b=>{
+    const o=origins.find(x=>x.dp?.id===b.fromDpId)||origins.find(x=>_railDpFacId(x.dp)===b.fromFacId);
+    b.laneT=parseInt(o?.destCfg?.transit_days)||null;
+    b.cc=b.status==='Real'?(parseFloat(o?.dp?.props?.car_capacity_t)||RAIL_CAR_T_DEFAULT)
+                          :(parseFloat(b.rec?.wagon_capacity_t)||carCap);
+    const cars=b.status==='Real'?(parseInt(b.rec?.cars)||Math.round(b.tonnes/b.cc))
+                                :(parseInt(b.rec?.wagon_count)||Math.round((b.tonnes||0)/b.cc));
+    b.orig={dep:rpDayDate(b.depDay),arr:rpDayDate(b.arrDay),tr:b.arrDay-b.depDay,cars};
+    b.cur={...b.orig};
+  });
+  const ctx={destFacId,pid,ds,batches,carCap,pulls:railTerminalPulls(destFacId),
+    destNm:fac?.name||destFacId,prodNm:prod?.name||pid};
+  window._railTransCtx=ctx;
+  const lane=[...new Set(batches.map(b=>b.laneT).filter(Boolean))];
+  const body=batches.length?batches.map((b,i)=>_rtRowHtml(ctx,b,i)).join('')
+    :`<tr><td colspan="9" style="color:var(--text-dim);padding:14px">No batches in transit on this date.</td></tr>`;
   const html=`
-  <div style="font-family:var(--mono);font-size:9px;min-width:380px">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+  <div class="rt-wrap" tabindex="-1" onkeydown="_rtKey(event)">
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:8px">
       <div>
-        <div style="font-size:11px;font-weight:700;color:var(--text)">🚂 In Transit — ${esc(fac?.name||destFacId)}</div>
-        <div style="color:var(--text-dim);margin-top:2px">${esc(prod?.name||pid)} · rolling on ${ds}</div>
+        <div style="font-size:11px;font-weight:700">🚂 In transit to ${esc(ctx.destNm)}</div>
+        <div style="color:var(--text-dim);margin-top:2px">${esc(ctx.prodNm)} · rolling on ${_rtFmt(ds)} · ${batches.length} batch${batches.length===1?'':'es'}${lane.length===1?` · lane transit ${lane[0]} d`:''}</div>
       </div>
-      <button onclick="closeCampaignPopup()" style="background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:16px">✕</button>
+      <button onclick="closeCampaignPopup()" title="Close (Esc)" style="background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:16px;line-height:1">✕</button>
     </div>
-    <div style="display:flex;gap:8px;color:var(--text-dim);font-size:8px;margin-bottom:6px">
-      <span style="flex:1;min-width:90px">ORIGIN</span><span style="width:58px">CARS</span><span style="width:118px">SWITCHED OUT</span><span style="width:12px"></span><span style="width:118px">ARRIVES</span>
-    </div>
-    <div style="display:flex;flex-direction:column;gap:8px">${rows}</div>
-    <div style="font-size:8px;color:var(--text-dim);margin-top:10px;line-height:1.5;border-left:2px solid var(--amber);padding-left:8px">
-      Arrival defaults to switch-out + the lane's transit time. Type the real dates when the
-      railroad delivers early or late — only this batch moves; the lane's transit stays.
+    <table class="rt-tbl">
+      <thead><tr><th>Depart</th><th>Origin</th><th>Destination</th><th>Product</th><th>Cars</th><th>Transit [d]</th><th>Arrival</th><th>Next switch</th><th>Status</th></tr></thead>
+      <tbody>${body}</tbody>
+      ${batches.length?`<tfoot><tr><td colspan="4" style="text-align:right;padding-right:10px">TOTAL</td><td id="rt-tot-cars"></td><td colspan="4" id="rt-tot-t" style="text-align:left;padding-left:10px;font-weight:400"></td></tr></tfoot>`:''}
+    </table>
+    <div style="font-size:8px;color:var(--text-dim);margin-top:10px;line-height:1.55;border-left:2px solid var(--amber);padding-left:8px">
+      Edit Depart, Cars, Transit or Arrival — transit and arrival move together, and Next switch and Status follow.
+      Changing a batch here moves only that batch; the lane's default transit stays for future shipments.
+      <span style="color:var(--simulated)">Amber</span> = planned, <span style="color:var(--teal);font-weight:700">green</span> = real dispatch.
     </div>
     <div style="margin-top:12px;display:flex;gap:6px;justify-content:flex-end">
-      <button onclick="closeCampaignPopup()" style="padding:5px 12px;font-family:var(--mono);font-size:9px;background:transparent;border:1px solid var(--border2);color:var(--text-dim);cursor:pointer;border-radius:2px">Cancel</button>
-      ${batches.some(b=>b.rec)?`<button onclick="_railTransitSave()" style="padding:5px 14px;font-family:var(--mono);font-size:9px;background:var(--teal);border:none;color:var(--on-lime);cursor:pointer;font-weight:700;border-radius:2px">✅ Save</button>`:''}
+      <button class="rt-btn" onclick="closeCampaignPopup()" style="background:transparent;border:1px solid var(--border2);color:var(--text-dim)">Cancel</button>
+      ${batches.some(b=>b.rec)?`<button class="rt-btn" id="rt-save" onclick="_railTransitSave()" style="background:var(--teal);border:none;color:var(--on-lime);font-weight:700">No changes</button>`:''}
     </div>
   </div>`;
   let ov=document.getElementById('camp-overlay');
@@ -16147,35 +16304,36 @@ function showRailTransitPopup(destFacId, pid, ds){
     ov.onclick=e=>{ if(e.target===ov) closeCampaignPopup(); };
     document.body.appendChild(ov);
   }
-  ov.innerHTML=`<div style="background:var(--surface);border:1px solid var(--amber);padding:18px;border-radius:6px;max-width:520px;width:92%;box-shadow:0 8px 32px rgba(0,0,0,.6)">${html}</div>`;
+  ov.innerHTML=`<div style="background:var(--surface);border:1px solid var(--amber);padding:18px;border-radius:6px;max-width:900px;width:96%;max-height:86vh;overflow:auto;box-shadow:0 8px 32px rgba(0,0,0,.6)">${html}</div>`;
   ov.style.display='flex';
+  batches.forEach((b,i)=>_rtRefreshRow(i));
+  _rtRefreshFoot();
+  ov.querySelector('.rt-wrap')?.focus();
 }
 function _railTransitSave(){
   const ctx=window._railTransCtx; if(!ctx) return;
-  const _dayOf=x=>Math.round((new Date(x+'T00:00:00')-new Date(S.simCfg.start_date+'T00:00:00'))/864e5)+1;
+  const st=ctx.batches.map(_rtRowState);
+  if(ctx.batches.some((b,i)=>b.rec&&st[i].invalid)) return;
   const now=new Date().toISOString();
+  let n=0;
   ctx.batches.forEach((b,i)=>{
-    const rec=b.rec; if(!rec) return;
-    const carsEl=document.getElementById('rt-cars-'+i); if(!carsEl) return;
-    const cars=Math.max(0,parseInt(carsEl.value)||0);
-    const dep=document.getElementById('rt-dep-'+i)?.value||rpDayDate(b.depDay);
-    const arr=document.getElementById('rt-arr-'+i)?.value||rpDayDate(b.arrDay);
-    const transit=Math.max(1,_dayOf(arr)-_dayOf(dep));
+    const rec=b.rec; if(!rec||!st[i].dirty) return;
+    const c=b.cur; n++;
     if(b.status==='Real'){ // real_rail_daily 'dispatched' row — per-record transit override
-      rec.cars=cars; rec.date=dep; rec.transit_days=transit; rec.updated_at=now;
+      rec.cars=c.cars; rec.date=c.dep; rec.transit_days=c.tr; rec.updated_at=now;
     } else {               // rail_movement
-      rec.wagon_count=cars;
-      const cc=parseFloat(rec.wagon_capacity_t)||ctx.carCap;
-      rec.total_capacity_t=cars*cc;
-      rec.departure_date=dep;
-      rec.switch_day=_dayOf(dep);
-      rec.transit_days=transit;
+      rec.wagon_count=c.cars;
+      rec.total_capacity_t=c.cars*b.cc;
+      rec.departure_date=c.dep;
+      rec.switch_day=_rtDayOf(c.dep);
+      rec.transit_days=c.tr;
     }
   });
   closeCampaignPopup();
+  if(!n) return;
   autoSave();
   _railRefreshViews();
-  statMsg('Rail transit updated — running simulation…');
+  statMsg(`Rail transit updated (${n} batch${n===1?'':'es'}) — running simulation…`);
   scheduleSimulation();
 }
 
