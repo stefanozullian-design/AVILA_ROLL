@@ -9292,6 +9292,7 @@ function openProductModal(p){
           Category determines silo color and which production element creates this product
         </div>
       </div></div>
+      ${_pmDataModelHTML(p)}
       <div class="modal-sec-title">Recipe — table: recipes</div>
       <div style="font-family:var(--mono);font-size:8px;color:var(--text-dim);margin-bottom:6px">
         For cement: list clinker product + additives. For clinker: leave empty (kiln parameters define production).
@@ -9304,6 +9305,88 @@ function openProductModal(p){
       <button class="btn-pri" onclick="saveProduct()">Save Product</button></div>`);
   S._mkIngOpts=mkIngOpts;
   updateIngTotal();
+}
+
+// ── Product form: the parts of a product that live in other tables ─────────────
+// Family + FOB live in sourcing_families (one row per product name WITHOUT presentation, so
+// BLK and PAK share them); the origins that can ship it live in geo_sources[].products; other
+// names (aliases) live on the product. The form shows and writes all of them, so a product is
+// created or changed in one place.
+function _pmShippedFrom(p){
+  const out=new Set(); if(!p||!p.name) return out;
+  const rows=DB.real_shipments_daily||[]; if(!rows.length) return out;
+  let last=''; rows.forEach(r=>{ if(r.date>last) last=r.date; });
+  const d=new Date(last+'T00:00:00'); d.setDate(d.getDate()-90); const since=d.toISOString().slice(0,10);
+  const me=_dmNorm(p.name), al=new Set((p.aliases||[]).map(_dmNorm));
+  rows.forEach(r=>{ if(r.date<since||!r.origin) return; const k=_dmNorm(_dmRollProduct(r.product)); if(k===me||al.has(k)) out.add(r.origin); });
+  return out;
+}
+function _pmAliasChips(){
+  return (S._pmAliases||[]).map((a,i)=>`<span style="border:1px solid var(--border2);padding:2px 7px;font-family:var(--mono);font-size:9px;white-space:nowrap">${esc(a)} <span style="cursor:pointer;color:var(--red)" onclick="S._pmAliases.splice(${i},1);document.getElementById('pm-alias-wrap').innerHTML=_pmAliasChips()">✕</span></span>`).join(' ')
+    ||'<span style="font-family:var(--mono);font-size:9px;color:var(--text-dim)">none</span>';
+}
+function _pmAliasAdd(){
+  const inp=document.getElementById('pm-alias-new'); const v=(inp?.value||'').trim(); if(!v) return;
+  const n=_dmNorm(_dmRollProduct(v)); S._pmAliases=S._pmAliases||[];
+  if(!S._pmAliases.some(a=>_dmNorm(a)===n)) S._pmAliases.push(_dmRollProduct(v));
+  inp.value=''; document.getElementById('pm-alias-wrap').innerHTML=_pmAliasChips();
+}
+function _pmDataModelHTML(p){
+  S._pmAliases=[...(p?.aliases||[])];
+  const name=p?.name||'', sp=_dmSplit(name), base=sp.base, pres=sp.pres;
+  const fr=(DB.sourcing_families||[]).find(f=>f.product===base);
+  const famList=[...new Set((DB.sourcing_families||[]).map(f=>String(f.family||'').trim().toUpperCase()).filter(Boolean))].sort();
+  const sibs=(DB.products||[]).filter(x=>x.id!==p?.id&&base&&_dmBase(x.name)===_dmNorm(base)).map(x=>x.name);
+  const shipped=_pmShippedFrom(p);
+  const man=new Set((DB.geo_sources||[]).filter(s=>base&&(s.products||[]).some(x=>_dmNorm(x.product)===_dmNorm(base)&&_dmNorm(x.pres||'')===_dmNorm(pres))).map(s=>s.abbr));
+  const hint=t=>`<div style="font-family:var(--mono);font-size:8px;color:var(--text-dim);margin-top:3px">${t}</div>`;
+  const orgs=(DB.geo_sources||[]).slice().sort((a,b)=>String(a.abbr).localeCompare(String(b.abbr))).map(s=>{
+    const sh=shipped.has(s.abbr), on=sh||man.has(s.abbr);
+    return `<label style="display:inline-flex;align-items:center;gap:4px;font-family:var(--mono);font-size:9px;margin:2px 10px 2px 0;${sh?'color:var(--green)':''}" title="${sh?'Shipped it in the last 90 days (sales file)':'Can ship it — set by hand'}">
+      <input type="checkbox" data-pm-org="${esc(s.abbr)}" ${on?'checked':''} ${sh?'disabled':''}>${esc(s.abbr)}${sh?' · shipped':''}</label>`;
+  }).join('');
+  return `<div class="modal-sec-title">Other names — products.aliases</div>
+      <div id="pm-alias-wrap" style="display:flex;gap:4px;flex-wrap:wrap">${_pmAliasChips()}</div>
+      <div style="display:flex;gap:6px;margin-top:6px"><input class="fi" id="pm-alias-new" style="flex:1;min-width:0" placeholder="e.g. MIA_I/II/BLK — how a file or another table writes this product" onkeydown="if(event.key==='Enter'){event.preventDefault();_pmAliasAdd()}">
+        <button class="add-btn" style="margin:0;width:auto;flex:0 0 auto;padding:0 14px" onclick="_pmAliasAdd()">+ Add</button></div>
+      ${hint('Names under which files and tables write this product. A sales roll name (SRC/DEM/PRODUCT/PRES/CLASS) is reduced to PRODUCT/PRES. Renaming the product keeps the old name here.')}
+      <div class="modal-sec-title">Commercial — table: sourcing_families${base?' · '+esc(base):''}</div>
+      <div class="fr">
+        <div class="ff"><div class="fl">Sourcing family</div><input class="fi" id="pm-family" list="pm-family-list" value="${esc(fr?.family||'')}" placeholder="${esc(base?geoAutoFamily(base):'')}">
+          <datalist id="pm-family-list">${famList.map(f=>`<option value="${esc(f)}">`).join('')}</datalist>
+          ${hint('Products of one family can replace each other in the Network Sourcing Check.')}</div>
+        <div class="ff"><div class="fl">FOB $/t</div><input class="fi" id="pm-fob" type="number" step="0.01" value="${fr&&fr.fob!=null?fr.fob:''}">
+          ${hint(sibs.length?'Shared with '+sibs.map(esc).join(', ')+' — family and FOB are kept per product without presentation.':'Kept per product without presentation (BLK and PAK share it).')}</div>
+      </div>
+      <div class="modal-sec-title">Shipped from — table: geo_sources.products</div>
+      <div style="display:flex;flex-wrap:wrap">${orgs||'<span style="font-family:var(--mono);font-size:9px;color:var(--text-dim)">No shipping origins yet — add them in Configuration › Locations</span>'}</div>
+      ${hint('Green: shipped it in the last 90 days (from the sales file). Tick others that can ship it.')}`;
+}
+function _pmSaveDataModel(prod, old){
+  const sp=_dmSplit(prod.name), base=sp.base, pres=sp.pres;
+  if(!base) return;
+  const famV=(document.getElementById('pm-family')?.value||'').trim().toUpperCase();
+  const fobS=(document.getElementById('pm-fob')?.value||'').trim(), fobN=fobS===''?null:parseFloat(fobS);
+  if(!Array.isArray(DB.sourcing_families)) DB.sourcing_families=[];
+  const fams=DB.sourcing_families;
+  // A rename carries the family row along when no other product still uses the old base.
+  if(old&&old.name){ const ob=_dmSplit(old.name).base;
+    if(ob&&ob!==base&&!fams.some(f=>f.product===base)&&!DB.products.some(x=>x!==old&&x.id!==prod.id&&_dmSplit(x.name).base===ob)){
+      const r=fams.find(f=>f.product===ob); if(r) r.product=base; } }
+  let row=fams.find(f=>f.product===base);
+  if(!row&&(famV||(fobN!=null&&!isNaN(fobN)))){ row={product:base,family:famV||geoAutoFamily(base)}; fams.push(row); }
+  if(row){ if(famV) row.family=famV; if(fobS==='') delete row.fob; else if(!isNaN(fobN)) row.fob=fobN; }
+  // Origins ticked by hand (shipped ones are read from the sales file, not stored).
+  document.querySelectorAll('[data-pm-org]').forEach(cb=>{
+    if(cb.disabled) return;
+    const s=(DB.geo_sources||[]).find(x=>x.abbr===cb.dataset.pmOrg); if(!s) return;
+    const same=x=>_dmNorm(x.product)===_dmNorm(base)&&_dmNorm(x.pres||'')===_dmNorm(pres);
+    const has=(s.products||[]).some(same);
+    if(cb.checked&&!has) (s.products=s.products||[]).push({product:base,pres});
+    if(!cb.checked&&has){ s.products=s.products.filter(x=>!same(x)); if(!s.products.length) delete s.products; }
+  });
+  _geoCostIx=null; _geoCatMemo=null; dmInvalidate();
+  if(document.getElementById('cfg-panel-health')?.offsetParent) dmRender();
 }
 
 function addIngRow(){
@@ -9346,10 +9429,19 @@ function saveProduct(){
   } else if(facSel.startsWith('~')) facility_label=facSel.slice(1);
   else facility_id=facSel;
 
-  const prod={id:pid, name, description:desc, material_code, category};
+  // An edit starts from the row as it is, so fields this form does not show (supply, aliases
+  // written elsewhere) survive; the ones it does show are set again below.
+  const old=S._editProductIdx!=null?DB.products[S._editProductIdx]:null;
+  const prod={...(old||{}), id:pid, name, description:desc, material_code, category};
+  delete prod.facility_id; delete prod.facility_label; delete prod.scm_type; delete prod._new;
   if(facility_id) prod.facility_id=facility_id;
   if(facility_label) prod.facility_label=facility_label;
   if(category==='additive' && scm_type) prod.scm_type=scm_type;
+  // Other names: the list in the form, plus the old name after a rename, so files that still
+  // carry it keep reaching this product.
+  const aliases=(S._pmAliases||[]).filter(a=>_dmNorm(a)!==_dmNorm(name));
+  if(old&&old.name&&_dmNorm(old.name)!==_dmNorm(name)&&!aliases.some(a=>_dmNorm(a)===_dmNorm(old.name))) aliases.push(old.name);
+  if(aliases.length) prod.aliases=aliases; else delete prod.aliases;
 
   if(S._editProductIdx!=null){
     DB.products[S._editProductIdx]=prod;
@@ -9362,6 +9454,7 @@ function saveProduct(){
     }
     DB.products.push(prod);
   }
+  _pmSaveDataModel(prod, old);
   // Save recipes
   let ri=0;
   document.querySelectorAll('[id^="ing-mat-"]').forEach((sel,i)=>{
@@ -27360,6 +27453,7 @@ function dmIndex(){
   const addBase=(k,p)=>{ k=_dmBase(k); if(!k) return; const a=base.get(k)||[]; if(!a.includes(p)) a.push(p); base.set(k,a); };
   prods.forEach(p=>{ put(prod,p.id,p); put(prod,p.name,p); addBase(p.name,p); });
   prods.forEach(p=>(p.aliases||[]).forEach(a=>{ put(prod,a,p); addBase(a,p); }));
+  const pname=new Map(); prods.forEach(p=>{ put(pname,p.name,p); (p.aliases||[]).forEach(a=>put(pname,a,p)); });
   // SAP material codes → product (catalog code on the product, then the Demand Mapping table)
   const sap=new Map();
   prods.forEach(p=>_xlCodeList(p.material_code).forEach(c=>{ const k=_xlCatCode(c)?.sap||c; put(sap,k,p); }));
@@ -27371,10 +27465,12 @@ function dmIndex(){
   (DB.elements||[]).forEach(e=>{ el.set(e.id,e); const k=_dmNorm(e.name); if(k){ const a=elName.get(k)||[]; a.push(e); elName.set(k,a); } });
   const cust=new Set((DB.geo_shiptos||[]).map(r=>String(r.code)));
   (DB.real_internal_daily||[]).forEach(r=>{ if(r.sold_to!=null&&r.sold_to!=='') cust.add(String(r.sold_to)); });
-  _dmIxSig=sig; _dmIx={site,prod,base,sap,el,elName,cust};
+  _dmIxSig=sig; _dmIx={site,prod,base,sap,el,elName,cust,pname,gen:(_dmIx?.gen||0)+1};
   return _dmIx;
 }
 function dmInvalidate(){ _dmIx=null; }
+// ' ⚠ n' — how many checks have values that reach nothing (for the tab label); '' when all resolve.
+function _dmBadge(){ try{ const n=dmIntegrity().filter(r=>r.bad.length&&!r.c.info).length; return n?' ⚠ '+n:''; }catch(e){ return ''; } }
 // Any spelling of a site → its facility row (or null).
 function dmSite(v){ return v==null||v===''?null:dmIndex().site.get(_dmNorm(v))||null; }
 // Any spelling of a product → its product row (or null). A roll name is read as PRODUCT/PRES.
@@ -27386,6 +27482,8 @@ function dmProduct(v){
 // A base name without presentation (BRS_IL(12)) → every product of that base.
 function dmProductsOfBase(v){ return dmIndex().base.get(_dmBase(v))||[]; }
 function dmElement(id){ return dmIndex().el.get(id)||null; }
+// By name only (the product's name or one of its other names) — never by id or SAP code.
+function dmProductByName(v){ return v==null||v===''?null:dmIndex().pname.get(_dmNorm(v))||null; }
 
 // ── Integrity checks ──────────────────────────────────────
 // Each check reads one field of one table and says which master it must reach. `vals` yields
@@ -33105,7 +33203,7 @@ function switchTopSection(section){
       {label:'Demand Mapping',view:'cfgpanel',tab:'demandmap'},
       {label:'Budget Planning',view:'cfgpanel',tab:'plan'},
       {label:'Locations',view:'cfgpanel',tab:'geo'},
-      {label:'Data Health',view:'cfgpanel',tab:'health'}
+      {label:'Data Health'+_dmBadge(),view:'cfgpanel',tab:'health'}
     ]
   };
   const items=tabs[section]||[];
@@ -39829,11 +39927,19 @@ function geoMiles(src,site){
 // "BRS/DEM/BRS_IL(12)/BLK/INT" → product BRS_IL(12), presentation BLK
 // A product name may hold a slash itself (MIA/DEM/MIA_I/II/BLK/INT is MIA_I/II in BLK), so a
 // roll name is read from both ends: SRC/MOV first, PRES/CLASS last, the product in between.
+// The product is then named as its master in Products & Recipes when the name the file uses
+// reaches one under another spelling (an alias, e.g. MIA_I/II → MIA_I-II), so family, FOB and
+// origins are read from one row. A name that is the master's own, or reaches none, is unchanged.
+const _gppMemo=new Map(); let _gppGen=-1;
 function geoProdParts(name){
-  const s=String(name||'').split('/');
-  if(s.length>=5) return {product:s.slice(2,-2).join('/'), pres:s[s.length-2]};
-  if(s.length===4) return {product:s[2],pres:s[3]};
-  return {product:_dmSplit(name).base||'',pres:''};
+  const ix=dmIndex(); if(ix.gen!==_gppGen){ _gppMemo.clear(); _gppGen=ix.gen; }
+  const key=String(name||''); const hit=_gppMemo.get(key); if(hit) return {...hit};
+  const s=key.split('/');
+  let out=s.length>=5?{product:s.slice(2,-2).join('/'), pres:s[s.length-2]}
+    :s.length===4?{product:s[2],pres:s[3]}:{product:_dmSplit(key).base||'',pres:''};
+  const m=out.product?dmProductByName(out.product+(out.pres?'/'+out.pres:'')):null;
+  if(m){ const ms=_dmSplit(m.name); if(ms.base&&_dmNorm(ms.base)!==_dmNorm(out.product)) out={product:ms.base,pres:out.pres||ms.pres}; }
+  _gppMemo.set(key,out); return {...out};
 }
 // BRS_IL(12) → IL · MIA_IL(08) → IL · TITAN_IL(10) → IL — the starting guess; the
 // Product families table overrides it (e.g. to keep IL(08) apart).
