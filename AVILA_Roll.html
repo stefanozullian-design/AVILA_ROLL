@@ -31015,7 +31015,13 @@ async function dsIngestFreight(buf, fileName){
     const d=t?new Date(t):null; return d&&!isNaN(d)?d.toISOString().slice(0,10):''; };
   const prodOf=v=>{ const s=_plStr(v).toUpperCase(); return !s?'':(s.includes('/')?(geoProdParts(s).product||s):s); };
   const unknown={}; let dmin='', dmax='', skipped=0;
-  const srcOf=v=>{ const a=geoSrcAbbrOf(v); if(!a){ const k=_plStr(v); if(k) unknown[k]=(unknown[k]||0)+1; } return a; };
+  // a source by its ship point (Demand Mapping › Ship points: 5054 → PEV, family CX_SLG), else by the Locations list
+  const spMap=geoShipPointMap(), known=new Set(DB.geo_sources.map(s=>s.abbr)), missing={}; let lastFam='';
+  const srcOf=v=>{ const c=_plCode(v), m=c?spMap.get(c):null; lastFam=m?m.family:'';
+    if(m&&known.has(m.abbr)) return m.abbr;
+    const a=geoSrcAbbrOf(v); if(a) return a;
+    if(m){ const o=missing[m.abbr]=missing[m.abbr]||{abbr:m.abbr,codes:[],n:0}; if(!o.codes.includes(c)) o.codes.push(c); o.n++; return m.abbr; }
+    const k=_plStr(v); if(k) unknown[k]=(unknown[k]||0)+1; return ''; };
   const seen=d=>{ if(!d) return; if(!dmin||d<dmin) dmin=d; if(!dmax||d>dmax) dmax=d; };
   const r2=v=>Math.round((v||0)*100)/100;
   // trucking: source → ship-to
@@ -31027,11 +31033,11 @@ async function dsIngestFreight(buf, fileName){
         cQ=col(H,/^tons?(_|$)|tonnes|^qty|quantity|volume|weight|net_?wt|^t$|^mt$/), cL=col(H,/loads?|trips?|trucks?|deliveries/), cDt=colAny(H,/date|month|period|week/);
   if(cS<0||cD<0||(cB<0&&cTot<0)) throw new Error(`${fileName} (${snT}): columns for source, ship-to and base rate not found — headers: ${H.filter(Boolean).join(', ')}`);
   const lanes={};
-  T.rows.forEach(r=>{ const src=srcOf(r[cS]), to=_plCode(r[cD]); if(!src||!to){ skipped++; return; }
+  T.rows.forEach(r=>{ const src=srcOf(r[cS]), sFam=lastFam, to=_plCode(r[cD]); if(!src||!to){ skipped++; return; }
     const base=cB>=0?_geoNum(r[cB]):null, fsc=cF>=0?_geoNum(r[cF]):null, acc=cA>=0?_geoNum(r[cA]):null, tot=cTot>=0?_geoNum(r[cTot]):null;
     const b=base!=null?base:(tot!=null?tot-(fsc||0)-(acc||0):null); if(b==null){ skipped++; return; }
     const d=cDt>=0?ymd(r[cDt]):''; seen(d);
-    const rec={src,ship_to:to,product:cP>=0?prodOf(r[cP]):'',base:r2(b),fsc:r2(fsc),acc:r2(acc),tons:cQ>=0?Math.round((_geoNum(r[cQ])||0)*10)/10:0,loads:cL>=0?Math.round(_geoNum(r[cL])||0):0,date:d};
+    const rec={src,ship_to:to,product:(cP>=0?prodOf(r[cP]):'')||sFam,base:r2(b),fsc:r2(fsc),acc:r2(acc),tons:cQ>=0?Math.round((_geoNum(r[cQ])||0)*10)/10:0,loads:cL>=0?Math.round(_geoNum(r[cL])||0):0,date:d};
     const k=[rec.src,rec.ship_to,rec.product].join('|'), o=lanes[k];
     if(!o||rec.date>o.date||(rec.date===o.date&&rec.tons>o.tons)) lanes[k]=rec; });
   // transfers: plant → terminal
@@ -31040,10 +31046,10 @@ async function dsIngestFreight(buf, fileName){
     const xF=col(HX,/^(from|origin|source|ship_?p|shipping_?point|supply)/,/from|origin|source|^plant$/), xT=col(HX,/^(to|dest|terminal|receiv|ship_?to)/,/^to|dest|terminal|receiv/),
           xP=colAny(HX,/product|material|inv_roll|segment/), xB=col(HX,/^base|linehaul|line_?haul|base_?rate|freight_?rate|^rate/), xFs=col(HX,/fsc|fuel/), xTot=col(HX,/total|landed|all_?in|^cost$|amount/),
           xM=col(HX,/^mode|^type|carrier|rail|truck/), xQ=col(HX,/^tons?(_|$)|tonnes|^qty|quantity|volume|weight|^mt$/), xD=colAny(HX,/date|month|period|week/);
-    if(xF>=0&&xT>=0&&(xB>=0||xTot>=0)) X.rows.forEach(r=>{ const f=srcOf(r[xF]), t=srcOf(r[xT]); if(!f||!t){ skipped++; return; }
+    if(xF>=0&&xT>=0&&(xB>=0||xTot>=0)) X.rows.forEach(r=>{ const f=srcOf(r[xF]), fFam=lastFam, t=srcOf(r[xT]), xFam=fFam||lastFam; if(!f||!t){ skipped++; return; }
       const base=xB>=0?_geoNum(r[xB]):null, fsc=xFs>=0?_geoNum(r[xFs]):null, tot=xTot>=0?_geoNum(r[xTot]):null, b=base!=null?base:(tot!=null?tot-(fsc||0):null); if(b==null){ skipped++; return; }
       const d=xD>=0?ymd(r[xD]):''; seen(d);
-      const rec={from:f,to:t,product:xP>=0?prodOf(r[xP]):'',mode:xM>=0?_plStr(r[xM]):'',base:r2(b),fsc:r2(fsc),tons:xQ>=0?Math.round((_geoNum(r[xQ])||0)*10)/10:0,date:d};
+      const rec={from:f,to:t,product:(xP>=0?prodOf(r[xP]):'')||xFam,mode:xM>=0?_plStr(r[xM]):'',base:r2(b),fsc:r2(fsc),tons:xQ>=0?Math.round((_geoNum(r[xQ])||0)*10)/10:0,date:d};
       const k=[f,t,rec.product,rec.mode].join('|'), o=trf[k]; if(!o||rec.date>o.date) trf[k]=rec; });
   }
   const rows=Object.values(lanes), xr=Object.values(trf);
@@ -31056,11 +31062,12 @@ async function dsIngestFreight(buf, fileName){
   else { const med=rows.map(r=>r.base).sort((a,b)=>a-b)[Math.floor(rows.length/2)]; if(med>60){ basis='load'; why='a median base rate of $'+Math.round(med)+' reads as per load'; } else why='a median base rate of $'+Math.round(med)+' reads as $/t'; }
   DB.real_freight_lanes=rows; DB.real_transfer_lanes=xr;
   DB.real_freight_meta={file:fileName,loaded_at:_localStamp(),lanes:rows.length,transfers:xr.length,basis,basis_why:why,date_min:dmin,date_max:dmax,
-    sheets:{trucking:snT,transfers:snX||''},cols:{trucking:H.filter(Boolean),transfers:HX.filter(Boolean)},unknown_src:Object.entries(unknown).sort((a,b)=>b[1]-a[1]).slice(0,12)};
+    sheets:{trucking:snT,transfers:snX||''},cols:{trucking:H.filter(Boolean),transfers:HX.filter(Boolean)},unknown_src:Object.entries(unknown).sort((a,b)=>b[1]-a[1]).slice(0,12),missing_src:Object.values(missing).sort((a,b)=>b.n-a.n)};
   _geoCostIx=null; _geoCatMemo=null; autoSave();
   const warnings=[];
   if(skipped) warnings.push(skipped+' row(s) skipped (no source, ship-to or rate)');
-  if(Object.keys(unknown).length) warnings.push('Sources not in Configuration › Locations: '+Object.keys(unknown).slice(0,8).join(', '));
+  if(Object.keys(unknown).length) warnings.push('Source codes in neither Demand Mapping › Ship points nor Configuration › Locations: '+Object.keys(unknown).slice(0,8).join(', '));
+  if(Object.keys(missing).length) warnings.push('Lanes kept for sources not yet in Configuration › Locations: '+Object.keys(missing).join(', ')+' — add them there (Landed cost › Add them)');
   if(!xr.length) warnings.push(snX?'No transfer lane read from '+snX:'No transfers tab');
   warnings.push('Rates taken as '+(basis==='load'?'$/load (÷ tons per load)':'$/t')+' — '+why+'; change it in Configuration › Locations if wrong');
   if(typeof geoRender==='function') geoRender();
@@ -31533,6 +31540,7 @@ function _xlSet(table,i,field,val){
   _xlUi.check=null;              // an edit makes the last check stale
   xlmapSave();
   if(table==='ship_points'||table==='materials') _xlDupWarn(table);
+  if(table==='ship_points'&&field==='family'){ rows[i].family=rows[i].family.toUpperCase(); _geoSpFamMemo=null; }
   // The alias target is only editable when the alias actually maps somewhere.
   if(table==='aliases'&&field==='action') xlmapRender();
 }
@@ -31569,14 +31577,15 @@ function _xlShipBody(){
   const rows=(XLMAP.ship_points||[]).map((r,i)=>({r,i})).filter(({r})=>_xlHit('ship',r.code,r.source,r.note));
   const st=_xlSapStatus();
   return `${_xlSapHeadHTML(st)}${_xlSourceCoverageHTML()}<div style="padding:8px 12px;border-bottom:1px solid var(--border)">${_xlFilterBox('ship','filter code or source…')}</div>
-  <div id="xl-body-ship">${_xlTbl(_xlHdr(['Ship Pt','Source','Note',...(st?['SAP · last run']:[]),''])+rows.map(({r,i})=>`<tr>
+  <div id="xl-body-ship">${_xlTbl(_xlHdr(['Ship Pt','Source','Family','Note',...(st?['SAP · last run']:[]),''])+rows.map(({r,i})=>`<tr>
       ${_xlTd(_xlInp('ship_points',i,'code',r.code,'4802'),'90px')}
       ${_xlTd(_xlInp('ship_points',i,'source',r.source,'BRS'),'150px')}
+      ${_xlTd(`<span title="The product family this ship point handles when a source ships several under different SAP codes (PEV: 4809 cement, 5054 slag). Freight lanes read from this code are kept apart under that family. Blank = the Roll's reading from what the source ships, shown in grey.">${_xlInp('ship_points',i,'family',r.family,(typeof geoSpFamilyGuess==='function'?geoSpFamilyGuess(r):'')||'—','100px')}</span>`,'120px')}
       ${_xlTd(_xlInp('ship_points',i,'note',r.note,'optional'))}
       ${st?_xlTd(_xlSapCellHTML(r.code,st),'260px'):''}
       ${_xlTd(`<span class="tbl-act del" style="margin:0" onclick="_xlDel('ship_points',${i})">✕</span>`,'24px')}
     </tr>`).join(''))}</div>
-  ${_xlAddBtn('Add ship point',`_xlAdd('ship_points',{code:'',source:'',note:''})`)}`;
+  ${_xlAddBtn('Add ship point',`_xlAdd('ship_points',{code:'',source:'',family:'',note:''})`)}`;
 }
 
 // ── What the SAP script asked for, per ship point ──────────────────────────────
@@ -40006,6 +40015,46 @@ function geoSrcKind(s){
 // the plant that makes a product, from its prefix (BRS_IL(12) → BRS) when that prefix is one of our plants
 function geoMakerOf(P){ const m=/^([A-Z]{2,4})_/.exec(String(P||'').toUpperCase()); if(!m) return ''; const s=(DB.geo_sources||[]).find(x=>x.abbr===m[1]); return s&&geoSrcKind(s)==='plant'?m[1]:''; }
 // a source named the way the freight file names it: abbreviation, ship point or (part of) the name
+// One physical source ships several product families under different SAP ship points (PEV: 4809 cement,
+// 5054 slag, 9063 white). Demand Mapping › Ship points says which source a code is and, in Family, what it
+// handles; when Family is blank the Roll reads it from what that source actually ships.
+let _geoSpFamMemo=null;
+function geoShippedFamilies(){
+  const all=DB.real_shipments_daily||[], int=DB.real_internal_daily||[], k=all.length+'|'+int.length+'|'+(DB.sourcing_families||[]).length;
+  if(_geoSpFamMemo&&_geoSpFamMemo.k===k) return _geoSpFamMemo.v;
+  const v={}; [all,int].forEach(a=>a.forEach(r=>{ if(!r.origin||!r.product) return; const f=geoFamilyOf(geoProdParts(r.product).product); if(f) (v[r.origin]=v[r.origin]||new Set()).add(f); }));
+  _geoSpFamMemo={k,v}; return v;
+}
+function geoSpFamilyGuess(sp){
+  const src=String(sp&&sp.source||'').trim(), fams=[...(geoShippedFamilies()[src]||[])];
+  if(!fams.length) return '';
+  if(fams.length===1) return fams[0];
+  const note=String(sp.note||'').toUpperCase(), tok=/SLG|SLAG|MRT/.test(note)?'SLG':/ASH/.test(note)?'ASH':/WHT|WHITE/.test(note)?'WHT':'';
+  if(!tok) return '';                                   // the source's main code (cement): lanes stay without a family
+  const hit=fams.filter(f=>f.includes(tok)); return hit.length===1?hit[0]:'';
+}
+function geoShipPointMap(){
+  if(typeof XLMAP!=='undefined'&&!XLMAP&&typeof xlmapLoad==='function'){ try{ xlmapLoad(); }catch(e){} }
+  const m=new Map(), rows=(typeof XLMAP!=='undefined'&&XLMAP&&XLMAP.ship_points)||[];
+  rows.forEach(r=>{ const c=_plCode(r.code), a=String(r.source||'').trim(); if(!c||!a||m.has(c)) return;
+    m.set(c,{abbr:a,family:String(r.family||'').trim().toUpperCase()||geoSpFamilyGuess(r)}); });
+  return m;
+}
+// Sources the ship-point table names that Locations does not have yet: added where the ship point is located
+function geoAddMissingSources(){
+  geoEnsure();
+  const miss=(DB.real_freight_meta||{}).missing_src||[], have=new Set(DB.geo_sources.map(s=>s.abbr)), sites=new Map(DB.geo_jobsites.map(j=>[String(j.code),j]));
+  let n=0;
+  miss.forEach(m=>{ if(have.has(m.abbr)) return;
+    const j=(m.codes||[]).map(c=>sites.get(String(c))).find(x=>x&&_geoHasXY(x))||null;
+    const row={abbr:m.abbr,code:String((m.codes||[])[0]||''),name:j?j.name:m.abbr,active:true,type:'trading'};
+    if(j){ row.lat=+j.lat; row.lon=+j.lon; }
+    DB.geo_sources.push(row); have.add(m.abbr); n++; });
+  if(DB.real_freight_meta) DB.real_freight_meta.missing_src=miss.filter(m=>!have.has(m.abbr));
+  _geoCostIx=null; _geoCatMemo=null; autoSave();
+  statMsg(n?`${n} source(s) added to Locations — check their position and type`:'Nothing to add');
+  if(typeof geoRender==='function') geoRender();
+}
 function geoSrcAbbrOf(v){
   const s=_plStr(v).toUpperCase(), c=_plCode(v), srcs=DB.geo_sources||[]; if(!s) return '';
   const hit=srcs.find(x=>String(x.abbr).toUpperCase()===s)||srcs.find(x=>c&&String(x.code)===c)||srcs.find(x=>x.name&&String(x.name).toUpperCase()===s)
@@ -40018,7 +40067,7 @@ function geoPlantLaneCodes(code){ const m=(DB.real_internal_meta||{}).ship_tos||
 function geoLaneFind(rows,P){
   const up=String(P||'').toUpperCase(), fam=up?geoFamilyOf(up):'';
   const pick=f=>{ const c=rows.filter(f); return c.length?c.slice().sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))||(b.tons||0)-(a.tons||0))[0]:null; };
-  return pick(r=>r.product===up)||(fam?pick(r=>r.product&&geoFamilyOf(r.product)===fam):null)||pick(r=>!r.product)||pick(()=>true);
+  return pick(r=>r.product===up)||(fam?pick(r=>r.product&&(r.product===fam||geoFamilyOf(r.product)===fam)):null)||pick(r=>!r.product)||pick(()=>true);
 }
 let _geoCostIx=null;
 function geoCostIndex(){
@@ -40075,7 +40124,7 @@ function geoCostPanelHTML(inp,th,td,sec,st){
   const fm=geoFreightMeta(), srcs=DB.geo_sources, ix=geoCostIndex();
   const basis=geoFreightBasis();
   const file=fm.file?`<b>Freight lanes</b> ${esc(fm.file)} · read ${esc(String(fm.loaded_at||'').slice(0,16))} — ${_geoFmt(fm.lanes)} trucking lanes (${esc(fm.sheets?.trucking||'')})${fm.transfers?` · ${_geoFmt(fm.transfers)} transfer lanes (${esc(fm.sheets?.transfers||'')})`:' · <span style="color:var(--amber)">no transfer lanes</span>'}${fm.date_min?` · ${esc(fm.date_min)} → ${esc(fm.date_max)}`:''}
-      · rates read as <b>${basis==='load'?'$/load ÷ '+(st.load_t||25)+' t':'$/t'}</b> (${esc(fm.basis_why||'')})${fm.unknown_src&&fm.unknown_src.length?` · <span style="color:var(--amber)">sources not in the list above: ${fm.unknown_src.map(u=>esc(u[0])+' ×'+u[1]).join(', ')}</span>`:''}`
+      · rates read as <b>${basis==='load'?'$/load ÷ '+(st.load_t||25)+' t':'$/t'}</b> (${esc(fm.basis_why||'')})${fm.unknown_src&&fm.unknown_src.length?` · <span style="color:var(--amber)">source codes not in Demand Mapping › Ship points: ${fm.unknown_src.map(u=>esc(u[0])+' ×'+u[1]).join(', ')}</span>`:''}${fm.missing_src&&fm.missing_src.length?` · <span style="color:var(--amber)">lanes read for sources not in the list above: ${fm.missing_src.map(u=>esc(u.abbr)+' ×'+u.n).join(', ')}</span> <span class="tbl-act" style="margin:0" onclick="geoAddMissingSources()">+ Add them</span>`:''}`
     :`<b>Freight lanes</b> — not read yet. Bind Avila-freight.xlsx (tabs trucking and transfers, one row per lane, from the Florida Power BI) in Data Sources › Freight lanes.`;
   const fits=Object.entries(ix.fit).map(([a,f])=>`${esc(a)} $${f.a.toFixed(2)} + $${f.b.toFixed(3)}/mi (${f.n} lanes)`).join(' · ');
   return `${sec('Landed cost')}
