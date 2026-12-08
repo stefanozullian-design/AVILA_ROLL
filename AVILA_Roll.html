@@ -1378,6 +1378,7 @@ select.fi{appearance:none;cursor:pointer;background-image:url("data:image/svg+xm
 #cfgpanel-view #cfg-panel-demandmap{flex:1;max-height:none!important;}
 #cfgpanel-view #cfg-panel-plan{flex:1;max-height:none!important;}
 #cfgpanel-view #cfg-panel-geo{flex:1;max-height:none!important;}
+#cfgpanel-view #cfg-panel-health{flex:1;max-height:none!important;}
 #cfgpanel-view #cfg-panel-datasources{flex:1;min-height:0;overflow-y:auto;}
 /* Simulation Rules — rulebook by area + your rules */
 #cfg-panel-rules{display:flex;flex-direction:column;max-height:72vh;}
@@ -9247,7 +9248,7 @@ function openProductModal(p){
   const curFam=PRODUCT_FAMILY_OF[curCat]||'cement';
 
   showModalContent(`
-    <div class="modal-hdr"><span class="modal-title">${p?'Edit':'New'} Product</span><span class="modal-close" onclick="closeModal()">✕</span></div>
+    <div class="modal-hdr"><span class="modal-title">${p&&!p._new?'Edit':'New'} Product</span><span class="modal-close" onclick="closeModal()">✕</span></div>
     <div class="modal-body">
       <div class="fr">
         <div class="ff"><div class="fl">Name</div><input class="fi" id="pm-name" value="${p?.name||''}" placeholder="e.g. BRS IL(K1)/CLK"></div>
@@ -27205,6 +27206,7 @@ function simCfgHTML(){
     <button style="${tabSty(false)}" id="cfg-tab-demandmap" onclick="_cfgTab('demandmap')">Demand Mapping</button>
     <button style="${tabSty(false)}" id="cfg-tab-plan" onclick="_cfgTab('plan')">Budget Planning</button>
     <button style="${tabSty(false)}" id="cfg-tab-geo" onclick="_cfgTab('geo')">Locations</button>
+    <button style="${tabSty(false)}" id="cfg-tab-health" onclick="_cfgTab('health')">Data Health</button>
     <button style="${tabSty(false)}" id="cfg-tab-ai" onclick="_cfgTab('ai')">AI Agent</button>
   </div>
 
@@ -27281,9 +27283,347 @@ function simCfgHTML(){
  <!-- LOCATIONS PANEL (rendered when opened — see geoRender) -->
   <div id="cfg-panel-geo" style="display:none;max-height:480px;overflow-y:auto"></div>
 
+  <!-- DATA HEALTH PANEL (rendered when opened — see dmRender) -->
+  <div id="cfg-panel-health" style="display:none;max-height:480px;overflow-y:auto"></div>
+
   <!-- AI AGENT PANEL -->
   <div id="cfg-panel-ai" style="display:none;max-height:480px;overflow-y:auto">
     ${aiCfgPanelHTML()}
+  </div>`;
+}
+
+// ═══════════════════════════════════════════════════════
+// DATA MODEL — masters, aliases and integrity (Configuration › Data Health)
+// ═══════════════════════════════════════════════════════
+// The same site and the same product are written several ways across the tables:
+//   Site     facilities.id · facilities.name (BRS) · SAP plant / ship point (4802) ·
+//            the origin code of the sales and freight files (TIT, LOC-SLG)
+//   Product  products.id · products.name (BRS_IL(12)/BLK) · base name without the presentation
+//            (BRS_IL(12), in Locations and Demand Mapping) · the roll name SRC/MOV/PRODUCT/PRES/CLASS
+//            of the sales files · SAP material code
+//   Element  elements.id (demand, campaigns, inventory) · elements.name (Demand Mapping)
+//   Customer geo_shiptos.code (external Ship-To) · internal Sold-To codes of the internal file
+// The masters are DB.facilities, DB.products, DB.elements and DB.geo_shiptos. Every other
+// spelling resolves to them HERE, through what the masters already carry (plant_nos,
+// material_code, the Demand Mapping ship points and materials) and through `aliases` — other
+// names a user confirmed on Data Health (facilities[].aliases, products[].aliases). Nothing
+// guesses: a value resolves exactly or is listed as broken. Aliases are extra fields on rows
+// that already exist, so a copy of the app without this section keeps and ignores them.
+function _dmNorm(s){ return String(s??'').trim().toUpperCase(); }
+// Presentations: the last part of the product names that have one (BLK, PAK). A product name
+// may itself hold a slash (MIA_I/II/BLK), so "the part after the first slash" is not the presentation.
+let _dmPres=new Set(['BLK','PAK']);
+function _dmPresOf(){ const s=new Set(['BLK','PAK']); (DB.products||[]).forEach(p=>{ const a=String(p.name||'').split('/'); if(a.length>1) s.add(_dmNorm(a[a.length-1])); }); return s; }
+// 'MIA_I/II/BLK' → {base:'MIA_I/II', pres:'BLK'} · 'BRS_IL(12)' → {base:'BRS_IL(12)', pres:''}
+function _dmSplit(s){
+  const a=String(s??'').trim().split('/');
+  if(a.length>1&&_dmPres.has(_dmNorm(a[a.length-1]))) return {base:a.slice(0,-1).join('/'), pres:a[a.length-1]};
+  return {base:a.join('/'), pres:''};
+}
+function _dmBase(s){ return _dmNorm(_dmSplit(s).base); }
+// Roll name SRC/MOV/PRODUCT/PRES/CLASS → PRODUCT/PRES (the product may hold a slash:
+// MIA/DEM/MIA_I/II/BLK/INT → MIA_I/II/BLK); anything shorter is returned unchanged.
+function _dmRollProduct(s){
+  const p=String(s??'').split('/');
+  if(p.length>=5) return p.slice(2,-2).join('/')+'/'+p[p.length-2];
+  return String(s??'');
+}
+let _dmIx=null, _dmIxSig='';
+function _dmSig(){
+  const f=DB.facilities||[], p=DB.products||[];
+  return [f.length,p.length,(DB.elements||[]).length,(DB.geo_shiptos||[]).length,(DB.geo_sources||[]).length,
+    (XLMAP?.ship_points||[]).length,(XLMAP?.materials||[]).length,
+    f.map(x=>x.name+(x.aliases||[]).join()+JSON.stringify(x.plant_nos||'')).join('|'),
+    p.map(x=>x.name+(x.aliases||[]).join()+(x.material_code||'')).join('|')].join('#');
+}
+function dmIndex(){
+  const sig=_dmSig(); if(_dmIx&&sig===_dmIxSig) return _dmIx;
+  _dmPres=_dmPresOf();
+  const put=(m,k,v)=>{ k=_dmNorm(k); if(k&&!m.has(k)) m.set(k,v); };
+  // Sites
+  const site=new Map(), facs=DB.facilities||[];
+  facs.forEach(f=>{ put(site,f.id,f); put(site,f.name,f); });
+  facs.forEach(f=>{
+    (f.plant_nos||[]).forEach(n=>put(site,n&&typeof n==='object'?n.code:n,f));
+    if(f.plant_no) put(site,f.plant_no,f);
+    (f.aliases||[]).forEach(a=>put(site,a,f));
+  });
+  (XLMAP?.ship_points||[]).forEach(r=>{ const f=site.get(_dmNorm(r.source)); if(f) put(site,r.code,f); });
+  (DB.geo_sources||[]).forEach(g=>{ const f=site.get(_dmNorm(g.abbr))||site.get(_dmNorm(g.code)); if(f){ put(site,g.abbr,f); put(site,g.code,f); } });
+  // Shipping origins kept only in Locations (purchase points such as an ash source) are sites
+  // too, without a topology: they resolve, marked _geo, so the sales of such an origin are
+  // not reported as broken. Organization lists them on the Data Health page separately.
+  (DB.geo_sources||[]).forEach(g=>{ if(site.has(_dmNorm(g.abbr))) return;
+    const pseudo={id:'geo:'+g.abbr, name:g.abbr, _geo:true, geo:g}; put(site,g.abbr,pseudo); put(site,g.code,pseudo); });
+  // Products: full names, ids, aliases; bases → every product of that base
+  const prod=new Map(), base=new Map(), prods=DB.products||[];
+  const addBase=(k,p)=>{ k=_dmBase(k); if(!k) return; const a=base.get(k)||[]; if(!a.includes(p)) a.push(p); base.set(k,a); };
+  prods.forEach(p=>{ put(prod,p.id,p); put(prod,p.name,p); addBase(p.name,p); });
+  prods.forEach(p=>(p.aliases||[]).forEach(a=>{ put(prod,a,p); addBase(a,p); }));
+  // SAP material codes → product (catalog code on the product, then the Demand Mapping table)
+  const sap=new Map();
+  prods.forEach(p=>_xlCodeList(p.material_code).forEach(c=>{ const k=_xlCatCode(c)?.sap||c; put(sap,k,p); }));
+  (XLMAP?.materials||[]).forEach(r=>{ if(r.action==='skip') return;
+    const p=prod.get(_dmNorm(r.product+(r.pres?'/'+r.pres:'')))||(base.get(_dmBase(r.product))||[])[0];
+    if(p) put(sap,r.code,p); });
+  // Elements and customers
+  const el=new Map(), elName=new Map();
+  (DB.elements||[]).forEach(e=>{ el.set(e.id,e); const k=_dmNorm(e.name); if(k){ const a=elName.get(k)||[]; a.push(e); elName.set(k,a); } });
+  const cust=new Set((DB.geo_shiptos||[]).map(r=>String(r.code)));
+  (DB.real_internal_daily||[]).forEach(r=>{ if(r.sold_to!=null&&r.sold_to!=='') cust.add(String(r.sold_to)); });
+  _dmIxSig=sig; _dmIx={site,prod,base,sap,el,elName,cust};
+  return _dmIx;
+}
+function dmInvalidate(){ _dmIx=null; }
+// Any spelling of a site → its facility row (or null).
+function dmSite(v){ return v==null||v===''?null:dmIndex().site.get(_dmNorm(v))||null; }
+// Any spelling of a product → its product row (or null). A roll name is read as PRODUCT/PRES.
+function dmProduct(v){
+  if(v==null||v==='') return null;
+  const ix=dmIndex(), k=_dmNorm(v);
+  return ix.prod.get(k)||ix.prod.get(_dmNorm(_dmRollProduct(v)))||ix.sap.get(k)||null;
+}
+// A base name without presentation (BRS_IL(12)) → every product of that base.
+function dmProductsOfBase(v){ return dmIndex().base.get(_dmBase(v))||[]; }
+function dmElement(id){ return dmIndex().el.get(id)||null; }
+
+// ── Integrity checks ──────────────────────────────────────
+// Each check reads one field of one table and says which master it must reach. `vals` yields
+// [value, tons] per row (tons 0 when the table has none). Masters themselves are not checked.
+const _dmSkip=v=>v==null||v===''||v===0||v==='0';
+function _dmRows(t,f,tf){ return ()=>(DB[t]||[]).map(r=>[r[f], tf?+r[tf]||0:0]); }
+function _dmMany(t,f){ return ()=>(DB[t]||[]).flatMap(r=>(r[f]||[]).map(x=>[x,0])); }
+const DM_CHECKS=[
+  // Sites
+  {m:'site', t:'real_shipments_daily', f:'origin', key:'sales origin code', vals:_dmRows('real_shipments_daily','origin','volume'), page:'Data Sources › sales file'},
+  {m:'site', t:'real_internal_daily', f:'origin', key:'sales origin code', vals:_dmRows('real_internal_daily','origin','volume'), page:'Data Sources › internal file'},
+  {m:'site', t:'real_freight_lanes', f:'src', key:'origin code', vals:_dmRows('real_freight_lanes','src','tons'), page:'Data Sources › freight file'},
+  {m:'site', t:'real_transfer_lanes', f:'from / to', key:'site code', vals:()=>(DB.real_transfer_lanes||[]).flatMap(r=>[[r.from,+r.tons||0],[r.to,+r.tons||0]]), page:'Data Sources › freight file'},
+  {m:'site', t:'geo_sources', f:'abbr', key:'origin code', info:'not in Organization', vals:_dmRows('geo_sources','abbr'), page:'Locations'},
+  {m:'site', t:'XLMAP.ship_points', f:'source', key:'site code', vals:()=>(XLMAP?.ship_points||[]).map(r=>[r.source,0]), page:'Demand Mapping › Ship points'},
+  {m:'site', t:'forecast_commitments', f:'origin', key:'site code', vals:_dmRows('forecast_commitments','origin'), page:'Sales Detail'},
+  {m:'site', t:'products', f:'facility_id', key:'facility id', vals:_dmRows('products','facility_id'), page:'Products'},
+  {m:'site', t:'demand_points', f:'facility_id', key:'facility id', vals:_dmRows('demand_points','facility_id'), page:'Demand'},
+  {m:'site', t:'rail_movements', f:'from / to facility', key:'facility id', vals:()=>(DB.rail_movements||[]).flatMap(r=>[[r.from_facility_id,0],[r.to_facility_id,0]]), page:'Rail Schedule'},
+  {m:'site', t:'real_inventory_daily', f:'facility_id', key:'facility id', vals:_dmRows('real_inventory_daily','facility_id'), page:'Daily Data'},
+  // Products
+  {m:'product', t:'real_shipments_daily', f:'product', key:'roll name', vals:_dmRows('real_shipments_daily','product','volume'), page:'Data Sources › sales file'},
+  {m:'product', t:'real_internal_daily', f:'product', key:'roll name', vals:_dmRows('real_internal_daily','product','volume'), page:'Data Sources › internal file'},
+  {m:'product', t:'real_county_ship', f:'p', key:'product name', vals:_dmRows('real_county_ship','p','t'), page:'Data Sources › county file'},
+  {m:'product', t:'real_transfers_file_daily', f:'roll_name', key:'roll name', vals:_dmRows('real_transfers_file_daily','roll_name','volume_t'), page:'Data Sources › transfers file'},
+  {m:'product', base:true, t:'sourcing_families', f:'product', key:'base name', vals:_dmRows('sourcing_families','product'), page:'Locations › Product families'},
+  {m:'product', base:true, t:'XLMAP.materials', f:'product', key:'base name', vals:()=>(XLMAP?.materials||[]).filter(r=>r.action!=='skip').map(r=>[r.product,0]), page:'Demand Mapping › Materials'},
+  {m:'product', base:true, t:'geo_sources', f:'products', key:'base name', vals:()=>(DB.geo_sources||[]).flatMap(s=>(s.products||[]).map(x=>[x.product,0])), page:'Locations › origins'},
+  {m:'product', t:'recipes', f:'product_id', key:'product id', vals:_dmRows('recipes','product_id'), page:'Products & Recipes', fix:'recipes'},
+  {m:'product', t:'element_product_capacities', f:'product_id', key:'product id', vals:_dmRows('element_product_capacities','product_id'), page:'Topology'},
+  {m:'product', t:'elements (silo products)', f:'props.products', key:'product id', vals:()=>(DB.elements||[]).flatMap(e=>getSiloProducts(e).map(x=>[x,0])), page:'Topology'},
+  {m:'product', t:'production_campaigns', f:'product_id', key:'product id', vals:()=>(DB.production_campaigns||[]).filter(r=>!String(r.product_id||'').startsWith('__')).map(r=>[r.product_id,0]), page:'Production'},
+  {m:'product', t:'real_production_daily', f:'product_id', key:'product id', vals:_dmRows('real_production_daily','product_id','volume_t'), page:'Data Sources › production file'},
+  {m:'product', t:'real_inventory_daily', f:'product_id', key:'product id', vals:_dmRows('real_inventory_daily','product_id'), page:'Daily Data'},
+  {m:'product', t:'real_rail_daily', f:'product_id', key:'product id', vals:_dmRows('real_rail_daily','product_id'), page:'Daily Data'},
+  {m:'product', t:'real_unloading_daily', f:'product_id', key:'product id', vals:_dmRows('real_unloading_daily','product_id','value'), page:'Daily Data'},
+  {m:'product', t:'real_transfers_daily', f:'product_id', key:'product id', vals:_dmRows('real_transfers_daily','product_id','volume_t'), page:'Daily Data'},
+  {m:'product', t:'vessel_calls', f:'product_id', key:'product id', vals:_dmRows('vessel_calls','product_id','quantity_t'), page:'Vessel Schedule'},
+  {m:'product', t:'rail_movements', f:'product_id', key:'product id', vals:_dmRows('rail_movements','product_id','total_capacity_t'), page:'Rail Schedule'},
+  {m:'product', t:'rail_loading_plan', f:'product_id', key:'product id', vals:_dmRows('rail_loading_plan','product_id'), page:'Rail Schedule'},
+  {m:'product', t:'silo_links', f:'product_id', key:'product id', vals:_dmRows('silo_links','product_id'), page:'Silo Transfers'},
+  {m:'product', t:'mill_policies', f:'product_id', key:'product id', vals:_dmRows('mill_policies','product_id'), page:'Mill policies'},
+  {m:'product', t:'mill_product_focus', f:'products', key:'product id', vals:_dmMany('mill_product_focus','products'), page:'Mill policies'},
+  // Elements
+  {m:'element', t:'demand_values', f:'element_id', key:'element id', vals:_dmRows('demand_values','element_id','value_t'), page:'Demand', fix:'orphans'},
+  {m:'element', t:'demand_points', f:'element_id', key:'element id', vals:_dmRows('demand_points','element_id'), page:'Demand', fix:'orphans'},
+  {m:'element', t:'connections', f:'from / to', key:'element id', vals:()=>(DB.connections||[]).flatMap(r=>[[r.from_element_id,0],[r.to_element_id,0]]), page:'Topology', fix:'connections'},
+  {m:'element', t:'production_campaigns', f:'element_id', key:'element id', vals:_dmRows('production_campaigns','element_id'), page:'Production'},
+  {m:'element', t:'element_product_capacities', f:'element_id', key:'element id', vals:_dmRows('element_product_capacities','element_id'), page:'Topology'},
+  {m:'element', t:'element_maintenance_events', f:'element_id', key:'element id', vals:_dmRows('element_maintenance_events','element_id'), page:'Maintenance'},
+  {m:'element', t:'real_production_daily', f:'element_id', key:'element id', vals:_dmRows('real_production_daily','element_id','volume_t'), page:'Data Sources › production file'},
+  {m:'element', t:'real_inventory_daily', f:'silo_id', key:'element id', vals:_dmRows('real_inventory_daily','silo_id'), page:'Daily Data'},
+  {m:'element', t:'rail_movements', f:'dispatch / berth', key:'element id', vals:()=>(DB.rail_movements||[]).flatMap(r=>[[r.from_dispatch_id,0],[r.to_berth_id,0]]), page:'Rail Schedule'},
+  {m:'element', t:'rail_loading_plan', f:'dispatch_id', key:'element id', vals:_dmRows('rail_loading_plan','dispatch_id'), page:'Rail Schedule'},
+  {m:'element', t:'vessel_calls', f:'berth_element_id', key:'element id', vals:_dmRows('vessel_calls','berth_element_id'), page:'Vessel Schedule'},
+  {m:'element', t:'silo_links', f:'from / to silo', key:'element id', vals:()=>(DB.silo_links||[]).flatMap(r=>[[r.from_silo_id,0],[r.to_silo_id,0]]), page:'Silo Transfers'},
+  {m:'element', t:'mill_policies', f:'element_id', key:'element id', vals:_dmRows('mill_policies','element_id'), page:'Mill policies'},
+  {m:'element', t:'XLMAP.demand_points', f:'name', key:'element name', vals:()=>(XLMAP?.demand_points||[]).map(r=>[r.name,0]), page:'Demand Mapping'},
+  // Customers
+  {m:'customer', t:'real_freight_lanes', f:'ship_to', key:'Ship-To code', vals:_dmRows('real_freight_lanes','ship_to','tons'), page:'Data Sources › freight file'},
+];
+const DM_MASTERS={
+  site:    {label:'Sites',     master:'facilities',   edit:'Organization'},
+  product: {label:'Products',  master:'products',     edit:'Products & Recipes'},
+  element: {label:'Elements',  master:'elements',     edit:'Topology'},
+  customer:{label:'Customers', master:'geo_shiptos',  edit:'Locations file'},
+};
+function _dmResolves(c,v){
+  const ix=dmIndex();
+  if(c.m==='site'){ const f=dmSite(v); return !!f&&!(c.info&&f._geo); }
+  if(c.m==='product') return c.base?dmProductsOfBase(v).length>0:!!dmProduct(v);
+  if(c.m==='element') return c.key==='element name'?ix.elName.has(_dmNorm(v)):ix.el.has(v);
+  if(c.m==='customer') return ix.cust.has(String(v));
+  return true;
+}
+// → [{c, distinct, rows, bad:[{v,rows,t}], badRows, badT}]
+function dmIntegrity(){
+  dmIndex();
+  return DM_CHECKS.map(c=>{
+    const agg=new Map(); let rows=0;
+    let vals=[]; try{ vals=c.vals(); }catch(e){ vals=[]; }
+    vals.forEach(([v,t])=>{ if(_dmSkip(v)) return; rows++; const k=String(v); const a=agg.get(k)||{v,rows:0,t:0}; a.rows++; a.t+=t; agg.set(k,a); });
+    const bad=[...agg.values()].filter(a=>!_dmResolves(c,a.v)).sort((a,b)=>b.t-a.t||b.rows-a.rows);
+    return {c, distinct:agg.size, rows, bad, badRows:bad.reduce((s,a)=>s+a.rows,0), badT:bad.reduce((s,a)=>s+a.t,0)};
+  });
+}
+
+// ── Fixes ─────────────────────────────────────────────────
+// Confirm that a value is another name of a site / product: it becomes an alias on the master.
+function dmAddAlias(kind, value, masterId){
+  const list=kind==='site'?DB.facilities:DB.products;
+  const row=(list||[]).find(r=>r.id===masterId); if(!row||!value) return;
+  const v=kind==='product'?_dmRollProduct(value):String(value);
+  row.aliases=row.aliases||[];
+  if(!row.aliases.some(a=>_dmNorm(a)===_dmNorm(v))) row.aliases.push(v);
+  dmInvalidate(); autoSave(); dmRender();
+  statMsg(`"${v}" is now another name of ${row.name}`);
+}
+function dmDelAlias(kind, masterId, alias){
+  const list=kind==='site'?DB.facilities:DB.products;
+  const row=(list||[]).find(r=>r.id===masterId); if(!row) return;
+  row.aliases=(row.aliases||[]).filter(a=>a!==alias); if(!row.aliases.length) delete row.aliases;
+  dmInvalidate(); autoSave(); dmRender();
+}
+function dmCreateProduct(value){
+  S._editProductIdx=null;
+  openProductModal({name:_dmRollProduct(value), _new:true});
+}
+// Demand left on deleted elements. Values whose old demand point carried the name of an element
+// that exists today (the element was deleted and drawn again) move to it; a day the current
+// element already has is never overwritten.
+function _dmOrphanPlan(){
+  const ix=dmIndex();
+  const oldName={};
+  (DB.demand_points||[]).forEach(d=>{ if(!ix.el.has(d.element_id)&&d.element_name) oldName[d.element_id]=d.element_name; });
+  const target={};
+  Object.entries(oldName).forEach(([id,n])=>{ const c=(ix.elName.get(_dmNorm(n))||[]).filter(e=>e.type==='demand_point'); if(c.length===1) target[id]=c[0].id; });
+  const have=new Set((DB.demand_values||[]).filter(r=>ix.el.has(r.element_id)).map(r=>[r.element_id,r.date,r.source,r.ship_to??''].join('|')));
+  let move=0, moveT=0, clash=0, left=0, leftT=0; const leftIds=new Set(); let dmin='', dmax='';
+  (DB.demand_values||[]).forEach(r=>{
+    if(ix.el.has(r.element_id)) return;
+    const to=target[r.element_id];
+    if(to){ const k=[to,r.date,r.source,r.ship_to??''].join('|'); if(have.has(k)) clash++; else { move++; moveT+=+r.value_t||0; } return; }
+    left++; leftT+=+r.value_t||0; leftIds.add(r.element_id);
+    if(!dmin||r.date<dmin) dmin=r.date; if(!dmax||r.date>dmax) dmax=r.date;
+  });
+  const dpOrphans=(DB.demand_points||[]).filter(d=>!ix.el.has(d.element_id));
+  return {target, move, moveT, clash, left, leftT, leftIds, dmin, dmax, dpOrphans};
+}
+function dmReconnectOrphans(){
+  const pl=_dmOrphanPlan();
+  if(!pl.move&&!Object.keys(pl.target).length){ statMsg('Nothing to reconnect'); return; }
+  if(!confirm(`Reconnect demand of deleted elements to the element that carries the same name today?\n\n`
+    +`• ${pl.move.toLocaleString()} daily values (${Math.round(pl.moveT).toLocaleString()} t) move to the current element\n`
+    +(pl.clash?`• ${pl.clash.toLocaleString()} days the current element already has are left as they are\n`:'')
+    +`• ${Object.keys(pl.target).length} old demand-point settings are retired (the current element keeps its own)`)) return;
+  const ix=dmIndex();
+  const have=new Set((DB.demand_values||[]).filter(r=>ix.el.has(r.element_id)).map(r=>[r.element_id,r.date,r.source,r.ship_to??''].join('|')));
+  DB.demand_values.forEach(r=>{ const to=pl.target[r.element_id]; if(!to) return;
+    const k=[to,r.date,r.source,r.ship_to??''].join('|'); if(have.has(k)) return; r.element_id=to; have.add(k); });
+  // An old demand point whose element now has its own settings row is retired; otherwise it is re-pointed.
+  const hasDp=new Set((DB.demand_points||[]).filter(d=>ix.el.has(d.element_id)).map(d=>d.element_id));
+  DB.demand_points=(DB.demand_points||[]).filter(d=>{ const to=pl.target[d.element_id]; if(!to) return true;
+    if(hasDp.has(to)) return false; d.element_id=to; hasDp.add(to); return true; });
+  _demandCacheInvalidate(); dmInvalidate(); autoSave(); dmRender();
+  if(typeof scheduleSimulation==='function') scheduleSimulation();
+  statMsg(`Reconnected ${pl.move.toLocaleString()} daily demand values`);
+}
+function dmRemoveOrphans(){
+  const pl=_dmOrphanPlan();
+  if(!pl.left&&!pl.dpOrphans.length){ statMsg('No leftovers'); return; }
+  if(!confirm(`Remove what deleted elements left behind?\n\n`
+    +`• ${pl.left.toLocaleString()} daily demand values, ${Math.round(pl.leftT).toLocaleString()} t, ${pl.dmin||'–'} → ${pl.dmax||'–'}, on ${pl.leftIds.size} elements that no longer exist\n`
+    +`• ${pl.dpOrphans.length} demand-point settings of those elements\n\n`
+    +`They are not shown anywhere today. Run "Reconnect" first if some belong to a redrawn element. The scenario's version history keeps the current copy.`)) return;
+  const ix=dmIndex();
+  DB.demand_values=(DB.demand_values||[]).filter(r=>ix.el.has(r.element_id));
+  DB.demand_points=(DB.demand_points||[]).filter(d=>ix.el.has(d.element_id));
+  _demandCacheInvalidate(); dmInvalidate(); autoSave(); dmRender();
+  statMsg('Leftovers removed');
+}
+function dmRemoveRecipes(){
+  const ix=dmIndex(), bad=(DB.recipes||[]).filter(r=>!ix.prod.has(_dmNorm(r.product_id)));
+  if(!bad.length) return;
+  if(!confirm(`Remove ${bad.length} recipe lines of ${new Set(bad.map(r=>r.product_id)).size} products that no longer exist?`)) return;
+  DB.recipes=DB.recipes.filter(r=>ix.prod.has(_dmNorm(r.product_id)));
+  autoSave(); dmRender(); statMsg(`${bad.length} recipe lines removed`);
+}
+function dmRemoveConnections(){
+  const ix=dmIndex(), bad=(DB.connections||[]).filter(c=>!ix.el.has(c.from_element_id)||!ix.el.has(c.to_element_id));
+  if(!bad.length) return;
+  if(!confirm(`Remove ${bad.length} arrows that point to deleted elements?`)) return;
+  DB.connections=DB.connections.filter(c=>ix.el.has(c.from_element_id)&&ix.el.has(c.to_element_id));
+  autoSave(); dmRender(); statMsg(`${bad.length} arrows removed`);
+}
+
+// ── Page ──────────────────────────────────────────────────
+const _dmUi={open:{}};
+function dmRender(){ const el=document.getElementById('cfg-panel-health'); if(el&&el.offsetParent!==null) el.innerHTML=dmPanelHTML(); }
+function dmToggle(i){ _dmUi.open[i]=!_dmUi.open[i]; dmRender(); }
+function dmPanelHTML(){
+  const res=dmIntegrity();
+  const fmtT=t=>t?Math.round(t).toLocaleString()+' t':'';
+  const th='padding:5px 8px;font-size:8px;letter-spacing:.8px;text-transform:uppercase;color:var(--text-dim);text-align:center;border-bottom:1px solid var(--border)';
+  const td='padding:5px 8px;text-align:center;border-bottom:1px solid var(--border)';
+  const cards=Object.entries(DM_MASTERS).map(([m,d])=>{
+    const rs=res.filter(r=>r.c.m===m&&!r.c.info), nBad=rs.reduce((s,r)=>s+r.bad.length,0);
+    const nRows=(m==='site'?DB.facilities:m==='product'?DB.products:m==='element'?DB.elements:DB.geo_shiptos||[]).length;
+    return `<div style="border:1px solid var(--border);border-left:3px solid ${nBad?'var(--amber)':'var(--green)'};padding:8px 12px;min-width:170px">
+      <div style="font-size:8px;letter-spacing:1px;text-transform:uppercase;color:var(--text-dim)">${d.label} · master: ${d.master}</div>
+      <div style="font-size:15px;margin:3px 0">${nRows.toLocaleString()}</div>
+      <div style="color:${nBad?'var(--amber)':'var(--green)'}">${nBad?`${nBad} value${nBad>1?'s':''} reach nothing`:'✓ every reference resolves'}</div>
+      <div style="color:var(--text-dim);font-size:8px;margin-top:2px">edited in ${d.edit}</div></div>`;
+  }).join('');
+  const facOpts=(DB.facilities||[]).slice().sort((a,b)=>a.name.localeCompare(b.name)).map(f=>`<option value="${esc(f.id)}">${esc(f.name)}</option>`).join('');
+  const prodOpts=(DB.products||[]).slice().sort((a,b)=>a.name.localeCompare(b.name)).map(p=>`<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+  const action=(r,b)=>{
+    const val=JSON.stringify(String(b.v)).replace(/"/g,'&quot;');
+    if(r.c.m==='site') return `<select class="fi" style="width:auto;font-size:9px;padding:2px" onchange="if(this.value)dmAddAlias('site',${val},this.value)"><option value="">same site as…</option>${facOpts}</select>`;
+    if(r.c.m==='product') return `<select class="fi" style="width:auto;font-size:9px;padding:2px" onchange="if(this.value)dmAddAlias('product',${val},this.value)"><option value="">same product as…</option>${prodOpts}</select>
+      ${r.c.base?'':`<span class="tbl-act" style="margin:0 0 0 6px" onclick="dmCreateProduct(${val})">+ new product</span>`}`;
+    return '';
+  };
+  const fixBtn=r=>{
+    if(!r.bad.length) return '';
+    if(r.c.fix==='orphans') return `<span class="tbl-act" style="margin:0" onclick="event.stopPropagation();dmReconnectOrphans()">Reconnect by name</span> <span class="tbl-act" style="margin:0;color:var(--red)" onclick="event.stopPropagation();dmRemoveOrphans()">Remove leftovers…</span>`;
+    if(r.c.fix==='recipes') return `<span class="tbl-act" style="margin:0;color:var(--red)" onclick="event.stopPropagation();dmRemoveRecipes()">Remove…</span>`;
+    if(r.c.fix==='connections') return `<span class="tbl-act" style="margin:0;color:var(--red)" onclick="event.stopPropagation();dmRemoveConnections()">Remove…</span>`;
+    return '';
+  };
+  const rowsHTML=res.map((r,i)=>({r,i})).filter(x=>x.r.rows).sort((a,b)=>(b.r.bad.length&&!b.r.c.info?1:0)-(a.r.bad.length&&!a.r.c.info?1:0)||b.r.badT-a.r.badT||b.r.bad.length-a.r.bad.length).map(({r,i})=>{
+    const ok=!r.bad.length, open=!!_dmUi.open[i]&&!ok, info=!!r.c.info;
+    let h=`<tr style="${ok?'color:var(--text-dim)':'cursor:pointer'}" ${ok?'':`onclick="dmToggle(${i})"`}>
+      <td style="${td};text-align:left">${ok?'':`<span style="display:inline-block;width:10px">${open?'▾':'▸'}</span>`}${esc(r.c.t)}<span style="color:var(--text-dim)">.${esc(r.c.f)}</span></td>
+      <td style="${td}">${DM_MASTERS[r.c.m].label}</td><td style="${td}">${esc(r.c.key)}</td>
+      <td style="${td}">${r.distinct.toLocaleString()}</td>
+      <td style="${td};color:${ok?'var(--green)':info?'var(--amber)':'var(--red)'}" ${info?`title="Origins that exist only in Locations — ${esc(r.c.info)}. Not an error: add them in Organization when they need a topology."`:''}>${ok?'✓':r.bad.length.toLocaleString()+(info?' '+esc(r.c.info):'')}</td>
+      <td style="${td}">${ok?'':r.badRows.toLocaleString()}</td><td style="${td}">${ok?'':fmtT(r.badT)}</td>
+      <td style="${td};color:var(--text-dim)">${esc(r.c.page)}</td><td style="${td}">${fixBtn(r)}</td></tr>`;
+    if(open){
+      h+=`<tr><td colspan="9" style="padding:4px 8px 10px 26px;border-bottom:1px solid var(--border)">
+        <table style="border-collapse:collapse;width:auto"><tr><th style="${th};text-align:left">Value not found</th><th style="${th}">Rows</th><th style="${th}">Tons</th><th style="${th}"></th></tr>
+        ${r.bad.slice(0,60).map(b=>`<tr><td style="${td};text-align:left">${esc(String(b.v))}</td><td style="${td}">${b.rows.toLocaleString()}</td><td style="${td}">${fmtT(b.t)}</td><td style="${td};text-align:left">${action(r,b)}</td></tr>`).join('')}
+        ${r.bad.length>60?`<tr><td colspan="4" style="${td};color:var(--text-dim)">… ${r.bad.length-60} more</td></tr>`:''}
+        </table></td></tr>`;
+    }
+    return h;
+  }).join('');
+  const aliasRows=[...(DB.facilities||[]).filter(f=>(f.aliases||[]).length).map(f=>['site',f]),...(DB.products||[]).filter(p=>(p.aliases||[]).length).map(p=>['product',p])];
+  const aliasHTML=aliasRows.length?`<div style="margin-top:16px;font-size:8px;letter-spacing:1px;text-transform:uppercase;color:var(--text-dim)">Other names confirmed here</div>
+    <table style="border-collapse:collapse;margin-top:4px"><tr><th style="${th};text-align:left">Master</th><th style="${th}">Other names</th></tr>
+    ${aliasRows.map(([k,row])=>`<tr><td style="${td};text-align:left">${k==='site'?'Site':'Product'} · ${esc(row.name)}</td><td style="${td}">${row.aliases.map(a=>`<span style="border:1px solid var(--border2);padding:1px 6px;margin:0 3px;white-space:nowrap">${esc(a)} <span style="cursor:pointer;color:var(--red)" onclick="dmDelAlias('${k}','${esc(row.id)}',${JSON.stringify(a).replace(/"/g,'&quot;')})">✕</span></span>`).join('')}</td></tr>`).join('')}</table>`:'';
+  return `<div style="padding:12px 16px;font-family:var(--mono);font-size:9px">
+    <div style="color:var(--text-dim);margin-bottom:10px;max-width:900px">Every table points to four masters — sites, products, elements and customers. A value that reaches no master is invisible to the pages that join on it.
+      Fix it at the source (the master, or the file), or say here that it is another name of something that exists.</div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">${cards}</div>
+    <table style="border-collapse:collapse;width:100%"><tr><th style="${th};text-align:left">Table . field</th><th style="${th}">Points to</th><th style="${th}">Written as</th><th style="${th}">Values</th><th style="${th}">Not found</th><th style="${th}">Rows</th><th style="${th}">Tons</th><th style="${th}">Comes from</th><th style="${th}"></th></tr>${rowsHTML}</table>
+    ${aliasHTML}
   </div>`;
 }
 
@@ -27305,6 +27645,8 @@ function _cfgTab(tab){
   if(tab==='plan') planRender();
   document.getElementById('cfg-panel-geo').style.display=tab==='geo'?'':'none';
   if(tab==='geo') geoRender();
+  document.getElementById('cfg-panel-health').style.display=tab==='health'?'':'none';
+  if(tab==='health') dmRender();
   document.getElementById('cfg-panel-ai').style.display=tab==='ai'?'':'none';
   const tabStyActive=`padding:7px 16px;font-family:var(--mono);font-size:10px;cursor:pointer;border:none;background:transparent;border-bottom:2px solid var(--green);color:var(--green);letter-spacing:.5px;text-transform:uppercase`;
   const tabStyInactive=`padding:7px 16px;font-family:var(--mono);font-size:10px;cursor:pointer;border:none;background:transparent;border-bottom:2px solid transparent;color:var(--text-dim);letter-spacing:.5px;text-transform:uppercase`;
@@ -27314,6 +27656,7 @@ function _cfgTab(tab){
   document.getElementById('cfg-tab-demandmap').style.cssText=tab==='demandmap'?tabStyActive:tabStyInactive;
   document.getElementById('cfg-tab-plan').style.cssText=tab==='plan'?tabStyActive:tabStyInactive;
   document.getElementById('cfg-tab-geo').style.cssText=tab==='geo'?tabStyActive:tabStyInactive;
+  document.getElementById('cfg-tab-health').style.cssText=tab==='health'?tabStyActive:tabStyInactive;
   document.getElementById('cfg-tab-ai').style.cssText=tab==='ai'?tabStyActive:tabStyInactive;
 }
 
@@ -32761,7 +33104,8 @@ function switchTopSection(section){
       {label:'Data Sources',view:'cfgpanel',tab:'datasources'},
       {label:'Demand Mapping',view:'cfgpanel',tab:'demandmap'},
       {label:'Budget Planning',view:'cfgpanel',tab:'plan'},
-      {label:'Locations',view:'cfgpanel',tab:'geo'}
+      {label:'Locations',view:'cfgpanel',tab:'geo'},
+      {label:'Data Health',view:'cfgpanel',tab:'health'}
     ]
   };
   const items=tabs[section]||[];
@@ -39466,6 +39810,7 @@ function geoEnsure(){
   if(!Array.isArray(DB.real_transfer_lanes)) DB.real_transfer_lanes=[];
   if(!DB.real_freight_meta||typeof DB.real_freight_meta!=='object') DB.real_freight_meta={};
   if(!Array.isArray(DB.distance_overrides)) DB.distance_overrides=[];
+  _geoFamKeyRepair();
   if(!Array.isArray(DB.sourcing_settings)||!DB.sourcing_settings.length) DB.sourcing_settings=[{...GEO_DEFAULTS}];
 }
 function geoSettings(){ geoEnsure(); return {...GEO_DEFAULTS,...DB.sourcing_settings[0]}; }
@@ -39482,9 +39827,13 @@ function geoMiles(src,site){
 }
 
 // "BRS/DEM/BRS_IL(12)/BLK/INT" → product BRS_IL(12), presentation BLK
+// A product name may hold a slash itself (MIA/DEM/MIA_I/II/BLK/INT is MIA_I/II in BLK), so a
+// roll name is read from both ends: SRC/MOV first, PRES/CLASS last, the product in between.
 function geoProdParts(name){
   const s=String(name||'').split('/');
-  return s.length>=4?{product:s[2],pres:s[3]}:{product:s[0]||'',pres:''};
+  if(s.length>=5) return {product:s.slice(2,-2).join('/'), pres:s[s.length-2]};
+  if(s.length===4) return {product:s[2],pres:s[3]};
+  return {product:_dmSplit(name).base||'',pres:''};
 }
 // BRS_IL(12) → IL · MIA_IL(08) → IL · TITAN_IL(10) → IL — the starting guess; the
 // Product families table overrides it (e.g. to keep IL(08) apart).
@@ -39762,6 +40111,21 @@ function geoAddJobsite(code,name){
   if(DB.geo_jobsites.some(j=>String(j.code)===String(code))){ statMsg('Plant '+code+' already listed'); return; }
   DB.geo_jobsites.push({code:String(code),name:name||String(code),city:'',lat,lon,precision:'M',active:true});
   if(typeof autoSave==='function') autoSave(); geoRender(); statMsg('Plant '+code+' added');
+}
+// Product-family rows written before roll names were read from both ends carry a cut name
+// (MIA_I for MIA_I/II). Such a row moves to the full name once — only when the cut name is not
+// sold itself, exactly one sold product starts with it, and that product has no row yet.
+let _geoFamRepairSig='';
+function _geoFamKeyRepair(){
+  const fams=DB.sourcing_families, ships=DB.real_shipments_daily||[];
+  if(!Array.isArray(fams)||!fams.length||!ships.length) return;
+  const sig=ships.length+'|'+fams.length+'|'+fams.map(f=>f.product).join(); if(sig===_geoFamRepairSig) return;
+  const sold=new Set(ships.map(r=>geoProdParts(r.product).product).filter(Boolean)); let n=0;
+  fams.forEach(f=>{ const P=String(f.product||''); if(!P||P.includes('/')||sold.has(P)) return;
+    const full=[...sold].filter(x=>x.includes('/')&&x.split('/')[0]===P);
+    if(full.length===1&&!fams.some(g=>g.product===full[0])){ f.product=full[0]; n++; } });
+  if(n){ _geoCostIx=null; _geoCatMemo=null; }
+  _geoFamRepairSig=ships.length+'|'+fams.length+'|'+fams.map(f=>f.product).join();
 }
 function geoAddFamilies(){
   geoEnsure();
