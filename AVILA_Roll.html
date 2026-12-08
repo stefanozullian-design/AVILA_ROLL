@@ -27625,6 +27625,27 @@ function _dmOrphanPlan(){
   const dpOrphans=(DB.demand_points||[]).filter(d=>!ix.el.has(d.element_id));
   return {target, move, moveT, clash, left, leftT, leftIds, dmin, dmax, dpOrphans};
 }
+// Per deleted element: its old name, the dates it holds, and the element that carries the same
+// product/presentation/class today (if any) with how many of those days it already has.
+let _dmOiMemo=null, _dmOiGen=-1;
+function _dmOrphanInfo(){
+  const ix=dmIndex(); if(_dmOiMemo&&_dmOiGen===ix.gen) return _dmOiMemo;
+  const name={}; (DB.demand_points||[]).forEach(d=>{ if(!ix.el.has(d.element_id)&&d.element_name) name[d.element_id]=d.element_name; });
+  const tail=n=>{ const p=String(n||'').split('/'); return _dmNorm(p.length>=5?p.slice(2).join('/'):n); };
+  const curByTail=new Map(); (DB.elements||[]).forEach(e=>{ if(e.type!=='demand_point') return; const k=tail(e.name); if(!curByTail.has(k)) curByTail.set(k,[]); curByTail.get(k).push(e); });
+  const days=new Map(), info={};
+  (DB.demand_values||[]).forEach(r=>{
+    if(ix.el.has(r.element_id)){ if(!days.has(r.element_id)) days.set(r.element_id,new Set()); days.get(r.element_id).add(r.date); return; }
+    const o=info[r.element_id]||(info[r.element_id]={name:name[r.element_id]||'', dmin:'', dmax:'', dates:[]});
+    if(!o.dmin||r.date<o.dmin) o.dmin=r.date; if(!o.dmax||r.date>o.dmax) o.dmax=r.date; o.dates.push(r.date);
+  });
+  Object.values(info).forEach(o=>{
+    const cands=o.name?(curByTail.get(tail(o.name))||[]):[];
+    const ds=new Set(o.dates); let cov=0; ds.forEach(d=>{ if(cands.some(e=>days.get(e.id)?.has(d))) cov++; });
+    o.days=ds.size; o.cov=cov; o.today=cands.map(e=>e.name); delete o.dates;
+  });
+  _dmOiMemo=info; _dmOiGen=ix.gen; return info;
+}
 function dmReconnectOrphans(){
   const pl=_dmOrphanPlan();
   if(!pl.move&&!Object.keys(pl.target).length){ statMsg('Nothing to reconnect'); return; }
@@ -27676,6 +27697,21 @@ function dmRemoveConnections(){
 const _dmUi={open:{}};
 function dmRender(){ const el=document.getElementById('cfg-panel-health'); if(el&&el.offsetParent!==null) el.innerHTML=dmPanelHTML(); }
 function dmToggle(i){ _dmUi.open[i]=!_dmUi.open[i]; dmRender(); }
+function _dmOrphanListHTML(r,th,td,fmtT){
+  const oi=_dmOrphanInfo(); let dup=0, dupT=0, hist=0, histT=0;
+  const rows=r.bad.map(b=>{ const o=oi[b.v]||{name:'',days:0,cov:0,today:[]};
+    const full=o.days&&o.cov===o.days, part=o.cov&&!full;
+    if(full){ dup++; dupT+=b.t; } else if(!o.today.length){ hist++; histT+=b.t; }
+    const verdict=full?`<span style="color:var(--green)">already in ${esc(o.today.join(', '))} — duplicate</span>`
+      :part?`<span style="color:var(--amber)">${o.cov} of ${o.days} days already in ${esc(o.today.join(', '))}</span>`
+      :o.today.length?`<span style="color:var(--amber)">${esc(o.today.join(', '))} has none of these days</span>`
+      :`<span style="color:var(--text-dim)">no demand point sells this today — history only</span>`;
+    return `<tr><td style="${td};text-align:left">${o.name?esc(o.name):'<span style="color:var(--text-dim)">(name unknown)</span>'} <span style="color:var(--text-dim)">${esc(String(b.v))}</span></td><td style="${td}">${b.rows.toLocaleString()}</td><td style="${td}">${fmtT(b.t)}</td><td style="${td}">${esc(o.dmin||'')} → ${esc(o.dmax||'')}</td><td style="${td};text-align:left">${verdict}</td></tr>`; });
+  return `<div style="color:var(--text-dim);margin:2px 0 6px;max-width:900px">Demand saved on elements that were deleted. No page or the simulation reads it.
+    ${dup} element${dup===1?'':'s'} (${fmtT(dupT)}) are duplicates — the current point already has those days. ${hist} (${fmtT(histT)}) belong to products no demand point carries today.</div>
+    <table style="border-collapse:collapse;width:auto"><tr><th style="${th};text-align:left">Old element</th><th style="${th}">Rows</th><th style="${th}">Tons</th><th style="${th}">Dates</th><th style="${th};text-align:left">Today</th></tr>
+    ${rows.slice(0,150).join('')}${rows.length>150?`<tr><td colspan="5" style="${td};color:var(--text-dim)">… ${rows.length-150} more</td></tr>`:''}</table>`;
+}
 function dmPanelHTML(){
   const res=dmIntegrity();
   const fmtT=t=>t?Math.round(t).toLocaleString()+' t':'';
@@ -27717,9 +27753,9 @@ function dmPanelHTML(){
       <td style="${td};color:var(--text-dim)">${esc(r.c.page)}</td><td style="${td}">${fixBtn(r)}</td></tr>`;
     if(open){
       h+=`<tr><td colspan="9" style="padding:4px 8px 10px 26px;border-bottom:1px solid var(--border)">
-        <table style="border-collapse:collapse;width:auto"><tr><th style="${th};text-align:left">Value not found</th><th style="${th}">Rows</th><th style="${th}">Tons</th><th style="${th}"></th></tr>
+        ${r.c.fix==='orphans'?_dmOrphanListHTML(r,th,td,fmtT):`<table style="border-collapse:collapse;width:auto"><tr><th style="${th};text-align:left">Value not found</th><th style="${th}">Rows</th><th style="${th}">Tons</th><th style="${th}"></th></tr>
         ${r.bad.slice(0,60).map(b=>`<tr><td style="${td};text-align:left">${esc(String(b.v))}</td><td style="${td}">${b.rows.toLocaleString()}</td><td style="${td}">${fmtT(b.t)}</td><td style="${td};text-align:left">${action(r,b)}</td></tr>`).join('')}
-        ${r.bad.length>60?`<tr><td colspan="4" style="${td};color:var(--text-dim)">… ${r.bad.length-60} more</td></tr>`:''}
+        ${r.bad.length>60?`<tr><td colspan="4" style="${td};color:var(--text-dim)">… ${r.bad.length-60} more</td></tr>`:''}`}
         </table></td></tr>`;
     }
     return h;
