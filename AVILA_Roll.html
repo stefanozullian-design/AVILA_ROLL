@@ -3750,7 +3750,10 @@ function renderLocDetail(type,id){
         <option ${record.status==='active'?'selected':''}>active</option>
         <option ${record.status==='inactive'?'selected':''}>inactive</option>
         <option ${record.status==='construction'?'selected':''}>construction</option>
-      </select></div>`;
+      </select></div>
+    <div class="loc-field" style="grid-column:1/-1"><div class="loc-field-label">Other names</div>
+      <input class="loc-field-input" id="ld-fac-aliases" value="${esc((record.aliases||[]).join(', '))}" placeholder="How files write this site when it is not its name or a code above — e.g. TITAN S, comma-separated">
+      <div style="font-family:var(--mono);font-size:8px;color:var(--text-dim);margin-top:3px">Sales, freight and Locations files that write this site another way reach it through these (see Configuration › Data Health).</div></div>`;
   }
 
   // Contracted limits — the only "capacity" a purchased source has. Blank means
@@ -3868,6 +3871,9 @@ function saveLocNode(type,id){
   if(type==='facility'){
     const pcs=readPlantCodeRows('ld');
     if(pcs){ setFacPlantCodes(rec,pcs); var pcClash=plantCodeConflicts(pcs,rec.id); }
+    const alEl=document.getElementById('ld-fac-aliases');
+    if(alEl){ const al=[...new Set(alEl.value.split(/[,;]+/).map(x=>x.trim()).filter(x=>x&&_dmNorm(x)!==_dmNorm(name)))];
+      if(al.length) rec.aliases=al; else delete rec.aliases; dmInvalidate(); }
     const typeWas=rec.type;
     rec.type=document.getElementById('ld-fac-type')?.value||rec.type;
     rec.status=document.getElementById('ld-fac-status')?.value||rec.status;
@@ -27429,8 +27435,14 @@ function _dmSig(){
     f.map(x=>x.name+(x.aliases||[]).join()+JSON.stringify(x.plant_nos||'')).join('|'),
     p.map(x=>x.name+(x.aliases||[]).join()+(x.material_code||'')).join('|')].join('#');
 }
+// The signature is computed once per task (a page render, a check over thousands of rows),
+// not per call; edits made through this section call dmInvalidate().
+let _dmSigTask=null;
 function dmIndex(){
-  const sig=_dmSig(); if(_dmIx&&sig===_dmIxSig) return _dmIx;
+  if(_dmIx&&_dmSigTask!==null) return _dmIx;
+  const sig=_dmSig();
+  if(_dmSigTask===null){ _dmSigTask=sig; queueMicrotask(()=>{ _dmSigTask=null; }); }
+  if(_dmIx&&sig===_dmIxSig) return _dmIx;
   _dmPres=_dmPresOf();
   const put=(m,k,v)=>{ k=_dmNorm(k); if(k&&!m.has(k)) m.set(k,v); };
   // Sites
@@ -27468,7 +27480,7 @@ function dmIndex(){
   _dmIxSig=sig; _dmIx={site,prod,base,sap,el,elName,cust,pname,gen:(_dmIx?.gen||0)+1};
   return _dmIx;
 }
-function dmInvalidate(){ _dmIx=null; }
+function dmInvalidate(){ _dmIx=null; _dmSigTask=null; }
 // ' ⚠ n' — how many checks have values that reach nothing (for the tab label); '' when all resolve.
 function _dmBadge(){ try{ const n=dmIntegrity().filter(r=>r.bad.length&&!r.c.info).length; return n?' ⚠ '+n:''; }catch(e){ return ''; } }
 // Any spelling of a site → its facility row (or null).
@@ -40015,6 +40027,18 @@ function geoSourceState(abbr,famKey,from,to){
 
 // The check itself. Week = the 7 days before dateStr (the report date). With FOB costs and freight lanes loaded it
 // compares landed $/t (mode 'cost'); without them, road miles (mode 'miles').
+// A sales origin code → the abbreviation of its Locations origin: the code itself when Locations
+// has it, otherwise the ONE Locations origin that is the same site (through the site's SAP codes
+// and the other names confirmed on Data Health). Unknown or ambiguous (TIT ↔ TITAN N and S) → unchanged.
+const _geoOrgMemo=new Map(); let _geoOrgSig='';
+function geoOriginAbbr(o){
+  const gs=DB.geo_sources||[], ix=dmIndex(), sig=ix.gen+'|'+gs.length;
+  if(sig!==_geoOrgSig){ _geoOrgMemo.clear(); _geoOrgSig=sig; }
+  if(_geoOrgMemo.has(o)) return _geoOrgMemo.get(o);
+  let out=o;
+  if(o&&!gs.some(s=>s.abbr===o)){ const f=dmSite(o); if(f){ const c=gs.filter(s=>dmSite(s.abbr)===f); if(c.length===1) out=c[0].abbr; } }
+  _geoOrgMemo.set(o,out); return out;
+}
 function geoSourcingCheck(dateStr,overrides){
   geoEnsure();
   const st=geoSettings(), to=_addDays(dateStr,-1), from=_addDays(dateStr,-7), stockFrom=_addDays(from,-(st.lookback_days||28));
@@ -40027,8 +40051,8 @@ function geoSourcingCheck(dateStr,overrides){
   // a source "ships" a product family if it shipped it to anyone within the lookback window — and which products of it
   const stocks={}, prodsAt={};
   [all,ships===all?[]:ships].forEach(a=>a.forEach(r=>{ if(r.date<stockFrom||r.date>to) return; const fk=geoFamKey(r.product);
-    (stocks[r.origin]=stocks[r.origin]||new Set()).add(fk);
-    const P=geoProdParts(r.product).product; if(P){ const m=prodsAt[r.origin]=prodsAt[r.origin]||{}; (m[fk]=m[fk]||new Set()).add(P.toUpperCase()); } }));
+    (stocks[geoOriginAbbr(r.origin)]=stocks[geoOriginAbbr(r.origin)]||new Set()).add(fk);
+    const P=geoProdParts(r.product).product; if(P){ const m=prodsAt[geoOriginAbbr(r.origin)]=prodsAt[geoOriginAbbr(r.origin)]||{}; (m[fk]=m[fk]||new Set()).add(P.toUpperCase()); } }));
   // products added by hand to a source (Locations › Sources): it can supply them even if it has not shipped them yet
   DB.geo_sources.forEach(s=>(s.products||[]).forEach(x=>{ const P=String(x.product||'').toUpperCase(); if(!P) return;
     const fk=geoFamilyOf(P)+(x.pres?' '+x.pres:''); (stocks[s.abbr]=stocks[s.abbr]||new Set()).add(fk);
@@ -40043,10 +40067,10 @@ function geoSourcingCheck(dateStr,overrides){
     if(srcCodes.has(code)) return;                     // to another of our sources = a transfer, not a plant
     intT+=t;
     if(!sites[code]){ const u=unlocated[code]=unlocated[code]||{code,name:geoPlantName(r),t:0}; u.t+=t; return; }
-    if(!srcBy[r.origin]){ unknownSrc[r.origin]=(unknownSrc[r.origin]||0)+t; return; }
+    if(!srcBy[geoOriginAbbr(r.origin)]){ unknownSrc[geoOriginAbbr(r.origin)]=(unknownSrc[geoOriginAbbr(r.origin)]||0)+t; return; }
     const g=groups[code+'|'+fk]=groups[code+'|'+fk]||{code,fk,byOrigin:{},prod:{}};
-    g.byOrigin[r.origin]=(g.byOrigin[r.origin]||0)+t;
-    const pk=r.origin+'|'+geoProdParts(r.product).product.toUpperCase(); g.prod[pk]=(g.prod[pk]||0)+t;
+    g.byOrigin[geoOriginAbbr(r.origin)]=(g.byOrigin[geoOriginAbbr(r.origin)]||0)+t;
+    const pk=geoOriginAbbr(r.origin)+'|'+geoProdParts(r.product).product.toUpperCase(); g.prod[pk]=(g.prod[pk]||0)+t;
   });
 
   const rows=[]; let evalT=0, nearT=0, unkT=0;
@@ -40122,7 +40146,7 @@ function geoCatalogBlock(){
   const sites=Object.fromEntries(DB.geo_jobsites.filter(j=>j.active!==false&&_geoHasXY(j)).map(j=>[String(j.code),{...j,lat:+j.lat,lon:+j.lon}]));
   const plants={}, stocks={}, isInt={};
   const add=k=>{ plants[k]=Object.fromEntries(srcs.map(s=>[s.abbr,geoMiles(s,sites[k]).mi])); };
-  [all,ships===all?[]:ships].forEach(a=>a.forEach(r=>{ if(r.date>=stockFrom) (stocks[r.origin]=stocks[r.origin]||new Set()).add(geoFamKey(r.product)); }));
+  [all,ships===all?[]:ships].forEach(a=>a.forEach(r=>{ if(r.date>=stockFrom) (stocks[geoOriginAbbr(r.origin)]=stocks[geoOriginAbbr(r.origin)]||new Set()).add(geoFamKey(r.product)); }));
   if(plantData) ships.forEach(r=>{
     if(r.date<since) return;
     const k=geoPlantCode(r); if(plants[k]||!sites[k]||srcCodes.has(k)) return;
