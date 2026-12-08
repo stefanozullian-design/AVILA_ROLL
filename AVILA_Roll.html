@@ -39667,7 +39667,12 @@ function geoMapSVG(o){
   o.sources.forEach(s=>{ const p=P(s.lat,s.lon), right=p[0]<-7240;
     const twins=o.sources.filter(t=>{ const q=P(t.lat,t.lon); return Math.hypot(q[0]-p[0],q[1]-p[1])<10; });
     const dy=(twins.indexOf(s)-(twins.length-1)/2)*13;
-    out.push(`<rect x="${(p[0]-4.5).toFixed(1)}" y="${(p[1]-4.5).toFixed(1)}" width="9" height="9" rx="1.5" fill="${c.ink}" stroke="${c.surf}" stroke-width="1.5" vector-effect="non-scaling-stroke"><title>${esc(s.abbr)} — ${esc(s.name||'')}</title></rect>`);
+    // plant = red square · terminal = blue square · purchase = red triangle
+    const kind=typeof geoSrcKind==='function'?geoSrcKind(s):'plant', col=kind==='terminal'?(c.srcTerm||'#2f6fd0'):(c.srcPlant||'#d23a3a');
+    const tip=`<title>${esc(s.abbr)} — ${esc(s.name||'')} (${kind})</title>`;
+    out.push(kind==='purchase'
+      ?`<polygon points="${p[0].toFixed(1)},${(p[1]-6).toFixed(1)} ${(p[0]+5.5).toFixed(1)},${(p[1]+4.5).toFixed(1)} ${(p[0]-5.5).toFixed(1)},${(p[1]+4.5).toFixed(1)}" fill="${col}" stroke="${c.surf}" stroke-width="1.5" stroke-linejoin="round" vector-effect="non-scaling-stroke">${tip}</polygon>`
+      :`<rect x="${(p[0]-4.5).toFixed(1)}" y="${(p[1]-4.5).toFixed(1)}" width="9" height="9" rx="1.5" fill="${col}" stroke="${c.surf}" stroke-width="1.5" vector-effect="non-scaling-stroke">${tip}</rect>`);
     out.push(`<text x="${(p[0]+(right?-8:8)).toFixed(1)}" y="${(p[1]+4+dy).toFixed(1)}" text-anchor="${right?'end':'start'}" font-size="12" font-weight="700" fill="${c.ink}" stroke="${c.surf}" stroke-width="3" paint-order="stroke" font-family="system-ui,sans-serif">${esc(s.abbr)}</text>`); });
   (o.flows||[]).forEach(f=>{ const p=P(f.lat,f.lon), col=f.status==='opp'?c.oppBadge:f.status==='con'?c.conBadge:c.reviewBadge;
     out.push(`<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="7.5" fill="${col}" stroke="${c.surf}" stroke-width="1.5" vector-effect="non-scaling-stroke"/>`);
@@ -39933,11 +39938,11 @@ function geoPanelHTML(){
         ${sec('Sources — shipment origins')}
         <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Origin')}${th('Ship point')}${th('Name')}${th('Type')}${th('Handling $/t')}${th('Lat')}${th('Lon')}</tr></thead><tbody>
         ${srcs.map(s=>`<tr>${td(chk('geo_sources',s.abbr,s.active))}${td('<b>'+esc(s.abbr)+'</b>')}${td(esc(s.code))}${td(esc(s.name||''))}
-          ${td(`<select class="fi" style="padding:2px 4px;font-size:10px" onchange="geoSet('geo_sources','${esc(s.abbr)}','type',this.value)"><option value="plant"${geoSrcKind(s)==='plant'?' selected':''}>plant</option><option value="terminal"${geoSrcKind(s)==='terminal'?' selected':''}>terminal</option></select>`)}
+          ${td(`<select class="fi" style="padding:2px 4px;font-size:10px" onchange="geoSet('geo_sources','${esc(s.abbr)}','type',this.value)"><option value="plant"${geoSrcKind(s)==='plant'?' selected':''}>plant</option><option value="terminal"${geoSrcKind(s)==='terminal'?' selected':''}>terminal</option><option value="purchase"${geoSrcKind(s)==='purchase'?' selected':''}>purchase</option></select>`)}
           ${td(geoSrcKind(s)==='terminal'?inp('geo_sources',s.abbr,'handling',s.handling,'60px','$/t'):'<span style="color:var(--text-dim)">—</span>')}
           ${td(inp('geo_sources',s.abbr,'lat',s.lat,'80px'))}${td(inp('geo_sources',s.abbr,'lon',s.lon,'80px'))}</tr>`).join('')}
         </tbody></table>
-        <div class="fhint">Origins are the Ship-point sources in Demand Mapping. TITAN S/N are purchased supply — off by default; tick them to include. Handling is the $/t through a terminal, added to our own product transferred there.</div>
+        <div class="fhint">Origins are the Ship-point sources in Demand Mapping. TITAN S/N are purchased supply — off by default; tick them to include. Type: <b>plant</b> makes our own product (a product named after it, BRS_IL(12), is costed from it plus the transfer when it leaves from elsewhere) · <b>terminal</b> adds its handling $/t · <b>purchase</b> is third-party supply bought where it is picked up: no handling, no transfer. On the map: plant ■ red · terminal ■ blue · purchase ▲ red.</div>
 
         ${geoCostPanelHTML(inp,th,td,sec,st)}
 
@@ -40004,7 +40009,7 @@ function geoPanelHTML(){
 //   sourcing_families.fob  FOB $/t of a product segment (BRS_IL(12)): the product's name carries the plant that makes it, so one FOB per
 //                        product. A purchased or imported product (TITAN_IL(10)) gets its delivered price. From a terminal, our own product
 //                        costs the plant's FOB + the transfer lane + the terminal's handling; any product shipped from a terminal pays its handling.
-//   geo_sources.handling $/t through a terminal (empty at plants); geo_sources.type plant | terminal.
+//   geo_sources.handling $/t through a terminal (empty at plants); geo_sources.type plant | terminal | purchase (third-party supply: no handling, never the maker of a product).
 //   real_freight_lanes   { src, ship_to, product, base, fsc, acc, tons, loads, date }  Avila-freight.xlsx, tab trucking: one row per lane
 //   real_transfer_lanes  { from, to, product, mode, base, fsc, tons, date }            tab transfers: plant → terminal lanes
 //   real_freight_meta    { file, loaded_at, lanes, transfers, basis, basis_why, date_min, date_max, sheets, cols, unknown_src }
@@ -40015,8 +40020,8 @@ function geoPerT(v){ const n=_geoNum(v); if(n==null) return 0; return geoFreight
 const _geoR2=v=>v==null?null:Math.round(v*100)/100;
 // plant | terminal: the Sources sheet's type, else the Roll's facility, else the name
 function geoSrcKind(s){
-  const t=String(s.type||'').toLowerCase(); if(t) return /term/.test(t)?'terminal':'plant';
-  const f=(DB.facilities||[]).find(x=>x.name===s.abbr); if(f&&f.type) return f.type==='plant'?'plant':'terminal';
+  const t=String(s.type||'').toLowerCase(); if(t) return /term/.test(t)?'terminal':/purch|trad|buy|compra/.test(t)?'purchase':'plant';
+  const f=(DB.facilities||[]).find(x=>x.name===s.abbr); if(f&&f.type) return f.type==='plant'?'plant':f.type==='purchased'?'purchase':'terminal';
   return /terminal/i.test(s.name||'')?'terminal':'plant';
 }
 // the plant that makes a product, from its prefix (BRS_IL(12) → BRS) when that prefix is one of our plants
@@ -40054,7 +40059,7 @@ function geoAddMissingSources(){
   let n=0;
   miss.forEach(m=>{ if(have.has(m.abbr)) return;
     const j=(m.codes||[]).map(c=>sites.get(String(c))).find(x=>x&&_geoHasXY(x))||null;
-    const row={abbr:m.abbr,code:String((m.codes||[])[0]||''),name:j?j.name:m.abbr,active:true,type:'trading'};
+    const row={abbr:m.abbr,code:String((m.codes||[])[0]||''),name:j?j.name:m.abbr,active:true,type:'purchase'};
     if(j){ row.lat=+j.lat; row.lon=+j.lon; }
     DB.geo_sources.push(row); have.add(m.abbr); n++; });
   if(DB.real_freight_meta) DB.real_freight_meta.missing_src=miss.filter(m=>!have.has(m.abbr));
