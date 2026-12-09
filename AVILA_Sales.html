@@ -5688,8 +5688,32 @@ function _dsHideWriteBlockedBanner(onlySlot){ const b=document.getElementById('d
 // VERSION HISTORY — dated, immutable snapshots in a folder the user picks once.
 // A manual Save always drops one; autosave-driven snapshots are throttled.
 // ═══════════════════════════════════════════════════════════════════════
-const SC_HIST_THROTTLE_MS = 20*60*1000;
-const SC_HIST_KEEP = 60;
+const SC_HIST_THROTTLE_MS = 60*60*1000; // autosave-driven snapshots: at most one per hour
+// Tiered retention for automatic snapshots (tag null). Tagged snapshots (manual Save,
+// merge conflict, restore point before switching scenario) are never pruned here.
+//   - last 24 h: keep every automatic snapshot
+//   - 1 to 14 days old: keep the newest one of each calendar day
+//   - 14 days to 12 weeks old: keep the newest one of each week (weeks start Monday)
+//   - older than 12 weeks: delete
+const SC_HIST_TIER_ALL_MS  = 24*60*60*1000;
+const SC_HIST_TIER_DAY_MS  = 14*24*60*60*1000;
+const SC_HIST_TIER_WEEK_MS = 12*7*24*60*60*1000;
+function _scHistToDelete(found, now){
+  now=now||Date.now();
+  const p=n=>String(n).padStart(2,'0');
+  const dayKey=d=>`${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;
+  const weekKey=d=>{ const m=new Date(d.getFullYear(),d.getMonth(),d.getDate()); m.setDate(m.getDate()-((m.getDay()+6)%7)); return 'w'+dayKey(m); };
+  const autos=found.filter(f=>!f.tag).sort((a,b)=>b.date-a.date); // newest first
+  const seen=new Set(), del=[];
+  for(const f of autos){
+    const age=now-f.date.getTime();
+    if(age<SC_HIST_TIER_ALL_MS) continue;
+    if(age>=SC_HIST_TIER_WEEK_MS){ del.push(f.name); continue; }
+    const k=age<SC_HIST_TIER_DAY_MS?dayKey(f.date):weekKey(f.date);
+    if(seen.has(k)) del.push(f.name); else seen.add(k);
+  }
+  return del;
+}
 function _scSanitize(s){ return String(s||'').replace(/[\\/:*?"<>|]/g,'').trim()||'Scenario'; }
 function _scHistPrefix(m){ return _scSanitize(m.name)+'__'; }
 function _scHistFileName(m, tag){
@@ -5746,11 +5770,9 @@ async function scWriteSnapshot(id, payloadText, tag){
 }
 async function scPruneHistory(dir, prefix){
   try{
-    const names=[];
-    for await (const [name,h] of dir.entries()){ if(h.kind==='file'&&name.startsWith(prefix)&&name.endsWith('.json')) names.push(name); }
-    names.sort();
-    const excess=names.length-SC_HIST_KEEP;
-    if(excess>0) for(const name of names.slice(0,excess)){ try{ await dir.removeEntry(name); }catch(e){} }
+    const found=[];
+    for await (const [name,h] of dir.entries()){ if(h.kind!=='file') continue; const p=_scHistParse(name, prefix); if(p) found.push(p); }
+    for(const name of _scHistToDelete(found)){ try{ await dir.removeEntry(name); }catch(e){} }
   }catch(e){}
 }
 async function scMaybeSnapshot(id, payloadText, {forced}={}){
