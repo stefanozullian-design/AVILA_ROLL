@@ -27547,7 +27547,7 @@ const DM_CHECKS=[
   {m:'element', t:'element_product_capacities', f:'element_id', key:'element id', vals:_dmRows('element_product_capacities','element_id'), page:'Topology'},
   {m:'element', t:'element_maintenance_events', f:'element_id', key:'element id', vals:_dmRows('element_maintenance_events','element_id'), page:'Maintenance'},
   {m:'element', t:'real_production_daily', f:'element_id', key:'element id', vals:_dmRows('real_production_daily','element_id','volume_t'), page:'Data Sources › production file'},
-  {m:'element', t:'real_inventory_daily', f:'silo_id', key:'element id', vals:_dmRows('real_inventory_daily','silo_id'), page:'Daily Data'},
+  {m:'element', t:'real_inventory_daily', f:'silo_id', key:'element id', vals:_dmRows('real_inventory_daily','silo_id'), page:'Daily Data', fix:'inventory'},
   {m:'element', t:'rail_movements', f:'dispatch / berth', key:'element id', vals:()=>(DB.rail_movements||[]).flatMap(r=>[[r.from_dispatch_id,0],[r.to_berth_id,0]]), page:'Rail Schedule'},
   {m:'element', t:'rail_loading_plan', f:'dispatch_id', key:'element id', vals:_dmRows('rail_loading_plan','dispatch_id'), page:'Rail Schedule'},
   {m:'element', t:'vessel_calls', f:'berth_element_id', key:'element id', vals:_dmRows('vessel_calls','berth_element_id'), page:'Vessel Schedule'},
@@ -27678,6 +27678,21 @@ function dmRemoveOrphans(){
   _demandCacheInvalidate(); dmInvalidate(); autoSave(); dmRender();
   statMsg('Leftovers removed');
 }
+// A product whose site was deleted: point it at the site chosen (all products on that old id).
+function dmSetProductFac(oldId,newId){
+  const ps=(DB.products||[]).filter(x=>String(x.facility_id)===String(oldId)); if(!ps.length) return;
+  ps.forEach(x=>{ x.facility_id=newId; });
+  dmInvalidate(); autoSave(); dmRender(); statMsg(`${ps.map(x=>x.name).join(', ')} → ${(DB.facilities.find(f=>f.id===newId)||{}).name||newId}`);
+}
+// Inventory readings on silos that were deleted: no page shows them.
+function dmRemoveInvOrphans(){
+  const ix=dmIndex(), bad=(DB.real_inventory_daily||[]).filter(r=>!ix.el.has(r.silo_id));
+  if(!bad.length) return;
+  const ds=bad.map(r=>r.date).sort();
+  if(!confirm(`Remove ${bad.length} inventory readings (${ds[0]} → ${ds[ds.length-1]}) on ${new Set(bad.map(r=>r.silo_id)).size} silos that no longer exist?\n\nNo page shows them today.`)) return;
+  DB.real_inventory_daily=DB.real_inventory_daily.filter(r=>ix.el.has(r.silo_id));
+  dmInvalidate(); autoSave(); dmRender(); statMsg(`${bad.length} inventory readings removed`);
+}
 function dmRemoveRecipes(){
   const ix=dmIndex(), bad=(DB.recipes||[]).filter(r=>!ix.prod.has(_dmNorm(r.product_id)));
   if(!bad.length) return;
@@ -27730,14 +27745,26 @@ function dmPanelHTML(){
   const prodOpts=(DB.products||[]).slice().sort((a,b)=>a.name.localeCompare(b.name)).map(p=>`<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
   const action=(r,b)=>{
     const val=JSON.stringify(String(b.v)).replace(/"/g,'&quot;');
+    if(r.c.t==='products'&&r.c.f==='facility_id'){
+      const on=(DB.products||[]).filter(x=>String(x.facility_id)===String(b.v)).map(x=>x.name);
+      return `<span style="color:var(--text-dim)">on ${esc(on.join(', '))} —</span> <select class="fi" style="width:auto;font-size:9px;padding:2px" onchange="if(this.value)dmSetProductFac(${val},this.value)"><option value="">made at…</option>${facOpts}</select>`; }
     if(r.c.m==='site') return `<select class="fi" style="width:auto;font-size:9px;padding:2px" onchange="if(this.value)dmAddAlias('site',${val},this.value)"><option value="">same site as…</option>${facOpts}</select>`;
     if(r.c.m==='product') return `<select class="fi" style="width:auto;font-size:9px;padding:2px" onchange="if(this.value)dmAddAlias('product',${val},this.value)"><option value="">same product as…</option>${prodOpts}</select>
       ${r.c.base?'':`<span class="tbl-act" style="margin:0 0 0 6px" onclick="dmCreateProduct(${val})">+ new product</span>`}`;
     return '';
   };
+  // Checks with no per-value action: one line saying where the values are fixed
+  const whereHTML=r=>{
+    if(r.c.m==='site'||r.c.m==='product') return '';
+    const w=r.c.m==='customer'?'These Ship-To codes are not in the Locations file (Avila_Locations.xlsx, sheet Ship-tos) — usually new customers. Add them there with their position and import the file again in Locations; until then their freight cost is still used, they only lack a place on the map.'
+      :r.c.fix==='inventory'?'Readings on silos that were deleted. No page shows them; Remove… takes them out.'
+      :r.c.fix?'':'Fixed where the values come from: '+r.c.page+'.';
+    return w?`<div style="color:var(--text-dim);margin:2px 0 6px;max-width:900px">${esc(w)}</div>`:'';
+  };
   const fixBtn=r=>{
     if(!r.bad.length) return '';
     if(r.c.fix==='orphans') return `<span class="tbl-act" style="margin:0" onclick="event.stopPropagation();dmReconnectOrphans()">Reconnect by name</span> <span class="tbl-act" style="margin:0;color:var(--red)" onclick="event.stopPropagation();dmRemoveOrphans()">Remove leftovers…</span>`;
+    if(r.c.fix==='inventory') return `<span class="tbl-act" style="margin:0;color:var(--red)" onclick="event.stopPropagation();dmRemoveInvOrphans()">Remove…</span>`;
     if(r.c.fix==='recipes') return `<span class="tbl-act" style="margin:0;color:var(--red)" onclick="event.stopPropagation();dmRemoveRecipes()">Remove…</span>`;
     if(r.c.fix==='connections') return `<span class="tbl-act" style="margin:0;color:var(--red)" onclick="event.stopPropagation();dmRemoveConnections()">Remove…</span>`;
     return '';
@@ -27753,7 +27780,7 @@ function dmPanelHTML(){
       <td style="${td};color:var(--text-dim)">${esc(r.c.page)}</td><td style="${td}">${fixBtn(r)}</td></tr>`;
     if(open){
       h+=`<tr><td colspan="9" style="padding:4px 8px 10px 26px;border-bottom:1px solid var(--border)">
-        ${r.c.fix==='orphans'?_dmOrphanListHTML(r,th,td,fmtT):`<table style="border-collapse:collapse;width:auto"><tr><th style="${th};text-align:left">Value not found</th><th style="${th}">Rows</th><th style="${th}">Tons</th><th style="${th}"></th></tr>
+        ${r.c.fix==='orphans'?_dmOrphanListHTML(r,th,td,fmtT):`${whereHTML(r)}<table style="border-collapse:collapse;width:auto"><tr><th style="${th};text-align:left">Value not found</th><th style="${th}">Rows</th><th style="${th}">Tons</th><th style="${th}"></th></tr>
         ${r.bad.slice(0,60).map(b=>`<tr><td style="${td};text-align:left">${esc(String(b.v))}</td><td style="${td}">${b.rows.toLocaleString()}</td><td style="${td}">${fmtT(b.t)}</td><td style="${td};text-align:left">${action(r,b)}</td></tr>`).join('')}
         ${r.bad.length>60?`<tr><td colspan="4" style="${td};color:var(--text-dim)">… ${r.bad.length-60} more</td></tr>`:''}`}
         </table></td></tr>`;
