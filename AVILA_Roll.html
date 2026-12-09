@@ -36394,10 +36394,35 @@ async function scManualSave(){
 //     doesn't spam the folder.
 //   - Nothing is prompted automatically — the folder is opt-in per scenario
 //     (📂 Choose folder…) so this stays silent until the user asks for it.
-//   - Retention: oldest snapshots beyond SC_HIST_KEEP are pruned on write.
+//   - Retention: tiered (see _scHistToDelete) for automatic snapshots; manual,
+//     conflict and restore-point snapshots are never pruned automatically.
 // ═══════════════════════════════════════════════════════════════════════
-const SC_HIST_THROTTLE_MS = 20*60*1000; // autosave-driven snapshots: at most one per 20 min
-const SC_HIST_KEEP = 60;                 // retention cap per scenario folder
+const SC_HIST_THROTTLE_MS = 60*60*1000; // autosave-driven snapshots: at most one per hour
+// Tiered retention for automatic snapshots (tag null). Tagged snapshots (manual Save,
+// merge conflict, restore point before switching scenario) are never pruned here.
+//   - last 24 h: keep every automatic snapshot
+//   - 1 to 14 days old: keep the newest one of each calendar day
+//   - 14 days to 12 weeks old: keep the newest one of each week (weeks start Monday)
+//   - older than 12 weeks: delete
+const SC_HIST_TIER_ALL_MS  = 24*60*60*1000;
+const SC_HIST_TIER_DAY_MS  = 14*24*60*60*1000;
+const SC_HIST_TIER_WEEK_MS = 12*7*24*60*60*1000;
+function _scHistToDelete(found, now){
+  now=now||Date.now();
+  const p=n=>String(n).padStart(2,'0');
+  const dayKey=d=>`${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;
+  const weekKey=d=>{ const m=new Date(d.getFullYear(),d.getMonth(),d.getDate()); m.setDate(m.getDate()-((m.getDay()+6)%7)); return 'w'+dayKey(m); };
+  const autos=found.filter(f=>!f.tag).sort((a,b)=>b.date-a.date); // newest first
+  const seen=new Set(), del=[];
+  for(const f of autos){
+    const age=now-f.date.getTime();
+    if(age<SC_HIST_TIER_ALL_MS) continue;
+    if(age>=SC_HIST_TIER_WEEK_MS){ del.push(f.name); continue; }
+    const k=age<SC_HIST_TIER_DAY_MS?dayKey(f.date):weekKey(f.date);
+    if(seen.has(k)) del.push(f.name); else seen.add(k);
+  }
+  return del;
+}
 
 function _scSanitize(s){ return String(s||'').replace(/[\\/:*?"<>|]/g,'').trim()||'Scenario'; }
 // Snapshots are identified by the scenario's stable ID, embedded as a `__<id>__`
@@ -36477,7 +36502,7 @@ async function scWriteSnapshot(id, payloadText, tag){
     return true;
   }catch(e){ console.warn('SC snapshot write',e); return false; }
 }
-// Prune to SC_HIST_KEEP for THIS scenario only. Takes the meta record (not a name
+// Prune by the tiered rules for THIS scenario only. Takes the meta record (not a name
 // prefix) so it prunes exactly the set the history panel lists — sharing a folder
 // with another scenario can no longer make one delete the other's snapshots.
 async function scPruneHistory(dir, m){
@@ -36487,9 +36512,7 @@ async function scPruneHistory(dir, m){
       if(h.kind!=='file') continue;
       const p=_scHistParse(name, m); if(p) found.push(p);
     }
-    found.sort((a,b)=>a.date-b.date); // oldest first
-    const excess=found.length-SC_HIST_KEEP;
-    if(excess>0) for(const f of found.slice(0,excess)){ try{ await dir.removeEntry(f.name); }catch(e){} }
+    for(const name of _scHistToDelete(found)){ try{ await dir.removeEntry(name); }catch(e){} }
   }catch(e){ /* permission lapsed or folder unavailable — skip pruning this round */ }
 }
 // Decide whether this write should also drop a snapshot (see header comment
@@ -40911,6 +40934,9 @@ function _wrBuild(asofStr, regions){
   const wd=i=>(dt(i).getUTCDay()+6)%7;                       // Mon = 0
   const NOW=idx(asofStr)-1, W0=NOW-6, W1=NOW+14, NK=6;        // 7 real end-of-day points, then 14 forecast days
   const IDX=[]; for(let i=W0;i<=W1;i++) IDX.push(i);
+  // the inventory charts run further: to the end of the month, and never less than +15 days
+  const _eom=(()=>{ const d=dt(NOW); return idx(d.getUTCFullYear()+'-'+p2(d.getUTCMonth()+1)+'-'+p2(new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,0)).getUTCDate())); })();
+  const WX=Math.max(NOW+15,_eom), IDXX=[]; for(let i=W0;i<=WX;i++) IDXX.push(i);
   const NWD=new Set((DB.non_working_days||[]).map(n=>n.date));
   const offday=i=>wd(i)>=5||NWD.has(iso(i));
   const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'], DOW=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
@@ -40965,7 +40991,8 @@ function _wrBuild(asofStr, regions){
     const short=[]; IDX.forEach((i,k)=>{ if(k>NK&&gap(i)>0.5) short.push(k); });
     const uns=sum(rows.map(r=>sum(IDX.slice(NK+1).map(i=>Math.max(0,g(r.req,i)-g(r.srv,i))))));
     const fc=ser.slice(NK+1), low=Math.min(...fc), over=cap>0&&Math.max(...fc)>cap*1.001;
-    return {label:label||plabel(p0),col:col(p0),cap:R(cap),min:R(mn),series:ser.map(R),pts,lastReal:last,chan,short,uns:R(uns),now:R(ser[NK]),low:R(low),lowK:NK+1+fc.indexOf(low),
+    const serX=IDXX.map(i=>invAt(silos,i)), fcX=serX.slice(NK+1), lowX=Math.min(...fcX), shortX=[]; IDXX.forEach((i,k)=>{ if(k>NK&&gap(i)>0.5) shortX.push(k); });
+    return {label:label||plabel(p0),col:col(p0),cap:R(cap),min:R(mn),series:ser.map(R),seriesX:serX.map(R),shortX,lowX:R(lowX),lowKX:NK+1+fcX.indexOf(lowX),pts,lastReal:last,chan,short,uns:R(uns),now:R(ser[NK]),low:R(low),lowK:NK+1+fc.indexOf(low),
       wk:R(ser[NK]-invAt(silos,NOW-7)),status:uns>0.5?'crit':(((mn>0&&low<mn)||over)?'warn':'good'),over,
       dem7:R(sum(rows.map(r=>{ let t=0; for(let i=NOW+1;i<NOW+8;i++) t+=g(r.req,i); return t; }))),demL7:R(sum(rows.map(r=>{ let t=0; for(let i=W0;i<=NOW;i++) t+=g(r.req,i); return t; })))};
   }
@@ -41001,12 +41028,12 @@ function _wrBuild(asofStr, regions){
       const top=Math.max(0,...Object.values(rm)), cs=[]; for(let i=NOW-n+1;i<=NOW;i++) if(i>=0) cs.push(cell(e,i));
       const cnt={}; cs.forEach(c=>{ if(c.p) cnt[c.p]=(cnt[c.p]||0)+1; }); const usual=Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a])[0];
       let made=0, pot=0; cs.forEach(c=>{ made+=c.o; pot+=rm[c.p||usual]||top; });
-      return {tpd:cs.length?made/cs.length:null, pct:pot>0?made/pot:null}; };
+      return {tpd:cs.length?made/cs.length:null, pct:pot>0?made/pot:null, n:cs.length}; };
     const U=units.map(e=>{ const cells=IDX.map(i=>cell(e,i)), cp=caps(e).map(c=>num(c.capacity_tpd)), rated=cp.length?Math.max(...cp):0;
-      const fc7=sum(cells.slice(NK+1,NK+8).map(c=>c.o)), p7=perf(e,7), p15=perf(e,15);
+      const fc7=sum(cells.slice(NK+1,NK+8).map(c=>c.o)), p7=perf(e,7), p15=perf(e,15), p365=perf(e,365);
       return {name:e.name,type:e.type,cells:cells.map(c=>({s:(c.d&&c.o<=0)?c.d:(c.p||'idle'),pm:(c.d&&c.o>0)?c.d:null,o:c.o,lab:c.p?plabel(c.p):null,col:c.p?col(c.p):null})),
         real7:R(sum(cells.slice(0,NK+1).map(c=>c.o))),fc7:R(fc7),rated,
-        tpd7:p7.tpd==null?null:R(p7.tpd),pct7:p7.pct==null?null:Math.round(p7.pct*100),pct15:p15.pct==null?null:Math.round(p15.pct*100),tpdN:R(fc7/7)}; });
+        tpd7:p7.tpd==null?null:R(p7.tpd),pct7:p7.pct==null?null:Math.round(p7.pct*100),pct15:p15.pct==null?null:Math.round(p15.pct*100),pct365:p365.pct==null?null:Math.round(p365.pct*100),n365:p365.n,tpdN:R(fc7/7)}; });
     const mills=units.filter(e=>e.type==='finish_mill'), kilns=units.filter(e=>e.type==='kiln');
     const made=(pid,i)=>sum(mills.filter(e=>hist('millProductHistory',e.id,i)===pid).map(e=>num(hist('millOutputHistory',e.id,i))));
     const kiln=i=>sum(kilns.map(e=>num(hist('kilnProdHistory',e.id,i))));
@@ -41173,6 +41200,7 @@ function _wrBuild(asofStr, regions){
   const runs=DB.simulation_runs||[];
   return {asof:asofStr,asofLabel:DOW[(A.getUTCDay()+6)%7]+' '+A.getUTCDate()+' '+MON[A.getUTCMonth()]+' '+A.getUTCFullYear(),week:_isoWeek(new Date(asofStr+'T00:00:00')),month:MON[A.getUTCMonth()],lyMonth:LYM.label,
     days:IDX.map(i=>({d:dt(i).getUTCDate(),w:DOW[wd(i)],off:offday(i),lab:dt(i).getUTCDate()+' '+MON[dt(i).getUTCMonth()]})),nk:NK,
+    daysX:IDXX.map(i=>({d:dt(i).getUTCDate(),w:DOW[wd(i)],off:offday(i),lab:dt(i).getUTCDate()+' '+MON[dt(i).getUTCMonth()]})),eomK:_eom-W0,
     scenario:(typeof SC!=='undefined'&&SC.activeId&&SC.meta[SC.activeId]&&SC.meta[SC.activeId].name)||'unsaved scenario',
     simRun:runs.length?String(runs[runs.length-1].run_at||'').slice(0,16).replace('T',' '):'',
     fresh:{production:maxDate(DB.real_production_daily,r=>num(r.volume_t)>0),shipments:maxDate(DB.real_shipments_daily),inventory:maxDate(DB.real_inventory_daily)},
@@ -41500,7 +41528,11 @@ svg text{font-family:var(--sans)}
 @media print{
   @page{size:letter;margin:0}
   :root{--page:#fff;--surf:#fff;--ink:#1b2433;--ink2:#566176;--grid:#e6eaf0;--axis:#c2cbd8;--line:#dbe1e9;--ilx:#1d64c9;--spc:#f47230;--il8:#00a383;--clk:#8792a5;--opc:#6a4ce2;--c4:#c2418a;--warnfill:#f3dcc0;--stop:#1b2433;--stoptx:#fff;--pm:#cfd6e0}
-  body{padding:0}.bar,.after,.tools{display:none}.sheet{box-shadow:none;break-after:page}.outer{max-width:none;gap:0}
+  html,body{margin:0;padding:0}.bar,.after,.tools{display:none}.outer{max-width:none;gap:0;display:block}
+  /* one sheet = one sheet of paper: no gap between sheets (it added up and pushed later pages over) */
+  .scroll,.scroll + .scroll{margin:0!important;overflow:visible}
+  .sheet{box-shadow:none;width:8.5in;height:11in;break-inside:avoid;break-after:page;page-break-after:always}
+  .pg:last-child .sheet{break-after:auto;page-break-after:auto}
 }
 
 .sheet{gap:13px}
@@ -41599,7 +41631,10 @@ const foot=()=>`<div class="foot"><span>Generated from AVILA Roll scenario “${
 const charts=[]; let RG='', SZ={H:150,RH:26}, uid=0;
 
 // Inventory chart: real (solid) to the report date, forecast (dashed) after it. Real readings are ringed dots.
-function invChart(el,g,H){
+function invChart(el,g0,H){
+  // extended series (to month end) when the report carries one
+  const ext=!!(g0.seriesX&&DATA.daysX), g=ext?Object.assign({},g0,{series:g0.seriesX,short:g0.shortX,low:g0.lowX,lowK:g0.lowKX}):g0, days=ext?DATA.daysX:DATA.days, K=days.length;
+  const dfull=k=>days[k].w+' '+days[k].lab;
   const W=el.clientWidth||220, tl=Math.max(g.txtL.length,g.txtR.length), m={l:2,r:8,t:14+tl*10.5+4,b:15};
   const peak=Math.max(...g.series,g.min,1), off=g.cap>peak*2.2, top=off?peak*1.3:Math.max(g.cap,peak);   // a nearly empty silo is drawn off the capacity scale so the line stays readable
   const x=k=>m.l+k/(K-1)*(W-m.l-m.r), y=v=>H-m.b-(v/top)*(H-m.t-m.b), base=y(0);
@@ -41620,7 +41655,10 @@ function invChart(el,g,H){
   g.pts.forEach(p=>{s+=`<circle cx="${x(p.k)}" cy="${y(Math.min(p.v,top))}" r="3.5" fill="var(--surf)" stroke="${g.col}" stroke-width="2"><title>Reading ${dfull(p.k)}: ${fmt(p.v)} t${p.part?' (not all silos)':''}</title></circle>`;});
   const lab=(k,txt)=>{const cx=x(k),cy=y(g.series[k]),a=cx>W-50?'end':'middle',up=cy-8>m.t+6; return `<circle cx="${cx}" cy="${cy}" r="3.5" fill="${g.col}" stroke="var(--surf)" stroke-width="2"/><text x="${cx}" y="${up?cy-7:cy+14}" text-anchor="${a}" font-size="10" font-weight="600" fill="var(--ink)">${txt}</text>`;};
   if(g.series[g.lowK]<g.series[NK]) s+=lab(g.lowK,fmt(g.low)); else s+=lab(K-1,fmt(g.series[K-1]));
-  s+=`<text x="${m.l}" y="${H-2}" font-size="9.5" fill="var(--ink2)">${days[0].lab}</text><text x="${x(NK)}" y="${H-2}" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--ink)">${days[NK].lab}</text><text x="${W-m.r}" y="${H-2}" text-anchor="end" font-size="9.5" fill="var(--ink2)">${days[K-1].lab}</text>`;
+  // x axis: −7 d, today, then +7, +15 and end of month as faint dotted guides (merged when two fall within 2 days)
+  const tk=[[NK+7,'+7'],[NK+15,'+15']], ek=ext?DATA.eomK:null; if(ek!=null&&ek>NK&&ek<K){ const near=tk.find(t=>Math.abs(t[0]-ek)<=2); if(near){ near[1]+=' · EOM'; } else tk.push([ek,'EOM']); }
+  s+=`<text x="${m.l}" y="${H-2}" font-size="9.5" fill="var(--ink2)">−7 d</text><text x="${x(NK)}" y="${H-2}" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--ink)">Today</text>`;
+  tk.filter(t=>t[0]<K).sort((a,b)=>a[0]-b[0]).forEach(([k,t])=>{ const cx=x(k), a=cx>W-24?'end':'middle'; s+=`<line x1="${cx}" x2="${cx}" y1="${m.t}" y2="${base}" stroke="var(--axis)" stroke-width="1" stroke-dasharray="2 3" opacity=".8"/><text x="${cx}" y="${H-2}" text-anchor="${a}" font-size="9.5" fill="var(--ink2)"><title>${dfull(k)}</title>${t}</text>`; });
   s+=`<line class="xh" y1="${m.t}" y2="${base}" stroke="var(--ink2)" visibility="hidden"/><rect x="0" y="0" width="${W}" height="${H}" fill="transparent"/></svg><div class="tip" hidden></div>`;
   el.innerHTML=s;
   const svg=el.querySelector('svg'),tip=el.querySelector('.tip'),xh=svg.querySelector('.xh');
@@ -41636,15 +41674,15 @@ const invCard=(g,H)=>{const id='c'+(uid++); charts.push([id,g,H]);
 
 // Production strip: one row per kiln, mill and packer; real days left of the divider, plan right of it.
 function gantt(units){
-  const W=736,L=62,R=196,RH=SZ.RH,T=26,cw=(W-L-R)/K,H=T+units.length*RH+2;
-  const X1=W-R+52, X2=W-R+96, XA=W-R+106, X3=W-R+144;   // right ends: t/d last 7 · % 7 d · arrow · % 15 d · (t/d next 7 at W)
+  const W=736,L=62,R=236,RH=SZ.RH,T=26,cw=(W-L-R)/K,H=T+units.length*RH+2;
+  const X1=W-R+52, X2=W-R+96, XA=W-R+106, X3=W-R+144, X4=W-R+186;   // right ends: t/d last 7 · % 7 d · arrow · % 15 d · % 12 m · (t/d next 7 at W)
   const FILL={repair:'var(--stop)',maint:'var(--stop)',pm:'var(--pm)',inv:'none',idle:'none',starved:'var(--warnfill)'}, NAME={repair:'Repair',maint:'Outage',pm:'PM',inv:'Inv. control',idle:'',starved:'No clinker'};
   let s=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Production by unit: last 7 days real, next 14 days planned">`;
   for(let k=0;k<K;k++){ if(days[k].off) s+=`<rect x="${L+k*cw}" y="${T}" width="${cw}" height="${units.length*RH}" fill="var(--grid)" opacity=".6"/>`;
     s+=`<text x="${L+k*cw+cw/2}" y="10" text-anchor="middle" font-size="8.5" fill="var(--ink2)">${days[k].w[0]}</text><text x="${L+k*cw+cw/2}" y="21" text-anchor="middle" font-size="9.5" fill="var(--ink2)">${days[k].d}</text>`; }
   const hd=(x,t,y,mid)=>`<text x="${x}" y="${y}" ${mid?'text-anchor="middle"':'text-anchor="end"'} font-size="9" fill="var(--ink2)">${t}</text>`;
-  s+=hd(X1,'t/day',10)+hd(X1,'last 7 d',21)+hd((X2+X3)/2-12,'% of rated',10,true)+hd(X2,'7 d',21)+hd(X3,'15 d',21)+hd(W,'t/day',10)+hd(W,'next 7 d',21)
-    +`<line x1="${X2-26}" x2="${X3}" y1="13.5" y2="13.5" stroke="var(--axis)"/>`;
+  s+=hd(X1,'t/day',10)+hd(X1,'last 7 d',21)+hd((X2+X4)/2-12,'% of rated',10,true)+hd(X2,'7 d',21)+hd(X3,'15 d',21)+hd(X4,'12 m',21)+hd(W,'t/day',10)+hd(W,'next 7 d',21)
+    +`<line x1="${X2-26}" x2="${X4}" y1="13.5" y2="13.5" stroke="var(--axis)"/>`;
   units.forEach((u,r)=>{ const y0=T+r*RH,cy=y0+RH/2;
     s+=`<line x1="0" x2="${W}" y1="${y0}" y2="${y0}" stroke="var(--grid)"/><text x="0" y="${cy+4}" font-size="10.5" font-weight="600" fill="var(--ink)">${esc(u.name)}</text>`;
     let i=0; while(i<K){ let j=i; while(j<K&&u.cells[j].s===u.cells[i].s&&!(j>i&&(j===NK+1))) j++;
@@ -41661,7 +41699,7 @@ function gantt(units){
     const up=u.pct7!=null&&u.pct15!=null&&u.pct7!==u.pct15?u.pct7>u.pct15:null;
     s+=nv(X1,u.tpd7==null?'—':fmt(u.tpd7))+nv(X2,u.pct7==null?'—':u.pct7+'%',true)
       +(up==null?'':`<text x="${XA}" y="${cy+3.5}" text-anchor="middle" font-size="8.5" fill="${up?'var(--good)':'var(--crit)'}"><title>${up?'Last 7 days above':'Last 7 days below'} the last 15 days</title>${up?'▲':'▼'}</text>`)
-      +nv(X3,u.pct15==null?'—':u.pct15+'%',true)+nv(W,fmt(u.tpdN)); });
+      +nv(X3,u.pct15==null?'—':u.pct15+'%',true)+`<g><title>${esc(u.name)} · % of rated over the last ${u.n365} real days${u.n365<365?' (the scenario holds no older history)':''}</title>${nv(X4,u.pct365==null?'—':u.pct365+'%'+(u.n365<365?'*':''),true)}</g>`+nv(W,fmt(u.tpdN)); });
   const xn=L+(NK+1)*cw;
   s+=`<line x1="${xn}" x2="${xn}" y1="${T-2}" y2="${T+units.length*RH}" stroke="var(--ink)" stroke-width="1"/><line x1="0" x2="${W}" y1="${T+units.length*RH}" y2="${T+units.length*RH}" stroke="var(--axis)"/></svg>`;
   return s;
@@ -41952,7 +41990,10 @@ document.addEventListener('click',async ev=>{ const btn=ev.target.closest('[data
 function render(pg,i){ RG=pg.rg; SZ=pg.sz; charts.length=0; pg.el.innerHTML=`<div class="tools"><button type="button" data-copy="${esc(pg.tab)}">Copy page as image</button><span role="status"></span></div>`+pg.fn(i+1); pg.charts=charts.slice();
   pg.charts.forEach(([id,g,H])=>invChart(document.getElementById(id),g,H)); const sh=pg.el.querySelector('.sheet'); return sh.scrollHeight-sh.clientHeight; }
 pages.forEach((pg,i)=>{ pg.el=document.createElement('div'); pg.el.id='p'+(i+1); pg.el.className='pg'; root.appendChild(pg.el); pg.sz={H:150,RH:26,TP:5,TF:11.5}; let guard=0; if(pg.fixed) render(pg,i);
-  while(!pg.fixed&&render(pg,i)>0&&guard++<60){ if(pg.sum){ if(pg.sz.TP>0.5) pg.sz.TP-=0.5; else if(pg.sz.TF>9) pg.sz.TF-=0.5; else break; } else if(pg.sz.H>100) pg.sz.H-=5; else if(pg.sz.RH>18) pg.sz.RH-=2; else if(pg.sz.H>72) pg.sz.H-=4; else break; } });
+  while(!pg.fixed&&render(pg,i)>0&&guard++<60){ if(pg.sum){ if(pg.sz.TP>0.5) pg.sz.TP-=0.5; else if(pg.sz.TF>9) pg.sz.TF-=0.5; else break; } else if(pg.sz.H>100) pg.sz.H-=5; else if(pg.sz.RH>18) pg.sz.RH-=2; else if(pg.sz.H>72) pg.sz.H-=4; else break; } fitSheet(pg); });
+// last resort: a page whose notes still run past the sheet is scaled down to fit, so it prints on one sheet and nothing is cut off
+function fitSheet(pg){ const sh=pg.el.querySelector('.sheet'); if(!sh) return; const kids=[...sh.children]; kids.forEach(c=>c.style.zoom='');
+  for(let k=0;k<4&&sh.scrollHeight>sh.clientHeight+1;k++){ const f=Math.max(.6,(parseFloat(kids[0].style.zoom)||1)*(sh.clientHeight-2)/sh.scrollHeight); kids.forEach(c=>c.style.zoom=f); } }
 // a jump lands the page right under the bar, whose height depends on how it wraps
 const setBarH=()=>document.documentElement.style.setProperty('--barh',root.querySelector('.bar').offsetHeight+'px'); setBarH();
 window.addEventListener('resize',setBarH);
