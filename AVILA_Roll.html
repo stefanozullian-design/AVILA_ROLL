@@ -3741,8 +3741,15 @@ function renderLocDetail(type,id){
     const _lsrc=typeof geoSourceOfFacility==='function'?geoSourceOfFacility(record):null;
     h+=`<div class="loc-field" style="grid-column:1/-1"><div class="loc-field-label">Plant # / codes</div>
         ${_lsrc?`${facPlantCodes(record).map(c=>`<div style="font-family:var(--mono);font-size:10px;padding:2px 0">${esc(c.code)}${c.label?` <span style="color:var(--text-dim)">— ${esc(c.label)}</span>`:''}</div>`).join('')||'<div style="font-family:var(--mono);font-size:10px;color:var(--text-dim)">none yet</div>'}
-        <div class="fhint" style="margin-top:4px">Read from Locations — the ship points of origin <b>${esc(_lsrc.abbr)}</b>. <span class="tbl-act" style="margin:0" onclick="_cfgTab('geo');_geoUi.open={'${esc(_lsrc.abbr)}':true};geoRender()">Edit in Locations →</span></div>`
+        <div style="font-family:var(--mono);font-size:10px;padding:4px 0 0;color:var(--text-dim)">${_lsrc.zip?`ZIP ${esc(_lsrc.zip)} · `:''}${_lsrc.lat!=null&&_lsrc.lon!=null?`${_lsrc.lat}, ${_lsrc.lon}`:'no coordinates yet'}</div>
+        <div class="fhint" style="margin-top:4px">Read from Locations — the ship points and position of origin <b>${esc(_lsrc.abbr)}</b>. <span class="tbl-act" style="margin:0" onclick="_cfgTab('geo');_geoUi.open={'${esc(_lsrc.abbr)}':true};geoRender()">Edit in Locations →</span></div>`
         :plantCodesEditorHTML('ld',facPlantCodes(record))}</div>`;
+    if(!_lsrc) h+=`<div class="loc-field"><div class="loc-field-label">Zip code</div>
+        <input class="loc-field-input" id="ld-zip" value="${esc(record.zip||'')}" placeholder="e.g. 33619 — fills empty coordinates"></div>
+      <div class="loc-field"><div class="loc-field-label">Lat</div>
+        <input class="loc-field-input" id="ld-lat" value="${record.lat??''}" placeholder="e.g. 27.95"></div>
+      <div class="loc-field"><div class="loc-field-label">Lon</div>
+        <input class="loc-field-input" id="ld-lon" value="${record.lon??''}" placeholder="e.g. -82.40"></div>`;
     h+=`<div class="loc-field"><div class="loc-field-label">Type</div>
       <select class="loc-field-input" id="ld-fac-type">
         <option value="plant" ${record.type==='plant'?'selected':''}>Plant</option>
@@ -3875,6 +3882,13 @@ function saveLocNode(type,id){
   if(type==='facility'){
     const pcs=readPlantCodeRows('ld');
     if(pcs){ setFacPlantCodes(rec,pcs); var pcClash=plantCodeConflicts(pcs,rec.id); }
+    const zEl=document.getElementById('ld-zip');
+    if(zEl){ // only an unlinked facility edits these here — a linked one reads them from Locations
+      rec.zip=_geoZip5(zEl.value);
+      rec.lat=_geoNum(document.getElementById('ld-lat')?.value); rec.lon=_geoNum(document.getElementById('ld-lon')?.value);
+      const zi=rec.zip?geoZipInfo(rec.zip):null;
+      if(zi&&(rec.lat==null||rec.lon==null)){ rec.lat=zi.lat; rec.lon=zi.lon; statMsg('Coordinates filled from ZIP '+rec.zip+' (centroid)'); }
+    }
     const alEl=document.getElementById('ld-fac-aliases');
     if(alEl){ const al=[...new Set(alEl.value.split(/[,;]+/).map(x=>x.trim()).filter(x=>x&&_dmNorm(x)!==_dmNorm(name)))];
       if(al.length) rec.aliases=al; else delete rec.aliases; dmInvalidate(); }
@@ -27228,6 +27242,9 @@ function facilityHTML(){
       <select class="fi" id="fac-sub">${subOpts}</select>
       <div class="fhint">Location hierarchy is managed under Organization → macro_regions → countries → regions → sub_regions</div>
     </div></div>
+    <div class="fr"><div class="ff"><div class="fl">Zip code</div><input class="fi" id="fac-zip" placeholder="e.g. 33619 — fills empty coordinates"></div>
+      <div class="ff"><div class="fl">Lat</div><input class="fi" id="fac-lat" placeholder="e.g. 27.95"></div>
+      <div class="ff"><div class="fl">Lon</div><input class="fi" id="fac-lon" placeholder="e.g. -82.40"></div></div>
     <div class="fr"><div class="ff"><div class="fl">Status</div>
       <select class="fi" id="fac-status"><option value="active">Active</option><option value="construction">Under Construction</option><option value="inactive">Inactive</option></select></div>
       <div class="ff"><div class="fl">Notes</div><input class="fi" id="fac-notes" placeholder="Optional"></div></div>
@@ -27246,6 +27263,9 @@ function saveFacility(){
     sub_region_id:document.getElementById('fac-sub')?.value||null,
     status:document.getElementById('fac-status')?.value||'active',
     notes:document.getElementById('fac-notes')?.value||''};
+  fac.zip=_geoZip5(document.getElementById('fac-zip')?.value||'');
+  fac.lat=_geoNum(document.getElementById('fac-lat')?.value); fac.lon=_geoNum(document.getElementById('fac-lon')?.value);
+  { const zi=fac.zip?geoZipInfo(fac.zip):null; if(zi&&(fac.lat==null||fac.lon==null)){ fac.lat=zi.lat; fac.lon=zi.lon; } }
   setFacPlantCodes(fac,codeRows);
   DB.facilities.push(fac);
   geoSyncFacilityCodes();   // a facility of a Locations origin reads its codes from there
@@ -40520,7 +40540,12 @@ function geoSet(table,key,field,val){
   const row=DB[table].find(r=>keyOf(r)===key); if(!row) return;
   const _oldCode=table==='geo_sources'?String(row.code||'').trim():'';
   _geoCostIx=null;
-  if(['lat','lon','road_factor','min_t','extra_mi','lookback_days','miles','fob','handling','min_saving','load_t'].includes(field)){
+  if(table==='geo_sources'&&field==='zip'){
+    const z=_geoZip5(val); row.zip=z;
+    const zi=z?geoZipInfo(z):null;
+    if(z&&!zi) statMsg('ZIP '+z+' is not a Florida ZIP the Roll knows — coordinates stay as they are');
+    else if(zi&&(row.lat==null||row.lon==null)){ row.lat=zi.lat; row.lon=zi.lon; statMsg('Coordinates filled from ZIP '+z+' (centroid) — adjust them if you have the exact point'); }
+  } else if(['lat','lon','road_factor','min_t','extra_mi','lookback_days','miles','fob','handling','min_saving','load_t'].includes(field)){
     const n=_geoNum(val);
     if(val!==''&&n==null){ statMsg('⚠ Not a number: '+val); geoRender(); return; }
     if(field==='lat'&&n!=null&&(n<24||n>31.5)){ statMsg('⚠ Latitude outside Florida (24–31.5)'); geoRender(); return; }
@@ -40707,7 +40732,7 @@ async function geoReadLocations(buf,fileName){
   if(snSrc) rowsOf(snSrc).forEach(r=>{ const abbr=_plStr(pick(r,'abbr','origin')).toUpperCase(); if(!abbr) return;
     const a=_plStr(pick(r,'active','use')).toLowerCase();
     out.sources.push({abbr,code:_plCode(pick(r,'code','ship_point')),name:_plStr(pick(r,'name')),type:_plStr(pick(r,'type')).toLowerCase(),sales_area:_geoAreaNorm(pick(r,'sales_area','area')),
-      handling:_geoNum(pick(r,'handling','handling_$/t','handling_cost','terminal_cost')),
+      handling:_geoNum(pick(r,'handling','handling_$/t','handling_cost','terminal_cost')),zip:_geoZip5(pick(r,'zip','zip_code','postal_code')),
       lat:_geoNum(pick(r,'lat','latitude')),lon:_geoNum(pick(r,'lon','lng','longitude')),active:!(a==='no'||a==='false'||a==='0'||a==='n')}); });
   if(snSp){ out.shipPoints=[]; rowsOf(snSp).forEach(r=>{ const code=_plCode(pick(r,'code','ship_pt','ship_point')); if(!code) return;
     out.shipPoints.push({source:_plStr(pick(r,'source','abbr','origin')).toUpperCase(),code,family:_plStr(pick(r,'family')).toUpperCase(),note:_plStr(pick(r,'note'))}); }); }
@@ -40735,7 +40760,7 @@ async function geoImportLocations(input){
   geoEnsure();
   let L; try{ L=await geoReadLocations(await f.arrayBuffer(),f.name); }catch(e){ console.error('locations',e); statMsg('⚠ '+e.message); return; }
   L.sources.forEach(s=>{ const o=DB.geo_sources.find(x=>x.abbr===s.abbr);
-    const v={...s}; if(v.lat==null||v.lon==null){ delete v.lat; delete v.lon; }
+    const v={...s}; if(v.lat==null||v.lon==null){ delete v.lat; delete v.lon; } if(!v.zip) delete v.zip;
     if(!v.type) delete v.type; if(!v.sales_area) delete v.sales_area; if(v.handling==null) delete v.handling;   // a blank cell keeps what the Roll has
     if(o) Object.assign(o,v); else DB.geo_sources.push({...v}); });
   _geoCodesEnsure(); if(L.shipPoints) geoMigrateShipPoints(L.shipPoints,{update:true});
@@ -40759,7 +40784,7 @@ async function geoImportLocations(input){
 async function geoExportLocations(){
   geoEnsure(); await loadLib('xlsx');
   const n=v=>v==null||v===''?'':+v;
-  const src=[['abbr','code','name','type','sales_area','handling','lat','lon','active']].concat(DB.geo_sources.map(s=>[s.abbr,s.code||'',s.name||'',geoSrcKind(s),s.sales_area||_geoSrcRegion(s.abbr)||'',n(s.handling),n(s.lat),n(s.lon),s.active===false?'no':'yes']));
+  const src=[['abbr','code','name','type','sales_area','handling','zip','lat','lon','active']].concat(DB.geo_sources.map(s=>[s.abbr,s.code||'',s.name||'',geoSrcKind(s),s.sales_area||_geoSrcRegion(s.abbr)||'',n(s.handling),s.zip||'',n(s.lat),n(s.lon),s.active===false?'no':'yes']));
   const spr=[['source','code','family','note']].concat(xlmapShipPoints().map(r=>[r.source,r.code,r.family||'',r.note||'']));
   const prods=[['product','family','fob']].concat(DB.sourcing_families.map(f=>[f.product,f.family||geoAutoFamily(f.product),n(f.fob)]));
   const H=['ship_to','ship_to_name','address','zip','city','state','county','county_fips','lat','lon','coord_source'];
@@ -40879,9 +40904,9 @@ function geoPanelHTML(){
         <div class="fhint">A source counts as able to supply a product family if it shipped that family to anyone during the lookback. Extra miles only matter while no landed cost is loaded.</div>
 
         ${sec(`Sources — shipment origins and their products <span style="font-size:9px;color:var(--text-dim);text-transform:none;letter-spacing:0">· click an origin for what it shipped (90 d)</span>`)}
-        <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Origin')}${th('Ship point')}${th('Name')}${th('Type')}${th('Handling $/t')}${th('Lat')}${th('Lon')}${th('Families shipped')}${th('')}</tr></thead><tbody>
+        <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Origin')}${th('Ship point')}${th('Name')}${th('Type')}${th('Handling $/t')}${th('Zip')}${th('Lat')}${th('Lon')}${th('Families shipped')}${th('')}</tr></thead><tbody>
         ${srcs.map(s=>{ const op=!!_geoUi.open[s.abbr], pr=srcProds(s.abbr), nf=pr.filter(x=>x.fob==null).length, fl=[...new Set(pr.map(x=>x.fam))], atT=op&&geoSrcKind(s)==='terminal', cix=op?geoCostIndex():null;
-          const kid=!op?'':`<tr><td></td><td colspan="9" style="padding:2px 6px 10px;background:var(--surface2);border-bottom:1px solid var(--border)">${geoCodesHTML(s)}${geoCodeGroups(s,pr).map((g,gi)=>`<div style="margin:6px 0 12px;padding-left:8px;border-left:3px solid var(--border2)">${geoCodeHeadHTML(s,g.i)}${g.items.length?`<table style="width:auto;min-width:60%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)"><thead><tr>${th('Product')}${th('Pres.')}${th('SAP code')}${th('Family')}${th('FOB plant $/t')}${atT?th('Transfer $/t')+th('Handling $/t')+th('FOB '+esc(s.abbr)+' $/t'):''}${th('Tons 90d')}</tr></thead><tbody>${g.items.map(x=>{ const a=geoAtSource(s.abbr,x.P,cix); return `<tr>${td(esc(x.P),'text-align:left')}${td(esc(x.pres||'—'))}${td(geoProdCodeCell(x.P,x.pres))}
+          const kid=!op?'':`<tr><td></td><td colspan="10" style="padding:2px 6px 10px;background:var(--surface2);border-bottom:1px solid var(--border)">${geoCodesHTML(s)}${geoCodeGroups(s,pr).map((g,gi)=>`<div style="margin:6px 0 12px;padding-left:8px;border-left:3px solid var(--border2)">${geoCodeHeadHTML(s,g.i)}${g.items.length?`<table style="width:auto;min-width:60%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)"><thead><tr>${th('Product')}${th('Pres.')}${th('SAP code')}${th('Family')}${th('FOB plant $/t')}${atT?th('Transfer $/t')+th('Handling $/t')+th('FOB '+esc(s.abbr)+' $/t'):''}${th('Tons 90d')}</tr></thead><tbody>${g.items.map(x=>{ const a=geoAtSource(s.abbr,x.P,cix); return `<tr>${td(esc(x.P),'text-align:left')}${td(esc(x.pres||'—'))}${td(geoProdCodeCell(x.P,x.pres))}
               ${td(`<input class="fi" style="padding:2px 5px;font-size:10px;width:100px;text-align:center${x.auto?';color:var(--text-dim)':''}" value="${esc(x.fam)}" title="${x.auto?'automatic guess — type to set':''}" onchange="geoSetFam('${esc(x.P)}','family',this.value)">`)}
               ${td(`<input class="fi" style="padding:2px 5px;font-size:10px;width:70px;text-align:center${x.fob==null?';border-color:var(--amber)':''}" value="${x.fob??''}" placeholder="$/t" onchange="geoSetFam('${esc(x.P)}','fob',this.value)">${a.away?`<span style="position:absolute;left:calc(50% + 40px);top:50%;transform:translateY(-50%);color:var(--text-dim);font-size:9px" title="FOB at the plant that makes it — one value for the whole network">@${esc(a.maker)}</span>`:''}`,'position:relative;padding-right:40px;padding-left:40px')}
               ${atT?td(a.away?(a.trfMiss?`<span style="color:var(--amber);font-size:9px" title="No ${esc(a.maker)}→${esc(s.abbr)} lane in the freight file's transfers tab">no lane</span>`:_geoR2(a.trf)):'<span style="color:var(--text-dim)">—</span>')
@@ -40896,7 +40921,7 @@ function geoPanelHTML(){
           return `<tr style="${op?'background:var(--surface2)':''}">${td(chk('geo_sources',s.abbr,s.active))}${td(`<span style="cursor:pointer;white-space:nowrap" onclick="geoToggleSrc('${esc(s.abbr)}')"><span style="color:var(--text-dim);display:inline-block;width:11px">${op?'▾':'▸'}</span>${srcMark(s)}<b>${esc(s.abbr)}</b></span>`,'text-align:left')}${td(geoCodesSummary(s))}${td(inp('geo_sources',s.abbr,'name',s.name||'','190px','name'))}
           ${td(`<select class="fi" style="padding:2px 4px;font-size:10px;width:84px" onchange="geoSet('geo_sources','${esc(s.abbr)}','type',this.value)"><option value="plant"${geoSrcKind(s)==='plant'?' selected':''}>plant</option><option value="terminal"${geoSrcKind(s)==='terminal'?' selected':''}>terminal</option><option value="purchase"${geoSrcKind(s)==='purchase'?' selected':''}>purchase</option></select>`)}
           ${td(geoSrcKind(s)==='terminal'?inp('geo_sources',s.abbr,'handling',s.handling,'60px','$/t'):'<span style="color:var(--text-dim)">—</span>')}
-          ${td(inp('geo_sources',s.abbr,'lat',s.lat,'80px'))}${td(inp('geo_sources',s.abbr,'lon',s.lon,'80px'))}${td(fl.map(pill).join('')+(nf?`<span style="color:var(--amber);font-size:9px;white-space:nowrap"> ${nf} without FOB</span>`:''))}${td(`<span class="tbl-act" style="margin:0 8px 0 0" title="Rename this origin (the Source name that starts its demand points)" onclick="geoRenameSource('${esc(s.abbr)}')">rename</span><span class="tbl-act del" style="margin:0" title="Remove this origin" onclick="geoDelSource('${esc(s.abbr)}')">✕</span>`)}</tr>${kid}`; }).join('')}
+          ${td(inp('geo_sources',s.abbr,'zip',s.zip||'','56px','33619'))}${td(inp('geo_sources',s.abbr,'lat',s.lat,'80px'))}${td(inp('geo_sources',s.abbr,'lon',s.lon,'80px'))}${td(fl.map(pill).join('')+(nf?`<span style="color:var(--amber);font-size:9px;white-space:nowrap"> ${nf} without FOB</span>`:''))}${td(`<span class="tbl-act" style="margin:0 8px 0 0" title="Rename this origin (the Source name that starts its demand points)" onclick="geoRenameSource('${esc(s.abbr)}')">rename</span><span class="tbl-act del" style="margin:0" title="Remove this origin" onclick="geoDelSource('${esc(s.abbr)}')">✕</span>`)}</tr>${kid}`; }).join('')}
         </tbody></table>
         <div style="padding:6px 0"><span class="tbl-act" style="margin:0" onclick="geoAddSource()">+ Add origin</span></div>
         <div class="fhint">Origins are the Source names that start a demand point's name (BRS/DEM/…) — open one to edit the SAP ship points it ships under. TITAN S/N are purchased supply — off by default; tick them to include. Type: <b>plant</b> makes our own product (a product named after it, BRS_IL(12), is costed from it plus the transfer when it leaves from elsewhere) · <b>terminal</b> adds its handling $/t · <b>purchase</b> is third-party supply bought where it is picked up: no handling, no transfer. On the map: plant ■ red · terminal ■ blue · purchase ▲ red.</div>
