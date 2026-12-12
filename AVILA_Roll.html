@@ -27431,7 +27431,7 @@ let _dmIx=null, _dmIxSig='';
 function _dmSig(){
   const f=DB.facilities||[], p=DB.products||[];
   return [f.length,p.length,(DB.elements||[]).length,(DB.geo_shiptos||[]).length,(DB.geo_sources||[]).length,
-    (XLMAP?.ship_points||[]).length,(XLMAP?.materials||[]).length,
+    (DB.geo_sources||[]).map(s=>(s.codes||[]).map(c=>c.code).join()).join('|'),(XLMAP?.materials||[]).length,
     f.map(x=>x.name+(x.aliases||[]).join()+JSON.stringify(x.plant_nos||'')).join('|'),
     p.map(x=>x.name+(x.aliases||[]).join()+(x.material_code||'')).join('|')].join('#');
 }
@@ -27453,7 +27453,7 @@ function dmIndex(){
     if(f.plant_no) put(site,f.plant_no,f);
     (f.aliases||[]).forEach(a=>put(site,a,f));
   });
-  (XLMAP?.ship_points||[]).forEach(r=>{ const f=site.get(_dmNorm(r.source)); if(f) put(site,r.code,f); });
+  _xlSpRaw().forEach(r=>{ const f=site.get(_dmNorm(r.source)); if(f) put(site,r.code,f); });
   (DB.geo_sources||[]).forEach(g=>{ const f=site.get(_dmNorm(g.abbr))||site.get(_dmNorm(g.code)); if(f){ put(site,g.abbr,f); put(site,g.code,f); } });
   // Shipping origins kept only in Locations (purchase points such as an ash source) are sites
   // too, without a topology: they resolve, marked _geo, so the sales of such an origin are
@@ -27510,7 +27510,6 @@ const DM_CHECKS=[
   {m:'site', t:'real_freight_lanes', f:'src', key:'origin code', vals:_dmRows('real_freight_lanes','src','tons'), page:'Data Sources › freight file'},
   {m:'site', t:'real_transfer_lanes', f:'from / to', key:'site code', vals:()=>(DB.real_transfer_lanes||[]).flatMap(r=>[[r.from,+r.tons||0],[r.to,+r.tons||0]]), page:'Data Sources › freight file'},
   {m:'site', t:'geo_sources', f:'abbr', key:'origin code', info:'not in Organization', vals:_dmRows('geo_sources','abbr'), page:'Locations'},
-  {m:'site', t:'XLMAP.ship_points', f:'source', key:'site code', vals:()=>(XLMAP?.ship_points||[]).map(r=>[r.source,0]), page:'Demand Mapping › Ship points'},
   {m:'site', t:'forecast_commitments', f:'origin', key:'site code', vals:_dmRows('forecast_commitments','origin'), page:'Sales Detail'},
   {m:'site', t:'products', f:'facility_id', key:'facility id', vals:_dmRows('products','facility_id'), page:'Products'},
   {m:'site', t:'demand_points', f:'facility_id', key:'facility id', vals:_dmRows('demand_points','facility_id'), page:'Demand'},
@@ -31193,7 +31192,7 @@ function _xlCanon(v){
 // it comes from whichever scenario is open.
 function _xlTablesOf(o){
   return {template:o.template||'', fallback_class:o.fallback_class||'', fallback_rep:o.fallback_rep||'',
-    transfer_ship_tos:o.transfer_ship_tos||'', ship_points:o.ship_points||[], materials:o.materials||[],
+    transfer_ship_tos:o.transfer_ship_tos||'', materials:o.materials||[],
     class_rules:o.class_rules||[], movements:o.movements||[], aliases:o.aliases||[], sales_reps:o.sales_reps||[]};
 }
 const _xlTablesId=o=>_xlHash(_xlCanon(_xlTablesOf(o)));
@@ -31208,7 +31207,8 @@ function xlmapRulesPayload(){
   // script asks SAP for these too and names a code the table lacks after its facility.
   // …and the demand points themselves, so the script's report can say which ones SAP feeds.
   const facName=id=>((DB.facilities||[]).find(f=>f.id===id)||{}).name||'';
-  const body={format:'avila-demand-rules', version:XLMAP.version||3, ..._xlTablesOf(XLMAP), catalog_materials:catalog,
+  const body={format:'avila-demand-rules', version:XLMAP.version||3, ..._xlTablesOf(XLMAP),
+    ship_points:xlmapShipPoints().map(r=>({code:r.code, source:r.source, note:r.note||'', family:r.family||''})), catalog_materials:catalog,
     catalog_ship_points:_xlTopologyShipPoints().map(t=>({code:t.code, source:t.source, facility:t.facility, from:t.from, label:t.label})),
     demand_points:(DB.elements||[]).filter(e=>e.type==='demand_point')
       .map(e=>({name:String(e.name||''), dp_code:String(e.props?.dp_code||''),   // dp_code: the override the import also matches
@@ -31233,7 +31233,9 @@ async function _xlReadRulesFile(dir){
   }catch(e){ return null; }   // not there yet
 }
 function _xlAdoptRules(file){
-  XLMAP={...XLMAP, ..._xlTablesOf(file), edited_at:file.tables_edited_at||file.saved_at||''};
+  XLMAP={...XLMAP, ..._xlTablesOf(file), edited_at:file.tables_edited_at||file.saved_at||'',
+    ship_points:Array.isArray(file.ship_points)?file.ship_points:(XLMAP.ship_points||[])};
+  try{ if(typeof DB!=='undefined'&&DB&&DB.geo_codes_migrated&&Array.isArray(file.ship_points)) geoMigrateShipPoints(file.ship_points); }catch(e){ console.warn('ship points',e); }
   try{ localStorage.setItem(XLMAP_KEY, JSON.stringify(XLMAP)); }catch(e){}
   _xlRepIdx=null; _xlTrfSet=null; _xlUi.check=null;
 }
@@ -31591,7 +31593,7 @@ async function dsIngestFreight(buf, fileName){
   _geoCostIx=null; _geoCatMemo=null; autoSave();
   const warnings=[];
   if(skipped) warnings.push(skipped+' row(s) skipped (no source, ship-to or rate)');
-  if(Object.keys(unknown).length) warnings.push('Source codes in neither Demand Mapping › Ship points nor Configuration › Locations: '+Object.keys(unknown).slice(0,8).join(', '));
+  if(Object.keys(unknown).length) warnings.push('Source codes in neither Locations (origins) nor Configuration › Locations facilities: '+Object.keys(unknown).slice(0,8).join(', '));
   if(Object.keys(missing).length) warnings.push('Lanes kept for sources not yet in Configuration › Locations: '+Object.keys(missing).join(', ')+' — add them there (Landed cost › Add them)');
   if(!xr.length) warnings.push(snX?'No transfer lane read from '+snX:'No transfers tab');
   warnings.push('Rates taken as '+(basis==='load'?'$/load (÷ tons per load)':'$/t')+' — '+why+'; change it in Configuration › Locations if wrong');
@@ -31961,7 +31963,7 @@ function xlmapTranslate(row){
   if(!XLMAP) xlmapLoad();
   const trace=[], missing=[];
   const spCode=String(row.ship_pt??'').trim();
-  const sp=(XLMAP.ship_points||[]).find(r=>_xlNorm(r.code)===_xlNorm(spCode));
+  const sp=xlmapShipPointByCode(spCode);
   let source='';
   if(sp&&sp.source){ source=sp.source; trace.push({t:'Ship point', r:`${spCode} → ${sp.source}`}); }
   else if(sp) missing.push(`ship point ${spCode} has no source set`);
@@ -32064,8 +32066,7 @@ function _xlSet(table,i,field,val){
   rows[i][field]=String(val??'').trim();
   _xlUi.check=null;              // an edit makes the last check stale
   xlmapSave();
-  if(table==='ship_points'||table==='materials') _xlDupWarn(table);
-  if(table==='ship_points'&&field==='family'){ rows[i].family=rows[i].family.toUpperCase(); _geoSpFamMemo=null; }
+  if(table==='materials') _xlDupWarn(table);
   // The alias target is only editable when the alias actually maps somewhere.
   if(table==='aliases'&&field==='action') xlmapRender();
 }
@@ -32099,18 +32100,9 @@ const _xlTbl=inner=>`<table style="width:100%;border-collapse:collapse">${inner}
 const _xlAddBtn=(label,onclick)=>`<div style="padding:7px 12px"><span class="tbl-act" style="margin:0" onclick="${onclick}">+ ${label}</span></div>`;
 
 function _xlShipBody(){
-  const rows=(XLMAP.ship_points||[]).map((r,i)=>({r,i})).filter(({r})=>_xlHit('ship',r.code,r.source,r.note));
-  const st=_xlSapStatus();
-  return `${_xlSapHeadHTML(st)}${_xlSourceCoverageHTML()}<div style="padding:8px 12px;border-bottom:1px solid var(--border)">${_xlFilterBox('ship','filter code or source…')}</div>
-  <div id="xl-body-ship">${_xlTbl(_xlHdr(['Ship Pt','Source','Family','Note',...(st?['SAP · last run']:[]),''])+rows.map(({r,i})=>`<tr>
-      ${_xlTd(_xlInp('ship_points',i,'code',r.code,'4802'),'90px')}
-      ${_xlTd(_xlInp('ship_points',i,'source',r.source,'BRS'),'150px')}
-      ${_xlTd(`<span title="The product family this ship point handles when a source ships several under different SAP codes (PEV: 4809 cement, 5054 slag). Freight lanes read from this code are kept apart under that family. Blank = the Roll's reading from what the source ships, shown in grey.">${_xlInp('ship_points',i,'family',r.family,(typeof geoSpFamilyGuess==='function'?geoSpFamilyGuess(r):'')||'—','100px')}</span>`,'120px')}
-      ${_xlTd(_xlInp('ship_points',i,'note',r.note,'optional'))}
-      ${st?_xlTd(_xlSapCellHTML(r.code,st),'260px'):''}
-      ${_xlTd(`<span class="tbl-act del" style="margin:0" onclick="_xlDel('ship_points',${i})">✕</span>`,'24px')}
-    </tr>`).join(''))}</div>
-  ${_xlAddBtn('Add ship point',`_xlAdd('ship_points',{code:'',source:'',family:'',note:''})`)}`;
+  const st=_xlSapStatus(), n=xlmapShipPoints().length;
+  return `${_xlSapHeadHTML(st)}${_xlSourceCoverageHTML()}
+  <div style="padding:8px 12px;font-family:var(--mono);font-size:9px;color:var(--text-dim)">${n} ship point${n===1?'':'s'} — they live with their source in <span class="tbl-act" style="margin:0" onclick="_cfgTab('geo')">Configuration → Locations</span>: open a source there to edit its codes, family and note.</div>`;
 }
 
 // ── What the SAP script asked for, per ship point ──────────────────────────────
@@ -32150,13 +32142,13 @@ function _xlSapStatus(){
 }
 function _xlSapHeadHTML(st){
   const box=inner=>`<div style="padding:8px 12px;border-bottom:1px solid var(--border);font-family:var(--mono);font-size:9px;line-height:1.6;color:var(--text-dim)">${inner}</div>`;
-  const what=`Every code in this table — and every Plant # on a topology facility — is asked from SAP (ZDAL2) by <span style="color:var(--text)">Avila_Sales_Pipeline.vbs</span>; one that is not in its base list is asked in 2125, 2141 and 2172, and its history since 2025 is pulled once.`;
+  const what=`Every ship point in Locations — and every Plant # on a topology facility — is asked from SAP (ZDAL2) by <span style="color:var(--text)">Avila_Sales_Pipeline.vbs</span>; one that is not in its base list is asked in 2125, 2141 and 2172, and its history since 2025 is pulled once.`;
   if(!_xlUi.sap) return box(`${what}<br><span class="tbl-act" style="margin:0" onclick="_xlLoadSapStatus(true)">Show what the last SAP run asked and got →</span>`);
   if(!st) return box(`${what}<br><span style="color:var(--amber)">No run report yet in ${esc(_xlUi.sap.folder||'the sales files folder')}</span> — ${XLPIPE_STATUS_FILE} appears after the next run of the script.`);
   const d=st.data;
   let saved=null; try{ saved=JSON.parse(localStorage.getItem(XLRULES_SAVED_KEY)||'null'); }catch(e){}
   const changed=saved&&saved.id&&d.rules_id&&saved.id!==d.rules_id;
-  const inTable=new Set((XLMAP.ship_points||[]).map(r=>_xlNorm(r.code)).filter(Boolean));
+  const inTable=new Set(xlmapShipPoints().map(r=>_xlNorm(r.code)).filter(Boolean));
   const extra=[...st.plan.keys()].filter(k=>!inTable.has(k)).sort();
   const extraRows=extra.filter(k=>(st.idx.get(k)?.rows||0)>0);
   return box(`<span style="font-size:8px;letter-spacing:1px;text-transform:uppercase">Last SAP run</span>
@@ -32164,8 +32156,8 @@ function _xlSapHeadHTML(st){
     · ${d.with_sap?`window ${esc(d.window_from)} → ${esc(d.window_to)}`:'<span style="color:var(--amber)">rules only, no SAP</span>'}
     · ${[...(d.orgs||[])].map(o=>`${esc(o.org)} (${(o.ship_points||[]).length})`).join(' · ')}
     <span class="tbl-act" style="margin:0 0 0 6px" onclick="_xlLoadSapStatus(true)">reload</span><br>${what}
-    ${changed?`<br><span style="color:var(--amber)">This table changed after that run — the next run asks for the new list.</span>`:''}
-    ${extra.length?`<br>Also asked though not in this table (base list or topology)${extraRows.length?` (<span style="color:var(--amber)">${extraRows.map(esc).join(', ')}</span> returned rows that stay unplaced)`:''}: ${extra.map(esc).join(' ')}`:''}
+    ${changed?`<br><span style="color:var(--amber)">The rules changed after that run — the next run asks for the new list.</span>`:''}
+    ${extra.length?`<br>Also asked though not in Locations (base list or topology)${extraRows.length?` (<span style="color:var(--amber)">${extraRows.map(esc).join(', ')}</span> returned rows that stay unplaced)`:''}: ${extra.map(esc).join(' ')}`:''}
     ${_xlSapDpHTML(d.demand_points)}`);
 }
 // What the last run said about the scenario's demand points (Avila_Pipeline_Report.xlsx has
@@ -32416,7 +32408,7 @@ function _xlTopoShipPoint(code){
 // A "source" is what a demand point's name starts with (PEV/DEM/…): the first segment of a
 // facility's name, or of a demand point's name. Each gets the ship points that produce it.
 function _xlSourceCoverage(){
-  const table=XLMAP.ship_points||[], topo=_xlTopologyShipPoints();
+  const table=xlmapShipPoints(), topo=_xlTopologyShipPoints();
   const rows=new Map();   // normalized source → {source, facs, codes, dps}
   const row=src=>{
     const s=String(src||'').trim(), k=_xlNorm(s); if(!k) return null;
@@ -32592,8 +32584,8 @@ function _xlTestBody(){
   if(!XLMAP) xlmapLoad();
   const t=_xlUi.test||(_xlUi.test={});
   // Table rows, then the codes only the topology knows (a facility's Plant #, a product's ship point)
-  const inTable=new Set((XLMAP.ship_points||[]).map(r=>_xlNorm(r.code)));
-  const allSp=[...(XLMAP.ship_points||[]),
+  const inTable=new Set(xlmapShipPoints().map(r=>_xlNorm(r.code)));
+  const allSp=[...xlmapShipPoints(),
     ..._xlTopologyShipPoints().filter(p=>p.source&&!inTable.has(_xlNorm(p.code)))
       .map(p=>({code:p.code, source:p.source, note:(p.from==='facility'?`Plant # of ${p.facility}`:`${p.label} material code`)+' — topology'}))];
   const sources=[...new Set(allSp.map(r=>r.source).filter(Boolean))].sort();
@@ -32813,9 +32805,8 @@ function _xlCheck(){
   const dup=(tbl,label)=>{ const seen=new Set();
     (XLMAP[tbl]||[]).forEach(r=>{ const k=_xlNorm(r.code); if(!k) return;
       if(seen.has(k)) out.push({lvl:'bad',t:`${label} ${r.code} appears more than once — the first row wins`}); seen.add(k); }); };
-  dup('ship_points','Ship point'); dup('materials','Material');
+  dup('materials','Material'); _xlSpDupes().forEach(m=>out.push({lvl:'bad',t:m}));
   (XLMAP.materials||[]).forEach(r=>{ if(!r.product) out.push({lvl:'bad',t:`Material ${r.code} has no product — its rows cannot be placed`}); });
-  (XLMAP.ship_points||[]).forEach(r=>{ if(!r.source) out.push({lvl:'bad',t:`Ship point ${r.code} has no source`}); });
   // The catalog keeps product and pack in one name ("MIA_SPC/PAK"); the material
   // table keeps them apart. Compare both ways, or the check cries wolf 30 times.
   const prodNames=[...new Set((DB.products||[]).map(p=>_xlNorm(p.name)))];
@@ -32825,7 +32816,7 @@ function _xlCheck(){
     .map(r=>r.product+(r.pres?'/'+r.pres:'')))];
   badProd.forEach(p=>out.push({lvl:'info',t:`Product "${p}" is not in this scenario's catalog`}));
   const facNames=new Set((DB.facilities||[]).map(f=>_xlNorm(f.name)));
-  const badSrc=[...new Set((XLMAP.ship_points||[]).map(r=>r.source).filter(s=>s&&!facNames.has(_xlNorm(s))))];
+  const badSrc=[...new Set(xlmapShipPoints().map(r=>r.source).filter(s=>s&&!facNames.has(_xlNorm(s))))];
   badSrc.forEach(s=>out.push({lvl:'info',t:`Source "${s}" is not a facility in this scenario`}));
   (XLMAP.aliases||[]).forEach(a=>{ if(a.action!=='ignore'&&a.to&&!xlmapFindDp(a.to))
     out.push({lvl:'bad',t:`Alias target "${a.to}" is not a demand point in this scenario`}); });
@@ -32914,7 +32905,7 @@ function xlmapPanelHTML(){
 
     ${_xlCard('src','Source file','the SAP sales export this reads, and what it would land',(window._dsDemandPreview?Number(window._dsDemandPreview.rows).toLocaleString()+' rows':'not bound'),_xlSourceBody())}
     ${_xlCard('test','Build a demand point','pick by name and see the code, the rules, and whether it exists',nDp+' demand points',_xlTestBody())}
-    ${_xlCard('ship','Ship points','which facility a sale shipped from — and what the SAP script asks for',(XLMAP.ship_points||[]).length,_xlShipBody())}
+    ${_xlCard('ship','SAP coverage','what the SAP script asks for and what it covers — ship points are edited in Locations',xlmapShipPoints().length,_xlShipBody())}
     ${_xlCard('mat','Materials','material code → product and pack',(XLMAP.materials||[]).length,_xlMatBody())}
     ${_xlCard('cls','Customer class','how the Sold-To becomes INT / EXT / IND / LKHT',(XLMAP.class_rules||[]).length,_xlClsBody())}
     ${_xlCard('mov','Movement','what each ship type means',(XLMAP.movements||[]).length,_xlMovBody())}
@@ -38326,7 +38317,7 @@ function _plOpenCheck(r, startDate){
 function plCreateAshFacility(name){
   if(_plFacByName(name)){ statMsg(name+' already exists'); planRender(); return; }
   if(!XLMAP) xlmapLoad();
-  const codes=(XLMAP.ship_points||[]).filter(r=>String(r.source||'').toUpperCase()===name).map(r=>({code:r.code,label:name}));
+  const codes=xlmapShipPoints().filter(r=>String(r.source||'').toUpperCase()===name).map(r=>({code:r.code,label:name}));
   const sub=(DB.facilities||[]).find(f=>f.type==='purchased')?.sub_region_id||(DB.facilities||[])[0]?.sub_region_id||null;
   const fac={id:`fac_${Date.now()}`, name:`${name}/ASH`, plant_no:'', plant_nos:[], type:'purchased', sub_region_id:sub, status:'active', notes:'Fly ash shipped straight from the power plant — purchased supply (budget planning prerequisite)'};
   setFacPlantCodes(fac, codes); DB.facilities.push(fac);
@@ -40010,7 +40001,131 @@ function geoEnsure(){
   if(!DB.real_freight_meta||typeof DB.real_freight_meta!=='object') DB.real_freight_meta={};
   if(!Array.isArray(DB.distance_overrides)) DB.distance_overrides=[];
   _geoFamKeyRepair();
+  _geoCodesEnsure();
   if(!Array.isArray(DB.sourcing_settings)||!DB.sourcing_settings.length) DB.sourcing_settings=[{...GEO_DEFAULTS}];
+}
+// ── Ship points live with their origin ─────────────────────────────────────────
+// geo_sources[i].codes = [{code, family, note}] — every SAP ship point (plant / terminal code) the origin ships
+// under; the first is the origin's own `code`. This replaced Demand Mapping's Ship points table: the rules file's
+// ship_points (read by the SAP script) and the Roll's own translation both read these. family = the product family
+// the code handles when one origin ships several under different codes (PEV: 4809 cement, 5054 slag).
+function _xlSpRaw(){
+  const out=[];
+  ((typeof DB!=='undefined'&&DB&&Array.isArray(DB.geo_sources))?DB.geo_sources:[]).forEach(s=>{
+    (Array.isArray(s.codes)?s.codes:[]).forEach(c=>{
+      const code=String(c&&c.code!=null?c.code:'').trim(); if(!code) return;
+      out.push({code, source:s.abbr, family:String(c.family||'').trim().toUpperCase(), note:String(c.note||'')}); }); });
+  return out;
+}
+// Index rebuilt only when the codes changed; the check itself runs once per task (as dmIndex does).
+let _xlSpIx=null, _xlSpTask=false;
+function _xlSpInvalidate(){ _xlSpIx=null; _xlSpTask=false; }
+function _xlSpIndex(){
+  if(_xlSpIx&&_xlSpTask) return _xlSpIx;
+  const rows=_xlSpRaw(), sig=rows.map(r=>r.code+'|'+r.source+'|'+r.family+'|'+r.note).join('~');
+  if(!_xlSpTask){ _xlSpTask=true; queueMicrotask(()=>{ _xlSpTask=false; }); }
+  if(_xlSpIx&&_xlSpIx.sig===sig) return _xlSpIx;
+  const byCode=new Map(); rows.forEach(r=>{ const k=_xlNorm(r.code); if(k&&!byCode.has(k)) byCode.set(k,r); });
+  return (_xlSpIx={sig,rows,byCode});
+}
+function xlmapShipPoints(){
+  if(typeof DB==='undefined'||!DB) return [];
+  if(!DB.geo_codes_migrated||!Array.isArray(DB.geo_sources)||!DB.geo_sources.length){ try{ geoEnsure(); }catch(e){ console.warn('ship points',e); } }
+  return _xlSpIndex().rows;
+}
+function xlmapShipPointByCode(code){ xlmapShipPoints(); return _xlSpIndex().byCode.get(_xlNorm(code))||null; }
+function _xlSpDupes(){
+  const seen=new Map(), out=[];
+  (DB.geo_sources||[]).forEach(s=>(s.codes||[]).forEach(c=>{ const k=_xlNorm(c.code); if(!k) return;
+    if(seen.has(k)) out.push(`Ship point ${c.code} is listed under ${seen.get(k)} and under ${s.abbr} — the first wins`); else seen.set(k,s.abbr); }));
+  return out;
+}
+// The origin's own code is always one of its ship points.
+function _geoCodesEnsure(){
+  (DB.geo_sources||[]).forEach(s=>{
+    if(!Array.isArray(s.codes)) s.codes=[];
+    const c0=String(s.code||'').trim();
+    if(c0&&!s.codes.some(c=>String(c.code).trim()===c0)) s.codes.unshift({code:c0,family:'',note:''}); });
+  if(!DB.geo_codes_migrated){
+    let legacy=[];
+    try{ if(typeof XLMAP!=='undefined'){ if(!XLMAP&&typeof xlmapLoad==='function') xlmapLoad(); legacy=(XLMAP&&XLMAP.ship_points)||[]; } }catch(e){}
+    geoMigrateShipPoints(legacy);
+    DB.geo_codes_migrated=true;
+    setTimeout(()=>{ try{ if(typeof autoSave==='function') autoSave(); }catch(e){} },800);
+  }
+}
+// rows = [{code, source, family, note}] — the old Demand Mapping table, a rules file, or the Ship points sheet of
+// Avila_Locations.xlsx. A code already listed keeps its origin (blank family / note are filled; update:true also
+// overwrites); a new code goes to the origin of that name, else to the origin that owns the code, else a new origin.
+function geoMigrateShipPoints(rows,opt){
+  if(!Array.isArray(rows)||!rows.length||!Array.isArray(DB.geo_sources)) return 0;
+  const upd=!!(opt&&opt.update), nrm=v=>String(v??'').trim().toUpperCase().replace(/\s+/g,'');
+  const have=new Map(); DB.geo_sources.forEach(s=>(s.codes||[]).forEach(c=>have.set(nrm(c.code),c)));
+  let n=0;
+  rows.forEach(r=>{
+    const code=String(r&&r.code!=null?r.code:'').trim(); if(!code) return;
+    const fam=String(r.family||'').trim().toUpperCase(), note=String(r.note||''), src=String(r.source||'').trim();
+    const cur=have.get(nrm(code));
+    if(cur){ if(fam&&(upd||!cur.family)) cur.family=fam; if(note&&(upd||!cur.note)) cur.note=note; return; }
+    let s=DB.geo_sources.find(x=>src&&nrm(x.abbr)===nrm(src))||DB.geo_sources.find(x=>nrm(x.code)===nrm(code));
+    if(!s){ if(!src) return; s={abbr:src,code:code,name:src,active:true,type:'purchase',codes:[]}; DB.geo_sources.push(s); }
+    if(!Array.isArray(s.codes)) s.codes=[];
+    const c={code,family:fam,note}; s.codes.push(c); have.set(nrm(code),c);
+    if(!String(s.code||'').trim()) s.code=code;
+    n++; });
+  _xlSpInvalidate();
+  return n;
+}
+function _geoCodeSyncPrimary(s,old){
+  const nw=String(s.code||'').trim(); if(!Array.isArray(s.codes)) s.codes=[];
+  const i=old?s.codes.findIndex(c=>String(c.code).trim()===old):-1;
+  if(i>=0){ if(nw) s.codes[i].code=nw; else s.codes.splice(i,1); }
+  else if(nw&&!s.codes.some(c=>String(c.code).trim()===nw)) s.codes.unshift({code:nw,family:'',note:''});
+}
+function _geoCodesChanged(){
+  _xlSpInvalidate(); if(typeof dmInvalidate==='function') dmInvalidate();
+  _geoSpFamMemo=null; _geoCatMemo=null; _geoCostIx=null;
+  if(typeof autoSave==='function') autoSave();
+  if(typeof _xlRulesChanged==='function') _xlRulesChanged();
+  geoRender(true);
+}
+function geoCodeAdd(abbr){
+  geoEnsure(); const s=DB.geo_sources.find(x=>x.abbr===abbr); if(!s) return;
+  if(!Array.isArray(s.codes)) s.codes=[];
+  if(s.codes.some(c=>!String(c.code).trim())) return;   // one empty row at a time
+  s.codes.push({code:'',family:'',note:''}); geoRender(true);
+}
+function geoCodeSet(abbr,i,field,val){
+  geoEnsure(); const s=DB.geo_sources.find(x=>x.abbr===abbr); if(!s||!s.codes||!s.codes[i]) return;
+  val=String(val??'').trim(); if(field==='family') val=val.toUpperCase();
+  if(field==='code'&&val){
+    const k=_xlNorm(val);
+    if(DB.geo_sources.some(o=>(o.codes||[]).some((c,j)=>!(o===s&&j===i)&&_xlNorm(c.code)===k))){ statMsg('⚠ '+val+' is already a ship point of another origin'); geoRender(true); return; }
+  }
+  if(field==='code'&&String(s.code||'').trim()===String(s.codes[i].code).trim()) s.code=val;   // the origin's own code follows
+  s.codes[i][field]=val;
+  _geoCodesChanged();
+}
+function geoCodeDel(abbr,i){
+  geoEnsure(); const s=DB.geo_sources.find(x=>x.abbr===abbr); if(!s||!s.codes||!s.codes[i]) return;
+  const gone=String(s.codes[i].code).trim(); s.codes.splice(i,1);
+  if(gone&&String(s.code||'').trim()===gone) s.code=(s.codes.find(c=>String(c.code).trim())||{}).code||'';
+  _geoCodesChanged();
+}
+// The ship-point list shown under an origin in Locations.
+function geoCodesHTML(s){
+  const st=(typeof _xlSapStatus==='function')?_xlSapStatus():null;
+  const hd=t=>`<th style="text-align:center;font-family:var(--mono);font-size:8px;letter-spacing:1px;color:var(--text-dim);text-transform:uppercase;padding:4px 8px;border-bottom:1px solid var(--border);font-weight:400">${t}</th>`;
+  const cl=(h,w)=>`<td style="padding:3px 8px;text-align:center;border-bottom:1px solid var(--border);${w?'width:'+w+';':''}">${h}</td>`;
+  const ab=esc(s.abbr), codes=s.codes||[];
+  const ip=(i,f,v,w,ph)=>`<input class="fi" style="padding:2px 5px;font-size:10px;width:${w};text-align:center" value="${esc(v||'')}" placeholder="${esc(ph||'')}" onchange="geoCodeSet('${ab}',${i},'${f}',this.value)">`;
+  const sapLink=!_xlUi.sap?`<span class="tbl-act" style="margin:0 0 0 8px" onclick="_xlLoadSapStatus(true).then(()=>geoRender(true))">Show what the last SAP run asked and got →</span>`:'';
+  return `<div style="margin:4px 0 10px">
+    <div class="fhint" style="margin:0 0 4px">SAP ship points of ${ab} — the script asks SAP for every one, and a sale lands on ${ab} by its code. Family only matters when ${ab} ships several families under different codes (PEV: 4809 cement, 5054 slag).${sapLink}</div>
+    <table style="width:auto;min-width:60%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)"><thead><tr>${hd('Ship pt')}${hd('Family')}${hd('Note')}${st?hd('SAP · last run'):''}${hd('')}</tr></thead><tbody>
+      ${codes.map((c,i)=>`<tr>${cl(ip(i,'code',c.code,'80px','4802'))}${cl(ip(i,'family',c.family,'90px',geoSpFamilyGuess({source:s.abbr,note:c.note})||'auto'))}${cl(ip(i,'note',c.note,'260px','optional'))}${st?cl(_xlSapCellHTML(c.code,st),'260px'):''}${cl(`<span class="tbl-act del" style="margin:0" title="Remove this ship point" onclick="geoCodeDel('${ab}',${i})">✕</span>`,'24px')}</tr>`).join('')||`<tr>${cl('<span style="color:var(--text-dim)">No ship point yet — sales cannot land on this origin.</span>')}</tr>`}
+    </tbody></table>
+    <span class="tbl-act" style="margin:4px 0 0" onclick="geoCodeAdd('${ab}')">+ Add ship point</span></div>`;
 }
 function geoSettings(){ geoEnsure(); return {...GEO_DEFAULTS,...DB.sourcing_settings[0]}; }
 const _geoNum=v=>{ const n=parseFloat(v); return isFinite(n)?n:null; };
@@ -40290,6 +40405,7 @@ function geoSet(table,key,field,val){
   geoEnsure();
   const keyOf={geo_sources:r=>r.abbr,geo_jobsites:r=>String(r.code),sourcing_families:r=>r.product,distance_overrides:r=>r.abbr+'|'+r.code,sourcing_settings:r=>r.id}[table];
   const row=DB[table].find(r=>keyOf(r)===key); if(!row) return;
+  const _oldCode=table==='geo_sources'?String(row.code||'').trim():'';
   _geoCostIx=null;
   if(['lat','lon','road_factor','min_t','extra_mi','lookback_days','miles','fob','handling','min_saving','load_t'].includes(field)){
     const n=_geoNum(val);
@@ -40298,23 +40414,37 @@ function geoSet(table,key,field,val){
     if(field==='lon'&&n!=null&&(n<-88||n>-79.5)){ statMsg('⚠ Longitude outside Florida (−88 to −79.5)'); geoRender(); return; }
     row[field]=n;
   } else row[field]=(field==='active'||field==='est_lanes')?!!val:String(val).trim();
+  if(table==='geo_sources'&&field==='code'){ _geoCodeSyncPrimary(row,_oldCode); _xlSpInvalidate(); if(typeof dmInvalidate==='function') dmInvalidate(); _geoSpFamMemo=null; if(typeof _xlRulesChanged==='function') _xlRulesChanged(); }
   if(typeof autoSave==='function') autoSave();
   geoRender();
 }
-// A shipping origin added by hand: the abbreviation is its key (it must match the Source in Demand Mapping › Ship points)
+// A shipping origin added by hand: the abbreviation is its key — the Source name that starts its demand points
 function geoAddSource(){
   geoEnsure();
-  const abbr=String(prompt('Origin abbreviation — the Source name used in Demand Mapping › Ship points (e.g. HEI, LOC-SLG):','')||'').trim().toUpperCase();
+  const abbr=String(prompt('Origin abbreviation — the Source name that starts its demand points (e.g. HEI, LOC-SLG):','')||'').trim().toUpperCase();
   if(!abbr) return;
   if(DB.geo_sources.some(s=>String(s.abbr).toUpperCase()===abbr)){ statMsg('⚠ '+abbr+' is already in the list'); return; }
-  const sp=(typeof XLMAP!=='undefined'&&XLMAP&&XLMAP.ship_points||[]).find(r=>String(r.source||'').trim().toUpperCase()===abbr);
-  const site=sp?(DB.geo_jobsites||[]).find(j=>String(j.code)===String(sp.code)&&_geoHasXY(j)):null;
-  const row={abbr,code:sp?String(sp.code):'',name:site?site.name:abbr,active:true,type:'purchase'};
+  const site=null;
+  const row={abbr,code:'',name:abbr,active:true,type:'purchase',codes:[]};
   if(site){ row.lat=+site.lat; row.lon=+site.lon; }
   DB.geo_sources.push(row); _geoCostIx=null; _geoCatMemo=null;
   if(typeof autoSave==='function') autoSave();
   statMsg(abbr+' added'+(site?' at '+site.name:' — enter its lat / lon'));
   geoRender();
+}
+// Rename an origin: its ship points go with it, so SAP sales land on the new name from the next import / SAP run.
+// Demand points are not renamed here — their names start with the origin (TIT(MIA)/DEM/…) and are edited in the topology.
+function geoRenameSource(abbr,to){
+  geoEnsure(); const s=DB.geo_sources.find(x=>x.abbr===abbr); if(!s) return;
+  const nw=String(to!=null?to:(prompt(`New name for origin ${abbr} — the Source name that starts its demand points (e.g. TIT(MIA)):`,abbr)||'')).trim().toUpperCase();
+  if(!nw||nw===abbr) return;
+  if(DB.geo_sources.some(x=>x!==s&&String(x.abbr).toUpperCase()===nw)){ statMsg('⚠ '+nw+' is already an origin'); return; }
+  s.abbr=nw;
+  (DB.distance_overrides||[]).forEach(o=>{ if(o.abbr===abbr) o.abbr=nw; });
+  if(_geoUi.open[abbr]){ delete _geoUi.open[abbr]; _geoUi.open[nw]=true; }
+  const dps=(DB.elements||[]).filter(e=>e.type==='demand_point'&&String(e.name||'').startsWith(abbr+'/')).length;
+  _geoCodesChanged();
+  statMsg(`${abbr} → ${nw}`+(dps?` · ${dps} demand point(s) still start with ${abbr}/ — rename them in the topology`:''));
 }
 function geoDelSource(abbr){
   geoEnsure();
@@ -40414,18 +40544,20 @@ async function geoReadLocations(buf,fileName){
     return A.slice(h0+1).filter(r=>r&&r.some(c=>_plStr(c))).map(r=>{ const o={}; H.forEach((h,i)=>{ if(h&&!(h in o)) o[h]=r[i]; }); return o; }); };
   const pick=(o,...ks)=>{ for(const k of ks){ if(o[k]!==undefined&&_plStr(o[k])!=='') return o[k]; } return ''; };
   const find=re=>wb.SheetNames.find(n=>re.test(n));
-  const snSrc=find(/source/i), snInt=find(/internal/i), snExt=find(/external/i), snCty=find(/count/i);
+  const snSrc=find(/source/i), snInt=find(/internal/i), snExt=find(/external/i), snCty=find(/count/i), snSp=find(/ship.?point/i);
   let st=[], kind='';
   if(snInt||snExt){ kind='book'; if(snInt) st.push(...rowsOf(snInt).map(r=>({r,int:true}))); if(snExt) st.push(...rowsOf(snExt).map(r=>({r,int:false}))); }
   else { const sn=wb.SheetNames.find(n=>{ const r=rowsOf(n); return r.length&&('ship_to' in r[0]); });
     if(sn){ kind='sap'; st=rowsOf(sn).map(r=>({r,int:/^\d{4}$/.test(_plCode(r.ship_to))})); } }
   if(!st.length&&!snSrc&&!snCty) throw new Error(fileName+' has no Sources, Internal ship-tos, External ship-tos or FL counties sheet, and no ship_to column');
-  const out={sources:[],internal:[],external:[],counties:null,products:null,hasExternal:!!snExt||kind==='sap',noXY:0,zipFill:0};
+  const out={sources:[],internal:[],external:[],counties:null,products:null,shipPoints:null,hasExternal:!!snExt||kind==='sap',noXY:0,zipFill:0};
   if(snSrc) rowsOf(snSrc).forEach(r=>{ const abbr=_plStr(pick(r,'abbr','origin')).toUpperCase(); if(!abbr) return;
     const a=_plStr(pick(r,'active','use')).toLowerCase();
     out.sources.push({abbr,code:_plCode(pick(r,'code','ship_point')),name:_plStr(pick(r,'name')),type:_plStr(pick(r,'type')).toLowerCase(),sales_area:_geoAreaNorm(pick(r,'sales_area','area')),
       handling:_geoNum(pick(r,'handling','handling_$/t','handling_cost','terminal_cost')),
       lat:_geoNum(pick(r,'lat','latitude')),lon:_geoNum(pick(r,'lon','lng','longitude')),active:!(a==='no'||a==='false'||a==='0'||a==='n')}); });
+  if(snSp){ out.shipPoints=[]; rowsOf(snSp).forEach(r=>{ const code=_plCode(pick(r,'code','ship_pt','ship_point')); if(!code) return;
+    out.shipPoints.push({source:_plStr(pick(r,'source','abbr','origin')).toUpperCase(),code,family:_plStr(pick(r,'family')).toUpperCase(),note:_plStr(pick(r,'note'))}); }); }
   const snProd=find(/product|cost|fob/i);
   if(snProd){ out.products=[]; rowsOf(snProd).forEach(r=>{ const P=_plStr(pick(r,'product','segment')); if(!P) return;
     out.products.push({product:P,family:_plStr(pick(r,'family')).toUpperCase(),fob:_geoNum(pick(r,'fob','fob_$/t','fob_cost','cost'))}); }); }
@@ -40453,6 +40585,8 @@ async function geoImportLocations(input){
     const v={...s}; if(v.lat==null||v.lon==null){ delete v.lat; delete v.lon; }
     if(!v.type) delete v.type; if(!v.sales_area) delete v.sales_area; if(v.handling==null) delete v.handling;   // a blank cell keeps what the Roll has
     if(o) Object.assign(o,v); else DB.geo_sources.push({...v}); });
+  _geoCodesEnsure(); if(L.shipPoints) geoMigrateShipPoints(L.shipPoints,{update:true});
+  _xlSpInvalidate(); if(typeof dmInvalidate==='function') dmInvalidate(); if(typeof _xlRulesChanged==='function') _xlRulesChanged();
   if(L.products) L.products.forEach(p=>{ const o=DB.sourcing_families.find(x=>x.product===p.product);
     if(o){ if(p.family) o.family=p.family; if(p.fob!=null) o.fob=p.fob; } else DB.sourcing_families.push({product:p.product,family:p.family||geoAutoFamily(p.product),fob:p.fob}); });
   const byCode=new Map(DB.geo_jobsites.map(j=>[String(j.code),j]));
@@ -40473,6 +40607,7 @@ async function geoExportLocations(){
   geoEnsure(); await loadLib('xlsx');
   const n=v=>v==null||v===''?'':+v;
   const src=[['abbr','code','name','type','sales_area','handling','lat','lon','active']].concat(DB.geo_sources.map(s=>[s.abbr,s.code||'',s.name||'',geoSrcKind(s),s.sales_area||_geoSrcRegion(s.abbr)||'',n(s.handling),n(s.lat),n(s.lon),s.active===false?'no':'yes']));
+  const spr=[['source','code','family','note']].concat(xlmapShipPoints().map(r=>[r.source,r.code,r.family||'',r.note||'']));
   const prods=[['product','family','fob']].concat(DB.sourcing_families.map(f=>[f.product,f.family||geoAutoFamily(f.product),n(f.fob)]));
   const H=['ship_to','ship_to_name','address','zip','city','state','county','county_fips','lat','lon','coord_source'];
   const cty=f=>f&&f.startsWith('12')?(FL_GEO.c[f.slice(2)]||[''])[0]:'';
@@ -40480,7 +40615,7 @@ async function geoExportLocations(){
   const ext=[H].concat((DB.geo_shiptos||[]).map(s=>[s.code,s.name||'','',s.zip||'',s.city||'',s.state||'',cty(s.fips),s.fips||'',n(s.lat),n(s.lon),'']));
   const cs=[['county_fips','county','sales_area']].concat(geoCounties().map(c=>[c.fips,c.name,c.area]));
   const wb=XLSX.utils.book_new();
-  [['Sources',src],['Internal ship-tos',int],['External ship-tos',ext],['FL counties',cs],['Products',prods]].forEach(([nm,a])=>XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(a),nm));
+  [['Sources',src],['Ship points',spr],['Internal ship-tos',int],['External ship-tos',ext],['FL counties',cs],['Products',prods]].forEach(([nm,a])=>XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(a),nm));
   const url=URL.createObjectURL(new Blob([await _xlsxBytes(wb)],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'})), a=document.createElement('a');
   a.href=url; a.download='Avila_Locations.xlsx'; a.click(); setTimeout(()=>URL.revokeObjectURL(url),2000);
   statMsg('Avila_Locations.xlsx downloaded');
@@ -40594,7 +40729,7 @@ function geoPanelHTML(){
         ${sec(`Sources — shipment origins and their products <span style="font-size:9px;color:var(--text-dim);text-transform:none;letter-spacing:0">· click an origin for what it shipped (90 d)</span>`)}
         <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Origin')}${th('Ship point')}${th('Name')}${th('Type')}${th('Handling $/t')}${th('Lat')}${th('Lon')}${th('Families shipped')}${th('')}</tr></thead><tbody>
         ${srcs.map(s=>{ const op=!!_geoUi.open[s.abbr], pr=srcProds(s.abbr), nf=pr.filter(x=>x.fob==null).length, fl=[...new Set(pr.map(x=>x.fam))], atT=op&&geoSrcKind(s)==='terminal', cix=op?geoCostIndex():null;
-          const kid=!op?'':`<tr><td></td><td colspan="9" style="padding:2px 6px 10px;background:var(--surface2);border-bottom:1px solid var(--border)">${pr.length?`<table style="width:auto;min-width:60%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)"><thead><tr>${th('Product')}${th('Pres.')}${th('Family')}${th('FOB plant $/t')}${atT?th('Transfer $/t')+th('Handling $/t')+th('FOB '+esc(s.abbr)+' $/t'):''}${th('Tons 90d')}</tr></thead><tbody>
+          const kid=!op?'':`<tr><td></td><td colspan="9" style="padding:2px 6px 10px;background:var(--surface2);border-bottom:1px solid var(--border)">${geoCodesHTML(s)}${pr.length?`<table style="width:auto;min-width:60%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)"><thead><tr>${th('Product')}${th('Pres.')}${th('Family')}${th('FOB plant $/t')}${atT?th('Transfer $/t')+th('Handling $/t')+th('FOB '+esc(s.abbr)+' $/t'):''}${th('Tons 90d')}</tr></thead><tbody>
             ${pr.map(x=>{ const a=geoAtSource(s.abbr,x.P,cix); return `<tr>${td(esc(x.P),'text-align:left')}${td(esc(x.pres||'—'))}
               ${td(`<input class="fi" style="padding:2px 5px;font-size:10px;width:100px;text-align:center${x.auto?';color:var(--text-dim)':''}" value="${esc(x.fam)}" title="${x.auto?'automatic guess — type to set':''}" onchange="geoSetFam('${esc(x.P)}','family',this.value)">`)}
               ${td(`<input class="fi" style="padding:2px 5px;font-size:10px;width:70px;text-align:center${x.fob==null?';border-color:var(--amber)':''}" value="${x.fob??''}" placeholder="$/t" onchange="geoSetFam('${esc(x.P)}','fob',this.value)">${a.away?`<span style="position:absolute;left:calc(50% + 40px);top:50%;transform:translateY(-50%);color:var(--text-dim);font-size:9px" title="FOB at the plant that makes it — one value for the whole network">@${esc(a.maker)}</span>`:''}`,'position:relative;padding-right:40px;padding-left:40px')}
@@ -40611,11 +40746,11 @@ function geoPanelHTML(){
           return `<tr style="${op?'background:var(--surface2)':''}">${td(chk('geo_sources',s.abbr,s.active))}${td(`<span style="cursor:pointer;white-space:nowrap" onclick="geoToggleSrc('${esc(s.abbr)}')"><span style="color:var(--text-dim);display:inline-block;width:11px">${op?'▾':'▸'}</span>${srcMark(s)}<b>${esc(s.abbr)}</b></span>`,'text-align:left')}${td(inp('geo_sources',s.abbr,'code',s.code,'70px','code'))}${td(inp('geo_sources',s.abbr,'name',s.name||'','190px','name'))}
           ${td(`<select class="fi" style="padding:2px 4px;font-size:10px;width:84px" onchange="geoSet('geo_sources','${esc(s.abbr)}','type',this.value)"><option value="plant"${geoSrcKind(s)==='plant'?' selected':''}>plant</option><option value="terminal"${geoSrcKind(s)==='terminal'?' selected':''}>terminal</option><option value="purchase"${geoSrcKind(s)==='purchase'?' selected':''}>purchase</option></select>`)}
           ${td(geoSrcKind(s)==='terminal'?inp('geo_sources',s.abbr,'handling',s.handling,'60px','$/t'):'<span style="color:var(--text-dim)">—</span>')}
-          ${td(inp('geo_sources',s.abbr,'lat',s.lat,'80px'))}${td(inp('geo_sources',s.abbr,'lon',s.lon,'80px'))}${td(fl.map(pill).join('')+(nf?`<span style="color:var(--amber);font-size:9px;white-space:nowrap"> ${nf} without FOB</span>`:''))}${td(`<span class="tbl-act del" style="margin:0" title="Remove this origin" onclick="geoDelSource('${esc(s.abbr)}')">✕</span>`)}</tr>${kid}`; }).join('')}
+          ${td(inp('geo_sources',s.abbr,'lat',s.lat,'80px'))}${td(inp('geo_sources',s.abbr,'lon',s.lon,'80px'))}${td(fl.map(pill).join('')+(nf?`<span style="color:var(--amber);font-size:9px;white-space:nowrap"> ${nf} without FOB</span>`:''))}${td(`<span class="tbl-act" style="margin:0 8px 0 0" title="Rename this origin (the Source name that starts its demand points)" onclick="geoRenameSource('${esc(s.abbr)}')">rename</span><span class="tbl-act del" style="margin:0" title="Remove this origin" onclick="geoDelSource('${esc(s.abbr)}')">✕</span>`)}</tr>${kid}`; }).join('')}
         </tbody></table>
         <datalist id="geo-prod-list">${knownProds.map(P=>`<option value="${esc(P)}">`).join('')}</datalist>
         <div style="padding:6px 0"><span class="tbl-act" style="margin:0" onclick="geoAddSource()">+ Add origin</span></div>
-        <div class="fhint">Origins are the Ship-point sources in Demand Mapping. TITAN S/N are purchased supply — off by default; tick them to include. Type: <b>plant</b> makes our own product (a product named after it, BRS_IL(12), is costed from it plus the transfer when it leaves from elsewhere) · <b>terminal</b> adds its handling $/t · <b>purchase</b> is third-party supply bought where it is picked up: no handling, no transfer. On the map: plant ■ red · terminal ■ blue · purchase ▲ red.</div>
+        <div class="fhint">Origins are the Source names that start a demand point's name (BRS/DEM/…) — open one to edit the SAP ship points it ships under. TITAN S/N are purchased supply — off by default; tick them to include. Type: <b>plant</b> makes our own product (a product named after it, BRS_IL(12), is costed from it plus the transfer when it leaves from elsewhere) · <b>terminal</b> adds its handling $/t · <b>purchase</b> is third-party supply bought where it is picked up: no handling, no transfer. On the map: plant ■ red · terminal ■ blue · purchase ▲ red.</div>
 
         ${(()=>{ const fm=geoFreightMeta(), ms=(fm.missing_src||[]).length;
           return _geoFold('cost',`Landed cost · freight lanes <span style="font-size:9px;color:var(--text-dim);text-transform:none;letter-spacing:0">· ${_geoFmt((DB.real_freight_lanes||[]).length)} lanes${ms?` · <span style="color:var(--amber)">${ms} source(s) to add</span>`:''}</span>`,
@@ -40721,9 +40856,8 @@ function geoSpFamilyGuess(sp){
   const hit=fams.filter(f=>f.includes(tok)); return hit.length===1?hit[0]:'';
 }
 function geoShipPointMap(){
-  if(typeof XLMAP!=='undefined'&&!XLMAP&&typeof xlmapLoad==='function'){ try{ xlmapLoad(); }catch(e){} }
-  const m=new Map(), rows=(typeof XLMAP!=='undefined'&&XLMAP&&XLMAP.ship_points)||[];
-  rows.forEach(r=>{ const c=_plCode(r.code), a=String(r.source||'').trim(); if(!c||!a||m.has(c)) return;
+  const m=new Map();
+  xlmapShipPoints().forEach(r=>{ const c=_plCode(r.code), a=String(r.source||'').trim(); if(!c||!a||m.has(c)) return;
     m.set(c,{abbr:a,family:String(r.family||'').trim().toUpperCase()||geoSpFamilyGuess(r)}); });
   return m;
 }
