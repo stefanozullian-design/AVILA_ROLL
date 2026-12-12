@@ -40434,6 +40434,46 @@ function geoAddSource(){
 }
 // Rename an origin: its ship points go with it, so SAP sales land on the new name from the next import / SAP run.
 // Demand points are not renamed here — their names start with the origin (TIT(MIA)/DEM/…) and are edited in the topology.
+// SAP material code of a product, shown and edited under each origin. One master per product: the catalog
+// product's material code (Products & Recipes) when the product is in the catalog, otherwise the rows of
+// Demand Mapping › Materials (purchased products such as TIT_MIA or an ash).
+function geoProdCat(P,pres){
+  const n=_xlNorm(P), np=_xlNorm(P+(pres?'/'+pres:'')), ps=DB.products||[];
+  return ps.find(p=>_xlNorm(p.name)===np)||ps.find(p=>_xlNorm(p.name)===n)||null;
+}
+function _geoMatRows(P,pres){
+  if(typeof XLMAP==='undefined') return [];
+  if(!XLMAP) xlmapLoad();
+  const n=_xlNorm(P), np=_xlNorm(pres);
+  return (XLMAP.materials||[]).filter(r=>r.action!=='skip'&&_xlNorm(r.product)===n&&(!np||!r.pres||_xlNorm(r.pres)===np));
+}
+function geoProdCodeText(P,pres){
+  const c=geoProdCat(P,pres);
+  return c?String(c.material_code||''):[...new Set(_geoMatRows(P,pres).map(r=>String(r.code??'').trim()).filter(Boolean))].join(', ');
+}
+function geoProdCodeCell(P,pres){
+  const c=geoProdCat(P,pres), v=geoProdCodeText(P,pres);
+  const tip=c?`Material code of ${c.name} in Products & Recipes — several separated by commas`:`Not in the product catalog: saved as rows of Demand Mapping › Materials — several separated by commas`;
+  return `<input class="fi" style="padding:2px 5px;font-size:10px;width:150px;text-align:center${v?'':';border-color:var(--amber)'}" value="${esc(v)}" placeholder="SAP code" title="${esc(tip)}" onchange="geoSetProdCode('${esc(P)}','${esc(pres||'')}',this.value)">`;
+}
+function geoSetProdCode(P,pres,val){
+  const v=String(val??'').trim(), c=geoProdCat(P,pres);
+  if(c){
+    c.material_code=v;
+    if(typeof dmInvalidate==='function') dmInvalidate();
+    if(typeof autoSave==='function') autoSave();
+    if(typeof _xlRulesChanged==='function') _xlRulesChanged();
+    statMsg(`${c.name}: SAP code ${v||'cleared'}`);
+  }else{
+    if(!XLMAP) xlmapLoad();
+    const want=_xlCodeList(v), mine=_geoMatRows(P,pres);
+    XLMAP.materials=(XLMAP.materials||[]).filter(r=>!mine.includes(r)||want.includes(String(r.code??'').trim()));
+    want.forEach(code=>{ if(!mine.some(r=>String(r.code??'').trim()===code)) XLMAP.materials.push({code,product:P,pres:pres||'',note:''}); });
+    if(typeof dmInvalidate==='function') dmInvalidate();
+    xlmapSave(`${P}${pres?'/'+pres:''}: SAP code ${v||'cleared'} (Demand Mapping › Materials)`);
+  }
+  geoRender(true);
+}
 function geoRenameSource(abbr,to){
   geoEnsure(); const s=DB.geo_sources.find(x=>x.abbr===abbr); if(!s) return;
   const nw=String(to!=null?to:(prompt(`New name for origin ${abbr} — the Source name that starts its demand points (e.g. TIT(MIA)):`,abbr)||'')).trim().toUpperCase();
@@ -40729,8 +40769,8 @@ function geoPanelHTML(){
         ${sec(`Sources — shipment origins and their products <span style="font-size:9px;color:var(--text-dim);text-transform:none;letter-spacing:0">· click an origin for what it shipped (90 d)</span>`)}
         <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Origin')}${th('Ship point')}${th('Name')}${th('Type')}${th('Handling $/t')}${th('Lat')}${th('Lon')}${th('Families shipped')}${th('')}</tr></thead><tbody>
         ${srcs.map(s=>{ const op=!!_geoUi.open[s.abbr], pr=srcProds(s.abbr), nf=pr.filter(x=>x.fob==null).length, fl=[...new Set(pr.map(x=>x.fam))], atT=op&&geoSrcKind(s)==='terminal', cix=op?geoCostIndex():null;
-          const kid=!op?'':`<tr><td></td><td colspan="9" style="padding:2px 6px 10px;background:var(--surface2);border-bottom:1px solid var(--border)">${geoCodesHTML(s)}${pr.length?`<table style="width:auto;min-width:60%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)"><thead><tr>${th('Product')}${th('Pres.')}${th('Family')}${th('FOB plant $/t')}${atT?th('Transfer $/t')+th('Handling $/t')+th('FOB '+esc(s.abbr)+' $/t'):''}${th('Tons 90d')}</tr></thead><tbody>
-            ${pr.map(x=>{ const a=geoAtSource(s.abbr,x.P,cix); return `<tr>${td(esc(x.P),'text-align:left')}${td(esc(x.pres||'—'))}
+          const kid=!op?'':`<tr><td></td><td colspan="9" style="padding:2px 6px 10px;background:var(--surface2);border-bottom:1px solid var(--border)">${geoCodesHTML(s)}${pr.length?`<table style="width:auto;min-width:60%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)"><thead><tr>${th('Product')}${th('Pres.')}${th('SAP code')}${th('Family')}${th('FOB plant $/t')}${atT?th('Transfer $/t')+th('Handling $/t')+th('FOB '+esc(s.abbr)+' $/t'):''}${th('Tons 90d')}</tr></thead><tbody>
+            ${pr.map(x=>{ const a=geoAtSource(s.abbr,x.P,cix); return `<tr>${td(esc(x.P),'text-align:left')}${td(esc(x.pres||'—'))}${td(geoProdCodeCell(x.P,x.pres))}
               ${td(`<input class="fi" style="padding:2px 5px;font-size:10px;width:100px;text-align:center${x.auto?';color:var(--text-dim)':''}" value="${esc(x.fam)}" title="${x.auto?'automatic guess — type to set':''}" onchange="geoSetFam('${esc(x.P)}','family',this.value)">`)}
               ${td(`<input class="fi" style="padding:2px 5px;font-size:10px;width:70px;text-align:center${x.fob==null?';border-color:var(--amber)':''}" value="${x.fob??''}" placeholder="$/t" onchange="geoSetFam('${esc(x.P)}','fob',this.value)">${a.away?`<span style="position:absolute;left:calc(50% + 40px);top:50%;transform:translateY(-50%);color:var(--text-dim);font-size:9px" title="FOB at the plant that makes it — one value for the whole network">@${esc(a.maker)}</span>`:''}`,'position:relative;padding-right:40px;padding-left:40px')}
               ${atT?td(a.away?(a.trfMiss?`<span style="color:var(--amber);font-size:9px" title="No ${esc(a.maker)}→${esc(s.abbr)} lane in the freight file's transfers tab">no lane</span>`:_geoR2(a.trf)):'<span style="color:var(--text-dim)">—</span>')
