@@ -3737,8 +3737,12 @@ function renderLocDetail(type,id){
   if(type==='facility'){
     // Plant # — the company's own plant numbers (text: may hold letters). A facility can
     // carry several, one per material or pickup type; the first one is the primary.
+    // A facility that belongs to a Locations origin reads them from Locations — one master table.
+    const _lsrc=typeof geoSourceOfFacility==='function'?geoSourceOfFacility(record):null;
     h+=`<div class="loc-field" style="grid-column:1/-1"><div class="loc-field-label">Plant # / codes</div>
-        ${plantCodesEditorHTML('ld',facPlantCodes(record))}</div>`;
+        ${_lsrc?`${facPlantCodes(record).map(c=>`<div style="font-family:var(--mono);font-size:10px;padding:2px 0">${esc(c.code)}${c.label?` <span style="color:var(--text-dim)">— ${esc(c.label)}</span>`:''}</div>`).join('')||'<div style="font-family:var(--mono);font-size:10px;color:var(--text-dim)">none yet</div>'}
+        <div class="fhint" style="margin-top:4px">Read from Locations — the ship points of origin <b>${esc(_lsrc.abbr)}</b>. <span class="tbl-act" style="margin:0" onclick="_cfgTab('geo');_geoUi.open={'${esc(_lsrc.abbr)}':true};geoRender()">Edit in Locations →</span></div>`
+        :plantCodesEditorHTML('ld',facPlantCodes(record))}</div>`;
     h+=`<div class="loc-field"><div class="loc-field-label">Type</div>
       <select class="loc-field-input" id="ld-fac-type">
         <option value="plant" ${record.type==='plant'?'selected':''}>Plant</option>
@@ -27244,6 +27248,7 @@ function saveFacility(){
     notes:document.getElementById('fac-notes')?.value||''};
   setFacPlantCodes(fac,codeRows);
   DB.facilities.push(fac);
+  geoSyncFacilityCodes();   // a facility of a Locations origin reads its codes from there
   S._newFacSubRegion=null;
   autoSave(); closeModal(); renderLocationTree();
   if(typeof _xlRulesChanged==='function') _xlRulesChanged();   // its Plant # codes go to the SAP script
@@ -40038,6 +40043,7 @@ function geoEnsure(){
   if(!Array.isArray(DB.distance_overrides)) DB.distance_overrides=[];
   _geoFamKeyRepair();
   _geoCodesEnsure();
+  geoSyncFacilityCodes();
   if(!Array.isArray(DB.sourcing_settings)||!DB.sourcing_settings.length) DB.sourcing_settings=[{...GEO_DEFAULTS}];
 }
 // ── Ship points live with their origin ─────────────────────────────────────────
@@ -40123,7 +40129,31 @@ function _geoCodeSyncPrimary(s,old){
   if(i>=0){ if(nw) s.codes[i].code=nw; else s.codes.splice(i,1); }
   else if(nw&&!s.codes.some(c=>String(c.code).trim()===nw)) s.codes.unshift({code:nw,family:'',note:''});
 }
+// One master for plant codes too: a facility that belongs to a Locations origin reads its
+// Plant # codes from there. The link is by name — the origin's abbr is the facility name's
+// first '/'-segment (TIT(MIA); OUC for OUC/ASH) — and only a one-to-one match counts.
+function geoFacilityOf(abbr){
+  const k=_xlNorm(abbr); if(!k) return null;
+  const hits=(DB.facilities||[]).filter(f=>_xlNorm(_xlFacSource(f))===k);
+  return hits.length===1?hits[0]:null;
+}
+function geoSourceOfFacility(fac){
+  const k=_xlNorm(_xlFacSource(fac)); if(!k) return null;
+  const s=(DB.geo_sources||[]).find(x=>_xlNorm(x.abbr)===k);
+  return s&&geoFacilityOf(s.abbr)===fac?s:null;
+}
+function geoSyncFacilityCodes(){
+  let n=0;
+  ((DB&&DB.geo_sources)||[]).forEach(s=>{
+    if(!Array.isArray(s.codes)||!s.codes.length) return;
+    const f=geoFacilityOf(s.abbr); if(!f) return;
+    const want=s.codes.filter(c=>String(c.code||'').trim()).map(c=>({code:String(c.code).trim(),label:String(c.note||c.family||'').trim()}));
+    if(JSON.stringify(want)!==JSON.stringify(facPlantCodes(f))){ setFacPlantCodes(f,want); n++; }
+  });
+  return n;
+}
 function _geoCodesChanged(){
+  geoSyncFacilityCodes();
   _xlSpInvalidate(); if(typeof dmInvalidate==='function') dmInvalidate();
   _geoSpFamMemo=null; _geoCatMemo=null; _geoCostIx=null;
   if(typeof autoSave==='function') autoSave();
