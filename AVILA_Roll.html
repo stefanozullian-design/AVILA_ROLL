@@ -32226,16 +32226,53 @@ function _xlCatalogStrip(){
       c.dpCatalog&&!c.dpTable?`<span class="tbl-act" style="margin:0" title="Rename the table row to the catalog's name, so sales land on the demand points that carry it" onclick="_xlUseCatalogName('${esc(c.id)}')">use catalog name</span>`:'')).join(''));
   return h+`</div>`;
 }
+// One master table per thing: products live in Products & Recipes, ship points in Locations,
+// demand points in the topology. These selects let mapping rows only point at a master row;
+// a stored value that no longer matches one is kept, but flagged, until it is re-picked.
+function _xlProdPairs(){
+  const out=[], seen=new Set();
+  (DB.products||[]).forEach(p=>{ const sp=_xlSplitProduct(p.name), P=String(sp.product||'').trim(), pres=String(sp.pres||'').trim().toUpperCase()||'BLK';
+    if(!P) return; const k=_xlNorm(P)+'|'+_xlNorm(pres); if(seen.has(k)) return; seen.add(k); out.push({P,pres}); });
+  return out.sort((a,b)=>a.P.localeCompare(b.P)||a.pres.localeCompare(b.pres));
+}
+function _xlMatProdSel(i,r){
+  const cur=String(r.product||'').trim(), pres=String(r.pres||'').trim().toUpperCase()||'BLK';
+  const curK=cur?_xlNorm(cur)+'|'+_xlNorm(pres):'';
+  const pairs=_xlProdPairs(); const hit=pairs.some(o=>_xlNorm(o.P)+'|'+_xlNorm(o.pres)===curK);
+  return `<select class="fi" style="padding:3px 6px;font-size:9px;width:auto;min-width:170px;max-width:260px${cur&&!hit?';border-color:var(--amber);color:var(--amber)':''}" title="Products come from Products & Recipes — create or rename them there" onchange="_xlSetMatProd(${i},this.value)">
+    <option value="" ${!cur?'selected':''}>${r.action==='skip'?'—':'— pick a product —'}</option>
+    ${cur&&!hit?`<option value="${esc(cur+'|'+pres)}" selected>${esc(cur)} · ${esc(pres)} — not in the catalog</option>`:''}
+    ${pairs.map(o=>`<option value="${esc(o.P+'|'+o.pres)}" ${hit&&_xlNorm(o.P)+'|'+_xlNorm(o.pres)===curK?'selected':''}>${esc(o.P)} · ${esc(o.pres)}</option>`).join('')}</select>`;
+}
+function _xlSetMatProd(i,val){
+  const rows=XLMAP.materials; if(!rows||!rows[i]) return;
+  const a=String(val||'').split('|'); rows[i].product=(a[0]||'').trim(); rows[i].pres=(a[1]||(a[0]?'BLK':'')).trim();
+  _xlUi.check=null; xlmapSave(); if(typeof dmInvalidate==='function') dmInvalidate(); xlmapRender();
+}
+function _xlMatShipSel(i,r){
+  const cur=String(r.ship_pt||'').trim(), sps=xlmapShipPoints(), hit=sps.some(x=>String(x.code)===cur);
+  return `<select class="fi" style="padding:3px 6px;font-size:9px;width:auto;min-width:70px${cur&&!hit?';border-color:var(--amber);color:var(--amber)':''}" title="Ship points come from Locations" onchange="_xlSet('materials',${i},'ship_pt',this.value);xlmapRender()">
+    <option value="" ${!cur?'selected':''}>any</option>
+    ${cur&&!hit?`<option value="${esc(cur)}" selected>${esc(cur)} — not in Locations</option>`:''}
+    ${sps.map(x=>`<option value="${esc(x.code)}" ${String(x.code)===cur?'selected':''}>${esc(x.code)} — ${esc(x.source)}</option>`).join('')}</select>`;
+}
+function _xlAliToSel(i,r){
+  const cur=String(r.to||'').trim(), dps=(DB.elements||[]).filter(e=>e.type==='demand_point').map(e=>e.name).sort();
+  const hit=dps.includes(cur);
+  return `<select class="fi" style="padding:3px 6px;font-size:9px;width:100%${cur&&!hit?';border-color:var(--amber);color:var(--amber)':''}" ${r.action==='ignore'?'disabled':''} title="Demand points come from the topology — create or rename them there" onchange="_xlSet('aliases',${i},'to',this.value);xlmapRender()">
+    <option value="" ${!cur?'selected':''}>— pick a demand point —</option>
+    ${cur&&!hit?`<option value="${esc(cur)}" selected>${esc(cur)} — not in the app</option>`:''}
+    ${dps.map(n=>`<option value="${esc(n)}" ${n===cur?'selected':''}>${esc(n)}</option>`).join('')}</select>`;
+}
 function _xlMatBody(){
   const rows=(XLMAP.materials||[]).map((r,i)=>({r,i})).filter(({r})=>_xlHit('mat',r.code,r.product,r.pres,r.note,r.action==='skip'?'skip not demand':''));
   const actSel=(i,v)=>`<select class="fi" style="padding:3px 6px;font-size:9px;${v==='skip'?'color:var(--amber)':''}" title="Skip = not demand (services, supplies, lines that repeat another line's tonnes): left out of every published file" onchange="_xlSet('materials',${i},'action',this.value);xlmapRender()">
     <option value="" ${v!=='skip'?'selected':''}>demand</option><option value="skip" ${v==='skip'?'selected':''}>skip — not demand</option></select>`;
   return _xlCatalogStrip()+`<div style="padding:8px 12px;border-bottom:1px solid var(--border)">${_xlFilterBox('mat','filter code, product or "skip"…')}</div>
-  <div id="xl-body-mat">${_xlTbl(_xlHdr(['Material','Ship pt','Product','Pack','Counts as','Note',''])+rows.map(({r,i})=>`<tr>
+  <div id="xl-body-mat">${_xlTbl(_xlHdr(['Material','Ship pt','Product · pack','Counts as','Note',''])+rows.map(({r,i})=>`<tr>
       ${_xlTd(_xlInp('materials',i,'code',r.code,'1606504'),'100px')}
-      ${_xlTd(_xlInp('materials',i,'ship_pt',r.ship_pt,'any'),'60px')}
-      ${_xlTd(`<input class="fi" list="xl-prodlist" style="padding:3px 6px;font-size:9px" value="${esc(r.product??'')}" placeholder="${r.action==='skip'?'—':'BRS_IL(12)'}" onchange="_xlSet('materials',${i},'product',this.value)">`,'190px')}
-      ${_xlTd(`<input class="fi" list="xl-preslist" style="padding:3px 6px;font-size:9px" value="${esc(r.pres??'')}" placeholder="${r.action==='skip'?'—':'BLK'}" onchange="_xlSet('materials',${i},'pres',this.value)">`,'80px')}
+      ${_xlTd(_xlMatShipSel(i,r),'110px')}
+      ${_xlTd(_xlMatProdSel(i,r),'190px')}
       ${_xlTd(actSel(i,r.action),'140px')}
       ${_xlTd(_xlInp('materials',i,'note',r.note,'optional'))}
       ${_xlTd(`<span class="tbl-act del" style="margin:0" onclick="_xlDel('materials',${i})">✕</span>`,'24px')}
@@ -32340,7 +32377,7 @@ function _xlAliBody(){
     ? _xlTbl(_xlHdr(['Composed name','','Demand point','Note',''])+rows.map(({r,i})=>`<tr>
         ${_xlTd(_xlInp('aliases',i,'from',r.from,'MIA/DEM/MIA_IL(08)/BLK/IND'))}
         ${_xlTd(actSel(i,r.action),'110px')}
-        ${_xlTd(`<input class="fi" list="xl-dplist" style="padding:3px 6px;font-size:9px" value="${esc(r.to??'')}" placeholder="MIA/DEM/MIA_IL(8)/BLK/IND" ${r.action==='ignore'?'disabled':''} onchange="_xlSet('aliases',${i},'to',this.value)">`)}
+        ${_xlTd(_xlAliToSel(i,r))}
         ${_xlTd(_xlInp('aliases',i,'note',r.note,'optional'),'160px')}
         ${_xlTd(`<span class="tbl-act del" style="margin:0" onclick="_xlDel('aliases',${i})">✕</span>`,'24px')}
       </tr>`).join(''))
@@ -32863,9 +32900,6 @@ function xlmapPanelHTML(){
   const chkColor=l=>l==='bad'?'var(--amber)':l==='ok'?'var(--green)':'var(--text-dim)';
   const noCode=_xlCatalogCoverage().filter(c=>c.kind==='nocode');
   return `
-  <datalist id="xl-prodlist">${(DB.products||[]).map(p=>`<option value="${esc(p.name)}">`).join('')}</datalist>
-  <datalist id="xl-preslist"><option value="BLK"><option value="PAK"></datalist>
-  <datalist id="xl-dplist">${(DB.elements||[]).filter(e=>e.type==='demand_point').map(e=>`<option value="${esc(e.name)}">`).join('')}</datalist>
   <div style="padding:14px 16px">
     <div style="display:flex;align-items:flex-start;gap:12px;margin-bottom:12px">
       <div style="flex:1">
@@ -40775,7 +40809,6 @@ function geoPanelHTML(){
   const srcProds=a=>{ const m={...(bySrc[a]||{})}, man=new Set();
     ((DB.geo_sources.find(x=>x.abbr===a)||{}).products||[]).forEach(x=>{ const k=x.product+'|'+(x.pres||''); man.add(k); if(!(k in m)) m[k]=0; });
     return Object.entries(m).map(([k,t])=>{ const [P,pres]=k.split('|'), f=famRow(P); return {P,pres,t,man:man.has(k),fam:geoFamilyOf(P),fob:f?_geoNum(f.fob):null,auto:!(f&&String(f.family||'').trim())}; }).sort((x,y)=>y.t-x.t); };
-  const knownProds=[...new Set([...fams.map(f=>f.product),...shippedProducts])].sort();
   const pill=t=>`<span style="background:var(--surface2);border:1px solid var(--border);padding:0 5px;margin-right:3px;font-family:var(--mono);font-size:9px;white-space:nowrap">${esc(t)}</span>`;
   const srcMark=s=>{ const k=geoSrcKind(s); return k==='purchase'?'<span style="display:inline-block;width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:9px solid #d23a3a;margin-right:5px"></span>'
     :`<span style="display:inline-block;width:8px;height:8px;border-radius:1.5px;background:${k==='terminal'?'#2f6fd0':'#d23a3a'};margin-right:5px"></span>`; };
@@ -40826,7 +40859,6 @@ function geoPanelHTML(){
           ${td(geoSrcKind(s)==='terminal'?inp('geo_sources',s.abbr,'handling',s.handling,'60px','$/t'):'<span style="color:var(--text-dim)">—</span>')}
           ${td(inp('geo_sources',s.abbr,'lat',s.lat,'80px'))}${td(inp('geo_sources',s.abbr,'lon',s.lon,'80px'))}${td(fl.map(pill).join('')+(nf?`<span style="color:var(--amber);font-size:9px;white-space:nowrap"> ${nf} without FOB</span>`:''))}${td(`<span class="tbl-act" style="margin:0 8px 0 0" title="Rename this origin (the Source name that starts its demand points)" onclick="geoRenameSource('${esc(s.abbr)}')">rename</span><span class="tbl-act del" style="margin:0" title="Remove this origin" onclick="geoDelSource('${esc(s.abbr)}')">✕</span>`)}</tr>${kid}`; }).join('')}
         </tbody></table>
-        <datalist id="geo-prod-list">${knownProds.map(P=>`<option value="${esc(P)}">`).join('')}</datalist>
         <div style="padding:6px 0"><span class="tbl-act" style="margin:0" onclick="geoAddSource()">+ Add origin</span></div>
         <div class="fhint">Origins are the Source names that start a demand point's name (BRS/DEM/…) — open one to edit the SAP ship points it ships under. TITAN S/N are purchased supply — off by default; tick them to include. Type: <b>plant</b> makes our own product (a product named after it, BRS_IL(12), is costed from it plus the transfer when it leaves from elsewhere) · <b>terminal</b> adds its handling $/t · <b>purchase</b> is third-party supply bought where it is picked up: no handling, no transfer. On the map: plant ■ red · terminal ■ blue · purchase ▲ red.</div>
 
