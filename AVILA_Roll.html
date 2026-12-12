@@ -39960,9 +39960,9 @@ function _geoFold(key,title,body,openByDefault){
 }
 function geoToggleSrc(abbr){ _geoUi.open[abbr]=!_geoUi.open[abbr]; geoRender(); }
 // A product a source can supply though it has not shipped it (yet): counted as able to supply by the sourcing check
-function geoAddSrcProduct(abbr){
+function geoAddSrcProduct(abbr,k){
   const s=DB.geo_sources.find(x=>x.abbr===abbr); if(!s) return;
-  const id=abbr.replace(/[^A-Za-z0-9]/g,'_'), P=String(document.getElementById('geo-np-'+id)?.value||'').trim().toUpperCase(), pres=document.getElementById('geo-npp-'+id)?.value||'BLK';
+  const id=abbr.replace(/[^A-Za-z0-9]/g,'_')+(k!=null?'_'+k:''), P=String(document.getElementById('geo-np-'+id)?.value||'').trim().toUpperCase(), pres=document.getElementById('geo-npp-'+id)?.value||'BLK';
   if(!P){ statMsg('Type the product (e.g. BRS_IL(12))'); return; }
   s.products=s.products||[];
   if(s.products.some(x=>x.product===P&&x.pres===pres)){ statMsg(P+' '+pres+' is already listed at '+abbr); return; }
@@ -40051,7 +40051,9 @@ function _geoCodesEnsure(){
     if(c0&&!s.codes.some(c=>String(c.code).trim()===c0)) s.codes.unshift({code:c0,family:'',note:''}); });
   if(fresh){
     let legacy=[];
-    try{ if(typeof XLMAP!=='undefined'){ if(!XLMAP&&typeof xlmapLoad==='function') xlmapLoad(); legacy=(XLMAP&&XLMAP.ship_points)||[]; } }catch(e){}
+    // only a table this browser really holds (saved, or read from the rules file) — never the built-in example list,
+    // which a new browser profile starts with; its rows (9296 under HEI…) would land on the wrong origin
+    try{ if(typeof XLMAP!=='undefined'&&localStorage.getItem(XLMAP_KEY)){ if(!XLMAP&&typeof xlmapLoad==='function') xlmapLoad(); legacy=(XLMAP&&XLMAP.ship_points)||[]; } }catch(e){}
     geoMigrateShipPoints(legacy);
     DB.geo_codes_migrated=true;
     setTimeout(()=>{ try{ if(typeof autoSave==='function') autoSave(); }catch(e){} },800);
@@ -40115,20 +40117,40 @@ function geoCodeDel(abbr,i){
   if(gone&&String(s.code||'').trim()===gone) s.code=(s.codes.find(c=>String(c.code).trim())||{}).code||'';
   _geoCodesChanged();
 }
-// The ship-point list shown under an origin in Locations.
+// Under an opened origin in Locations: one block per SAP ship point (code · family · note · last SAP run) with
+// the products it ships underneath. Sales do not say which code they left under, so a product goes under the
+// code of its own family, else of the same kind (cement / slag / ash / white), else under the origin's own code.
+const _geoKind=f=>{ f=String(f||'').toUpperCase(); return /SLG|SLAG|MRT/.test(f)?'SLG':/ASH/.test(f)?'ASH':/WHT|WHITE/.test(f)?'WHT':'CEM'; };
+function geoCodeFamily(s,c){ return String(c&&c.family||'').trim().toUpperCase()||geoSpFamilyGuess({source:s.abbr,note:c&&c.note})||''; }
+function geoCodeGroups(s,pr){
+  const codes=(s.codes||[]).map((c,i)=>({c,i,fam:geoCodeFamily(s,c),items:[]}));
+  if(!codes.length) return [{c:null,i:-1,fam:'',items:pr.slice()}];
+  const main=codes.find(g=>String(g.c.code).trim()&&String(g.c.code).trim()===String(s.code||'').trim())||codes[0];
+  pr.forEach(x=>{ const f=String(x.fam||'').toUpperCase();
+    const g=(f&&codes.find(g=>g.fam&&g.fam===f))||codes.find(g=>g.fam&&_geoKind(g.fam)===_geoKind(f))||main;
+    g.items.push(x); });
+  return codes;
+}
+function geoCodesSummary(s){
+  const cs=(s.codes||[]).map(c=>String(c.code||'').trim()).filter(Boolean);
+  return cs.length?`<span style="font-family:var(--mono);font-size:10px;white-space:nowrap" title="Edit the ship points under the opened origin">${cs.map(esc).join(' · ')}</span>`
+    :'<span style="color:var(--amber);font-size:9px" title="Open the origin to add its SAP ship point">no ship point</span>';
+}
 function geoCodesHTML(s){
-  const st=(typeof _xlSapStatus==='function')?_xlSapStatus():null;
-  const hd=t=>`<th style="text-align:center;font-family:var(--mono);font-size:8px;letter-spacing:1px;color:var(--text-dim);text-transform:uppercase;padding:4px 8px;border-bottom:1px solid var(--border);font-weight:400">${t}</th>`;
-  const cl=(h,w)=>`<td style="padding:3px 8px;text-align:center;border-bottom:1px solid var(--border);${w?'width:'+w+';':''}">${h}</td>`;
-  const ab=esc(s.abbr), codes=s.codes||[];
-  const ip=(i,f,v,w,ph)=>`<input class="fi" style="padding:2px 5px;font-size:10px;width:${w};text-align:center" value="${esc(v||'')}" placeholder="${esc(ph||'')}" onchange="geoCodeSet('${ab}',${i},'${f}',this.value)">`;
-  const sapLink=!_xlUi.sap?`<span class="tbl-act" style="margin:0 0 0 8px" onclick="_xlLoadSapStatus(true).then(()=>geoRender(true))">Show what the last SAP run asked and got →</span>`:'';
-  return `<div style="margin:4px 0 10px">
-    <div class="fhint" style="margin:0 0 4px">SAP ship points of ${ab} — the script asks SAP for every one, and a sale lands on ${ab} by its code. Family only matters when ${ab} ships several families under different codes (PEV: 4809 cement, 5054 slag).${sapLink}</div>
-    <table style="width:auto;min-width:60%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)"><thead><tr>${hd('Ship pt')}${hd('Family')}${hd('Note')}${st?hd('SAP · last run'):''}${hd('')}</tr></thead><tbody>
-      ${codes.map((c,i)=>`<tr>${cl(ip(i,'code',c.code,'80px','4802'))}${cl(ip(i,'family',c.family,'90px',geoSpFamilyGuess({source:s.abbr,note:c.note})||'auto'))}${cl(ip(i,'note',c.note,'260px','optional'))}${st?cl(_xlSapCellHTML(c.code,st),'260px'):''}${cl(`<span class="tbl-act del" style="margin:0" title="Remove this ship point" onclick="geoCodeDel('${ab}',${i})">✕</span>`,'24px')}</tr>`).join('')||`<tr>${cl('<span style="color:var(--text-dim)">No ship point yet — sales cannot land on this origin.</span>')}</tr>`}
-    </tbody></table>
-    <span class="tbl-act" style="margin:4px 0 0" onclick="geoCodeAdd('${ab}')">+ Add ship point</span></div>`;
+  const sapLink=!_xlUi.sap?` <span class="tbl-act" style="margin:0 0 0 6px" onclick="_xlLoadSapStatus(true).then(()=>geoRender(true))">Show what the last SAP run asked and got →</span>`:'';
+  return `<div class="fhint" style="margin:4px 0 2px">SAP ship points of ${esc(s.abbr)}, each with the products it ships — the script asks SAP for every code, and a sale lands on ${esc(s.abbr)} by its code. A product sits under the code of its family (else the same kind: cement, slag, ash, white; else the first code).${sapLink}</div>`;
+}
+function geoCodeHeadHTML(s,i){
+  if(i<0) return `<div style="font-family:var(--mono);font-size:9px;color:var(--amber);margin:2px 0 4px">No ship point yet — sales cannot land on this origin. Add one below.</div>`;
+  const c=s.codes[i], ab=esc(s.abbr), st=(typeof _xlSapStatus==='function')?_xlSapStatus():null;
+  const lb=t=>`<span style="font-family:var(--mono);font-size:8px;letter-spacing:1px;color:var(--text-dim);text-transform:uppercase">${t}</span>`;
+  const ip=(f,v,w,ph,b)=>`<input class="fi" style="padding:2px 5px;font-size:10px;width:${w};text-align:center${b?';font-weight:700':''}" value="${esc(v||'')}" placeholder="${esc(ph||'')}" onchange="geoCodeSet('${ab}',${i},'${f}',this.value)">`;
+  return `<div style="display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;margin:2px 0 4px">
+    ${lb('Ship pt')}${ip('code',c.code,'70px','4802',true)}
+    ${lb('Family')}${ip('family',c.family,'90px',geoSpFamilyGuess({source:s.abbr,note:c.note})||'auto')}
+    ${lb('Note')}${ip('note',c.note,'200px','optional')}
+    ${st?_xlSapCellHTML(c.code,st):''}
+    <span class="tbl-act del" style="margin:0" title="Remove this ship point" onclick="geoCodeDel('${ab}',${i})">✕</span></div>`;
 }
 function geoSettings(){ geoEnsure(); return {...GEO_DEFAULTS,...DB.sourcing_settings[0]}; }
 const _geoNum=v=>{ const n=parseFloat(v); return isFinite(n)?n:null; };
@@ -40772,21 +40794,20 @@ function geoPanelHTML(){
         ${sec(`Sources — shipment origins and their products <span style="font-size:9px;color:var(--text-dim);text-transform:none;letter-spacing:0">· click an origin for what it shipped (90 d)</span>`)}
         <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Use')}${th('Origin')}${th('Ship point')}${th('Name')}${th('Type')}${th('Handling $/t')}${th('Lat')}${th('Lon')}${th('Families shipped')}${th('')}</tr></thead><tbody>
         ${srcs.map(s=>{ const op=!!_geoUi.open[s.abbr], pr=srcProds(s.abbr), nf=pr.filter(x=>x.fob==null).length, fl=[...new Set(pr.map(x=>x.fam))], atT=op&&geoSrcKind(s)==='terminal', cix=op?geoCostIndex():null;
-          const kid=!op?'':`<tr><td></td><td colspan="9" style="padding:2px 6px 10px;background:var(--surface2);border-bottom:1px solid var(--border)">${geoCodesHTML(s)}${pr.length?`<table style="width:auto;min-width:60%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)"><thead><tr>${th('Product')}${th('Pres.')}${th('SAP code')}${th('Family')}${th('FOB plant $/t')}${atT?th('Transfer $/t')+th('Handling $/t')+th('FOB '+esc(s.abbr)+' $/t'):''}${th('Tons 90d')}</tr></thead><tbody>
-            ${pr.map(x=>{ const a=geoAtSource(s.abbr,x.P,cix); return `<tr>${td(esc(x.P),'text-align:left')}${td(esc(x.pres||'—'))}${td(geoProdCodeCell(x.P,x.pres))}
+          const kid=!op?'':`<tr><td></td><td colspan="9" style="padding:2px 6px 10px;background:var(--surface2);border-bottom:1px solid var(--border)">${geoCodesHTML(s)}${geoCodeGroups(s,pr).map((g,gi)=>`<div style="margin:6px 0 12px;padding-left:8px;border-left:3px solid var(--border2)">${geoCodeHeadHTML(s,g.i)}${g.items.length?`<table style="width:auto;min-width:60%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border)"><thead><tr>${th('Product')}${th('Pres.')}${th('SAP code')}${th('Family')}${th('FOB plant $/t')}${atT?th('Transfer $/t')+th('Handling $/t')+th('FOB '+esc(s.abbr)+' $/t'):''}${th('Tons 90d')}</tr></thead><tbody>${g.items.map(x=>{ const a=geoAtSource(s.abbr,x.P,cix); return `<tr>${td(esc(x.P),'text-align:left')}${td(esc(x.pres||'—'))}${td(geoProdCodeCell(x.P,x.pres))}
               ${td(`<input class="fi" style="padding:2px 5px;font-size:10px;width:100px;text-align:center${x.auto?';color:var(--text-dim)':''}" value="${esc(x.fam)}" title="${x.auto?'automatic guess — type to set':''}" onchange="geoSetFam('${esc(x.P)}','family',this.value)">`)}
               ${td(`<input class="fi" style="padding:2px 5px;font-size:10px;width:70px;text-align:center${x.fob==null?';border-color:var(--amber)':''}" value="${x.fob??''}" placeholder="$/t" onchange="geoSetFam('${esc(x.P)}','fob',this.value)">${a.away?`<span style="position:absolute;left:calc(50% + 40px);top:50%;transform:translateY(-50%);color:var(--text-dim);font-size:9px" title="FOB at the plant that makes it — one value for the whole network">@${esc(a.maker)}</span>`:''}`,'position:relative;padding-right:40px;padding-left:40px')}
               ${atT?td(a.away?(a.trfMiss?`<span style="color:var(--amber);font-size:9px" title="No ${esc(a.maker)}→${esc(s.abbr)} lane in the freight file's transfers tab">no lane</span>`:_geoR2(a.trf)):'<span style="color:var(--text-dim)">—</span>')
                 +td(a.hnd!=null?_geoR2(a.hnd):'<span style="color:var(--amber);font-size:9px" title="Set Handling $/t on this terminal above">—</span>')
                 +td(a.total!=null?`<b>${_geoR2(a.total)}</b>`:'<span style="color:var(--text-dim)">—</span>'):''}
-              ${td(x.man?`${x.t?_geoFmt(x.t):'<span style="color:var(--text-dim)">added</span>'} <span class="tbl-act del" style="margin:0 0 0 6px" title="Remove this product from ${esc(s.abbr)}" onclick="geoDelSrcProduct('${esc(s.abbr)}','${esc(x.P)}','${esc(x.pres)}')">✕</span>`:_geoFmt(x.t))}</tr>`; }).join('')}</tbody></table>`
-            :'<div class="fhint" style="margin:4px 0">No shipments from '+esc(s.abbr)+' in the last 90 days.</div>'}
+              ${td(x.man?`${x.t?_geoFmt(x.t):'<span style="color:var(--text-dim)">added</span>'} <span class="tbl-act del" style="margin:0 0 0 6px" title="Remove this product from ${esc(s.abbr)}" onclick="geoDelSrcProduct('${esc(s.abbr)}','${esc(x.P)}','${esc(x.pres)}')">✕</span>`:_geoFmt(x.t))}</tr>`; }).join('')}</tbody></table>`:`<div class="fhint" style="margin:4px 0">No product of this family shipped from ${esc(s.abbr)} in the last 90 days.</div>`}
             <div style="display:flex;gap:6px;align-items:center;margin-top:6px">
-              <input class="fi" id="geo-np-${s.abbr.replace(/[^A-Za-z0-9]/g,'_')}" list="geo-prod-list" placeholder="product, e.g. BRS_IL(12)" style="padding:2px 6px;font-size:10px;width:170px">
-              <select class="fi" id="geo-npp-${s.abbr.replace(/[^A-Za-z0-9]/g,'_')}" style="padding:2px 4px;font-size:10px"><option>BLK</option><option>PAK</option></select>
-              <span class="tbl-act" style="margin:0" onclick="geoAddSrcProduct('${esc(s.abbr)}')">+ Add product</span></div>
+              <input class="fi" id="geo-np-${s.abbr.replace(/[^A-Za-z0-9]/g,'_')}_${gi}" list="geo-prod-list" placeholder="product, e.g. BRS_IL(12)" style="padding:2px 6px;font-size:10px;width:170px">
+              <select class="fi" id="geo-npp-${s.abbr.replace(/[^A-Za-z0-9]/g,'_')}_${gi}" style="padding:2px 4px;font-size:10px"><option>BLK</option><option>PAK</option></select>
+              <span class="tbl-act" style="margin:0" onclick="geoAddSrcProduct('${esc(s.abbr)}',${gi})">+ Add product</span></div></div>`).join('')}
+            <span class="tbl-act" style="margin:0" onclick="geoCodeAdd('${esc(s.abbr)}')">+ Add ship point</span>
             <div class="fhint" style="margin:4px 0 0">A product's family and FOB plant are one value for the whole network: changing it here changes it under every origin that ships it. FOB plant is the price at the plant that makes the product (@BRS); at a terminal, FOB terminal = FOB plant + the transfer lane from the freight file + this terminal's handling. A product added by hand counts as one this origin can supply, even before it ships it.</div></td></tr>`;
-          return `<tr style="${op?'background:var(--surface2)':''}">${td(chk('geo_sources',s.abbr,s.active))}${td(`<span style="cursor:pointer;white-space:nowrap" onclick="geoToggleSrc('${esc(s.abbr)}')"><span style="color:var(--text-dim);display:inline-block;width:11px">${op?'▾':'▸'}</span>${srcMark(s)}<b>${esc(s.abbr)}</b></span>`,'text-align:left')}${td(inp('geo_sources',s.abbr,'code',s.code,'70px','code'))}${td(inp('geo_sources',s.abbr,'name',s.name||'','190px','name'))}
+          return `<tr style="${op?'background:var(--surface2)':''}">${td(chk('geo_sources',s.abbr,s.active))}${td(`<span style="cursor:pointer;white-space:nowrap" onclick="geoToggleSrc('${esc(s.abbr)}')"><span style="color:var(--text-dim);display:inline-block;width:11px">${op?'▾':'▸'}</span>${srcMark(s)}<b>${esc(s.abbr)}</b></span>`,'text-align:left')}${td(geoCodesSummary(s))}${td(inp('geo_sources',s.abbr,'name',s.name||'','190px','name'))}
           ${td(`<select class="fi" style="padding:2px 4px;font-size:10px;width:84px" onchange="geoSet('geo_sources','${esc(s.abbr)}','type',this.value)"><option value="plant"${geoSrcKind(s)==='plant'?' selected':''}>plant</option><option value="terminal"${geoSrcKind(s)==='terminal'?' selected':''}>terminal</option><option value="purchase"${geoSrcKind(s)==='purchase'?' selected':''}>purchase</option></select>`)}
           ${td(geoSrcKind(s)==='terminal'?inp('geo_sources',s.abbr,'handling',s.handling,'60px','$/t'):'<span style="color:var(--text-dim)">—</span>')}
           ${td(inp('geo_sources',s.abbr,'lat',s.lat,'80px'))}${td(inp('geo_sources',s.abbr,'lon',s.lon,'80px'))}${td(fl.map(pill).join('')+(nf?`<span style="color:var(--amber);font-size:9px;white-space:nowrap"> ${nf} without FOB</span>`:''))}${td(`<span class="tbl-act" style="margin:0 8px 0 0" title="Rename this origin (the Source name that starts its demand points)" onclick="geoRenameSource('${esc(s.abbr)}')">rename</span><span class="tbl-act del" style="margin:0" title="Remove this origin" onclick="geoDelSource('${esc(s.abbr)}')">✕</span>`)}</tr>${kid}`; }).join('')}
