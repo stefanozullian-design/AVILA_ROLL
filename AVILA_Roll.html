@@ -31629,8 +31629,16 @@ async function dsIngestFreight(buf, fileName){
         cF=col(H,/fsc|fuel/), cA=col(H,/^acc|accessor|other|extra/), cTot=col(H,/total|landed|all_?in|^cost$|amount/),
         cQ=col(H,/^tons?(_|$)|tonnes|^qty|quantity|volume|weight|net_?wt|^t$|^mt$/), cL=col(H,/loads?|trips?|trucks?|deliveries/), cDt=colAny(H,/date|month|period|week/);
   if(cS<0||cD<0||(cB<0&&cTot<0)) throw new Error(`${fileName} (${snT}): columns for source, ship-to and base rate not found — headers: ${H.filter(Boolean).join(', ')}`);
+  // Ship-to name / city / state / zip (the V1.5.5 pipeline writes a Zip column): they keep
+  // Configuration › Locations current — SAP → Roll, one upsert per refresh, never a delete
+  const cNm2=colAny(H,/^ship_?to_?name$/), cCt2=colAny(H,/^city$/,/ship_?to_?city/), cSt2=colAny(H,/^state$/,/ship_?to_?st/), cZp2=colAny(H,/^zip$/,/ship_?to_?zip/);
+  const stInfo={};
   const lanes={};
-  T.rows.forEach(r=>{ const src=srcOf(r[cS]), sFam=lastFam, to=_plCode(r[cD]); if(!src||!to){ skipped++; return; }
+  T.rows.forEach(r=>{ const src=srcOf(r[cS]), sFam=lastFam, to=_plCode(r[cD]);
+    if(to){ const o=stInfo[to]||(stInfo[to]={code:to}); const put=(k,i)=>{ if(i>=0&&!o[k]){ const v=_plStr(r[i]); if(v) o[k]=v; } };
+      put('name',cNm2); put('city',cCt2); put('state',cSt2);
+      if(cZp2>=0&&!o.zip){ const z=_geoZip5(r[cZp2]); if(/^\d{5}$/.test(z)) o.zip=z; } }
+    if(!src||!to){ skipped++; return; }
     const base=cB>=0?_geoNum(r[cB]):null, fsc=cF>=0?_geoNum(r[cF]):null, acc=cA>=0?_geoNum(r[cA]):null, tot=cTot>=0?_geoNum(r[cTot]):null;
     const b=base!=null?base:(tot!=null?tot-(fsc||0)-(acc||0):null); if(b==null){ skipped++; return; }
     const d=cDt>=0?ymd(r[cDt]):''; seen(d);
@@ -31651,6 +31659,8 @@ async function dsIngestFreight(buf, fileName){
   }
   const rows=Object.values(lanes), xr=Object.values(trf);
   if(!rows.length) throw new Error(fileName+': no freight lane could be read — the source column must match the Locations list (abbreviation, ship point or name)');
+  // ship-tos flow SAP → Roll on every freight refresh (the file only covers ~90 days, so nothing is deleted)
+  const stSync=geoUpsertShipTos(Object.values(stInfo));
   // $/t or $/load: the headers when they say so, else the size of the rates
   const hdrAll=[...H,...HX].join(' ');
   let basis='t', why;
@@ -31659,7 +31669,8 @@ async function dsIngestFreight(buf, fileName){
   else { const med=rows.map(r=>r.base).sort((a,b)=>a-b)[Math.floor(rows.length/2)]; if(med>60){ basis='load'; why='a median base rate of $'+Math.round(med)+' reads as per load'; } else why='a median base rate of $'+Math.round(med)+' reads as $/t'; }
   DB.real_freight_lanes=rows; DB.real_transfer_lanes=xr;
   DB.real_freight_meta={file:fileName,loaded_at:_localStamp(),lanes:rows.length,transfers:xr.length,basis,basis_why:why,date_min:dmin,date_max:dmax,
-    sheets:{trucking:snT,transfers:snX||''},cols:{trucking:H.filter(Boolean),transfers:HX.filter(Boolean)},unknown_src:Object.entries(unknown).sort((a,b)=>b[1]-a[1]).slice(0,12),missing_src:Object.values(missing).sort((a,b)=>b.n-a.n)};
+    sheets:{trucking:snT,transfers:snX||''},cols:{trucking:H.filter(Boolean),transfers:HX.filter(Boolean)},unknown_src:Object.entries(unknown).sort((a,b)=>b[1]-a[1]).slice(0,12),missing_src:Object.values(missing).sort((a,b)=>b.n-a.n),
+    shipto_sync:{...stSync,has_zip:cZp2>=0,at:_localStamp()}};
   _geoCostIx=null; _geoCatMemo=null; autoSave();
   const warnings=[];
   if(skipped) warnings.push(skipped+' row(s) skipped (no source, ship-to or rate)');
@@ -31667,7 +31678,11 @@ async function dsIngestFreight(buf, fileName){
   if(Object.keys(missing).length) warnings.push('Lanes kept for sources not yet in Configuration › Locations: '+Object.keys(missing).join(', ')+' — add them there (Landed cost › Add them)');
   if(!xr.length) warnings.push(snX?'No transfer lane read from '+snX:'No transfers tab');
   warnings.push('Rates taken as '+(basis==='load'?'$/load (÷ tons per load)':'$/t')+' — '+why+'; change it in Configuration › Locations if wrong');
+  if(stSync.added) warnings.push(stSync.added+' new ship-to(s) added to Configuration › Locations from this file'+(stSync.updated?' ('+stSync.updated+' updated)':''));
+  if(cZp2<0) warnings.push('No Zip column — new ship-tos are listed without a map position (pipeline V1.5.5 writes it)');
   if(typeof geoRender==='function') geoRender();
+  // new ship-tos change the county maps, worked out when the Detail file is read: read it again in the background
+  if(stSync.added&&DS.handles&&DS.handles.realDetail) dsRefreshSlot('realDetail',true).then(()=>{ if(typeof geoRender==='function') geoRender(); }).catch(e=>console.error('realDetail',e));
   return {rowCount:T.rows.length+X.rows.length,dateMin:dmin||null,dateMax:dmax||null,warnings};
 }
 async function dsIngestCustom(buf, name){     return {rowCount:0}; }
@@ -40730,6 +40745,9 @@ function geoDel(table,key){
 // county). The plain SAP ship-to export (ship_to, ship_to_name, address, zip) is read too: 4-digit codes go to the
 // internal plants, the rest to the external ship-tos, and a Florida ZIP gives the county and a ZIP-centroid position.
 // Import adds and updates; sources and plants that are not in the file stay. The external list is replaced.
+// The file stays in sync by itself: ship-tos come IN from the freight file (geoUpsertShipTos, every Freight
+// lanes refresh), and everything goes OUT to Avila_Locations.xlsx in the sales-files folder (_geoAutoExport,
+// ~2 s after a change) — so hand-editing the Excel is only needed for street-level positions.
 const GEO_PREC_LABEL={S:'street',A:'approx.',G:'general',Z:'ZIP',N:'none',M:'manual'};
 const GEO_PREC_OUT={S:'street',A:'approximate',G:'general',Z:'ZIP centroid',N:'none',M:'manual'};
 let _geoZipMap=null;
@@ -40760,6 +40778,39 @@ function geoShipToIndex(){
     if(!f&&_geoHasXY(j)){ const [x,y]=_geoXY(+j.lat,+j.lon); let best=null,bd=1e9; Object.entries(FL_GEO.c).forEach(([c,g])=>{ const d=Math.hypot(x-g[2],y-g[3]); if(d<bd){ bd=d; best=c; } }); if(best&&bd<40) f='12'+best; }
     m.set(k,{fips:f,state:j.state||(f.startsWith('12')?'FL':'')}); });
   return m;
+}
+// ── Ship-tos kept current from the freight file (SAP → Roll) ────────────────
+// Every Freight lanes refresh upserts the ship-tos the file names: a new code is added (4-digit →
+// internal plant, the rest → external ship-tos; a Florida ZIP gives the county and a ZIP-centroid
+// position), blanks on existing rows are filled, and nothing is deleted or re-positioned — street-level
+// or manual coordinates always beat the ZIP centroid, and codes missing from the file (it only covers
+// ~90 days) stay. The caller autosaves.
+function geoUpsertShipTos(list){
+  geoEnsure();
+  let addI=0,addE=0,upd=0;
+  const ext=new Map((DB.geo_shiptos||[]).map(s=>[String(s.code),s]));
+  const int=new Map((DB.geo_jobsites||[]).map(j=>[String(j.code),j]));
+  const county=f=>f&&String(f).startsWith('12')?(FL_GEO.c[String(f).slice(2)]||[''])[0]:'';
+  (list||[]).forEach(r=>{
+    const code=_plCode(r.code); if(!code) return;
+    const zip=_geoZip5(r.zip||''), ok=/^\d{5}$/.test(zip), z=ok?geoZipInfo(zip):null;
+    const isInt=/^\d{4}$/.test(code), o=(isInt?int:ext).get(code);
+    if(o){
+      let ch=false;
+      const fill=(k,v)=>{ if(v&&!_plStr(o[k])){ o[k]=v; ch=true; } };
+      fill('name',_plStr(r.name)); fill('city',_plStr(r.city)); fill('state',_plStr(r.state)||(z?'FL':'')); fill('zip',ok?zip:'');
+      if(z&&!_plStr(o.fips)){ o.fips=z.fips; ch=true; }
+      if(z&&(o.lat==null||o.lon==null||o.lat===''||o.lon==='')){ o.lat=z.lat; o.lon=z.lon; if(isInt) o.precision='Z'; ch=true; }
+      if(isInt&&!_plStr(o.county)){ const c=county(o.fips); if(c){ o.county=c; ch=true; } }
+      if(ch) upd++;
+    }else{
+      const n={code,name:_plStr(r.name)||code,city:_plStr(r.city),state:_plStr(r.state)||(z?'FL':''),zip:ok?zip:'',fips:z?z.fips:'',lat:z?z.lat:null,lon:z?z.lon:null};
+      if(isInt){ n.county=county(n.fips); n.precision=z?'Z':'N'; n.active=true; DB.geo_jobsites.push(n); int.set(code,n); addI++; }
+      else{ DB.geo_shiptos.push(n); ext.set(code,n); addE++; }
+    }
+  });
+  if(addI||addE||upd) _geoCatMemo=null;
+  return {added:addI+addE,added_int:addI,added_ext:addE,updated:upd};
 }
 
 async function geoReadLocations(buf,fileName){
@@ -40830,7 +40881,7 @@ async function geoImportLocations(input){
   if(DS.handles&&DS.handles.realDetail){ try{ await dsRefreshSlot('realDetail',true); geoRender(); }catch(e){ console.error('realDetail',e); } }
   else if(DB.real_county_meta&&DB.real_county_meta.file) statMsg('Locations read ✓ — re-read Avila_Shipments_Detail.xlsx in Data Sources so the county maps use them');
 }
-async function geoExportLocations(){
+async function _geoLocationsBook(){
   geoEnsure(); await loadLib('xlsx');
   const n=v=>v==null||v===''?'':+v;
   const src=[['abbr','code','name','type','sales_area','handling','zip','lat','lon','active']].concat(DB.geo_sources.map(s=>[s.abbr,s.code||'',s.name||'',geoSrcKind(s),s.sales_area||_geoSrcRegion(s.abbr)||'',n(s.handling),s.zip||'',n(s.lat),n(s.lon),s.active===false?'no':'yes']));
@@ -40843,9 +40894,41 @@ async function geoExportLocations(){
   const cs=[['county_fips','county','sales_area']].concat(geoCounties().map(c=>[c.fips,c.name,c.area]));
   const wb=XLSX.utils.book_new();
   [['Sources',src],['Ship points',spr],['Internal ship-tos',int],['External ship-tos',ext],['FL counties',cs],['Products',prods]].forEach(([nm,a])=>XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(a),nm));
+  return wb;
+}
+async function geoExportLocations(){
+  const wb=await _geoLocationsBook();
   const url=URL.createObjectURL(new Blob([await _xlsxBytes(wb)],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'})), a=document.createElement('a');
   a.href=url; a.download='Avila_Locations.xlsx'; a.click(); setTimeout(()=>URL.revokeObjectURL(url),2000);
   statMsg('Avila_Locations.xlsx downloaded');
+}
+// ── Locations auto-export (Roll → Excel) ────────────────────────────────────
+// The Roll owns the locations; Avila_Locations.xlsx in the sales-files folder (RealValues) is a
+// mirror, rewritten ~2 s after a change when the folder is already granted (the same folder the
+// demand rules auto-save to — Demand Mapping › Choose the folder). A hash of the exported tables
+// decides: nothing changed → nothing written, so opening the page costs nothing. Planning
+// scenarios never write it, like the rules file.
+let _geoXlTimer=null;
+const GEO_XL_KEY='avila_geo_xlsx_export';
+function _geoXlKick(){ clearTimeout(_geoXlTimer); _geoXlTimer=setTimeout(()=>{ _geoAutoExport().catch(e=>console.warn('locations export',e)); },2000); }
+function _geoXlSig(){
+  const s=JSON.stringify([DB.geo_sources,DB.geo_jobsites,DB.geo_shiptos,DB.sourcing_families,DB.geo_counties]);
+  let h=5381; for(let i=0;i<s.length;i++) h=(h*33+s.charCodeAt(i))>>>0;
+  return h.toString(36)+':'+s.length;
+}
+async function _geoAutoExport(){
+  if(typeof DB==='undefined'||!DB||!Array.isArray(DB.geo_sources)||!DB.geo_sources.length) return;
+  if(typeof scIsPlanning==='function'&&scIsPlanning()) return;
+  const dir=await exportDir('sap',false); if(!dir) return;   // only when the folder is already granted
+  const sig=_geoXlSig();
+  let last=null; try{ last=JSON.parse(localStorage.getItem(GEO_XL_KEY)||'null'); }catch(e){}
+  if(last&&last.sig===sig) return;
+  const wb=await _geoLocationsBook();
+  const w=await (await dir.getFileHandle('Avila_Locations.xlsx',{create:true})).createWritable();
+  await w.write(new Blob([await _xlsxBytes(wb)],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+  await w.close();
+  try{ localStorage.setItem(GEO_XL_KEY,JSON.stringify({sig,at:_localStamp(),folder:dir.name})); }catch(e){}
+  statMsg('Avila_Locations.xlsx updated in '+dir.name);
 }
 function geoSetCountyArea(fips,area){
   geoEnsure(); if(!DB.geo_counties.length) DB.geo_counties=geoCounties();
@@ -40854,6 +40937,7 @@ function geoSetCountyArea(fips,area){
 }
 function geoSearch(v){ _geoUi.q=v; geoRender(true); }
 function geoRender(keepFocus){
+  if(typeof _geoXlKick==='function') _geoXlKick();   // every geo change renders: the Excel mirror follows
   const el=document.getElementById('cfg-panel-geo'); if(!el) return;
   const a=document.activeElement, focusId=keepFocus&&a&&a.id, caret=focusId&&a.selectionStart;
   el.innerHTML=geoPanelHTML();
