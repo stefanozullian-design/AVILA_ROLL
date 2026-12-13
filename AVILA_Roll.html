@@ -16251,22 +16251,23 @@ function showRailPlacementPopup(facId, pid, ds){
       system. Leave blank to keep the simulation.
     </div>
     <div style="display:flex;flex-direction:column;gap:8px">
-      <div class="fr s2" style="align-items:center">
+      <div class="fr s2" style="display:flex;align-items:center">
         <div class="fl" style="flex:1">▤ Physical count — rail yard</div>
         ${_inp('railpl-ryc',ryRec)}<span style="opacity:.5;margin-left:4px">cars</span>
       </div>
-      <div class="fr s2" style="align-items:center">
+      <div class="fr s2" style="display:flex;align-items:center">
         <div class="fl" style="flex:1">▣ Physical count — local yard</div>
         ${_inp('railpl-lyc',lyRec)}<span style="opacity:.5;margin-left:4px">cars</span>
       </div>
-      <div class="fr s2" style="align-items:center;border-top:1px solid var(--border2);padding-top:8px">
+      <div class="fr s2" style="display:flex;align-items:center;border-top:1px solid var(--border2);padding-top:8px">
         <div class="fl" style="flex:1">↳ spotted rail→local today <span style="opacity:.5">(optional flow)</span></div>
         ${_inp('railpl-spot',spotRec)}<span style="opacity:.5;margin-left:4px">cars</span>
       </div>
-      <div class="fr s2" style="align-items:center">
+      <div class="fr s2" style="display:flex;align-items:center">
         <div class="fl" style="flex:1">⬇ unloaded to silo today <span style="opacity:.5">(sim: ${unlSimCars})</span></div>
-        <input class="fi" id="railpl-unl" type="number" min="0" step="1" value="${unlCars!=null?unlCars:''}" placeholder="—" style="width:70px"><span style="opacity:.5;margin-left:4px">cars</span>
+        <input class="fi" id="railpl-unl" type="number" min="0" step="1" value="${unlCars!=null?unlCars:''}" placeholder="—" style="width:70px" oninput="_railCarsRender()"><span style="opacity:.5;margin-left:4px">cars</span>
       </div>
+      <div id="railpl-cars"></div>
     </div>
     <div style="margin-top:12px;display:flex;gap:8px;justify-content:space-between;align-items:center">
       <span>${(ryRec||lyRec||spotRec)?`<button onclick="_railClearPlacement('${facId}','${pid}','${ds}')"
@@ -16285,8 +16286,74 @@ function showRailPlacementPopup(facId, pid, ds){
     ov.onclick=e=>{ if(e.target===ov) closeCampaignPopup(); };
     document.body.appendChild(ov);
   }
-  ov.innerHTML=`<div style="background:var(--surface);border:1px solid var(--sky);padding:18px;border-radius:6px;max-width:420px;width:90%;box-shadow:0 8px 32px rgba(0,0,0,.6)">${html}</div>`;
+  ov.innerHTML=`<div style="background:var(--surface);border:1px solid var(--sky);padding:18px;border-radius:6px;max-width:540px;width:92%;max-height:90vh;overflow:auto;box-shadow:0 8px 32px rgba(0,0,0,.6)">${html}</div>`;
   ov.style.display='flex';
+  window._railPlCtx={facId,pid,ds,carCap,opts:_railUnloadSiloOptions(facId,pid),
+    init:_unlRows.flatMap(u=>Array.isArray(u.railcars)?u.railcars:[])};
+  _railCarsRender();
+}
+// Where a rail-unloaded car can go: every silo of the inventories fed by this facility's
+// rail-receiving berths that hold the product (all of them when none is set up for it). An
+// inventory without named silos is offered as itself. Value 'invId|siloId' ('invId|' = whole
+// inventory); berth = the berth that feeds it.
+function _railUnloadSiloOptions(facId, pid){
+  const berths=(DB.elements||[]).filter(e=>e.type==='berth'&&(e.props?.berth_type||'')==='Rail Receiving'
+    &&(e.assigned_facility_id||e.facility_id)===facId);
+  const invs=[], seen={};
+  berths.forEach(b=>(DB.connections||[]).filter(c=>c.from_element_id===b.id).forEach(c=>{
+    const el=getEl(c.to_element_id);
+    if(el&&el.type==='bulk_silo'&&!seen[el.id]){ seen[el.id]=1; invs.push({el,berth:b.id}); }
+  }));
+  const forP=invs.filter(x=>getSiloProducts(x.el).includes(pid));
+  const opts=[];
+  (forP.length?forP:invs).forEach(({el,berth})=>{
+    const ss=invSilos(el);
+    if(ss.length) ss.forEach(s=>opts.push({v:el.id+'|'+s.id,inv:el.id,silo:s.id,berth,lbl:`${el.name} · ${s.name||'Silo'}`,cap:parseFloat(s.capacity)||0}));
+    else opts.push({v:el.id+'|',inv:el.id,silo:'',berth,lbl:el.name,cap:parseFloat(el.props?.max_capacity)||0});
+  });
+  return opts;
+}
+// One line per unloaded car — railcar number · tonnes off it · silo it went into. Redrawn
+// whenever the car count changes; what was typed is kept (by position).
+function _railCarsRender(){
+  const ctx=window._railPlCtx, box=document.getElementById('railpl-cars'); if(!ctx||!box) return;
+  const n=Math.min(60,Math.max(0,parseInt(document.getElementById('railpl-unl')?.value)||0));
+  const prev=box.querySelector('.rc-row')?_railCarsRead():ctx.init;
+  const one=ctx.opts.length===1?ctx.opts[0].v:'';
+  let h='';
+  if(n){
+    h=`<div style="font-size:8px;color:var(--text-dim);margin:2px 0 4px;line-height:1.5">One line per car: railcar number, tonnes unloaded from it (blank = ${ctx.carCap} t, the car capacity) and the silo it went into.</div>
+      <div style="display:grid;grid-template-columns:22px 110px 70px 1fr;gap:3px 6px;align-items:center">
+      <span></span><span style="opacity:.6">Railcar</span><span style="opacity:.6">Tonnes</span><span style="opacity:.6">Silo</span>`;
+    for(let i=0;i<n;i++){
+      const p=prev[i]||{}, sel=p.inv!=null?(p.inv+'|'+(p.silo||'')):one;
+      h+=`<span style="opacity:.6">${i+1}</span>
+        <input class="fi rc-row rc-car" type="text" value="${esc(p.car||'')}" placeholder="e.g. CEMX 12345" style="width:100%">
+        <input class="fi rc-t" type="number" min="0" step="0.01" value="${p.t!=null?p.t:''}" placeholder="${ctx.carCap}" style="width:100%" oninput="_railCarsTotal()">
+        <select class="fi rc-silo" style="width:100%">${ctx.opts.length?(one?'':`<option value="">— silo —</option>`)+ctx.opts.map(o=>`<option value="${o.v}"${o.v===sel?' selected':''}>${esc(o.lbl)}</option>`).join(''):'<option value="">no inventory connected to the rail berth</option>'}</select>`;
+    }
+    h+=`</div><div id="railpl-cars-tot" style="margin-top:5px;text-align:right;color:var(--text-dim)"></div>`;
+  }
+  box.innerHTML=h;
+  _railCarsTotal();
+}
+function _railCarsRead(){
+  const box=document.getElementById('railpl-cars'); if(!box) return [];
+  const cars=[...box.querySelectorAll('.rc-car')], ts=[...box.querySelectorAll('.rc-t')], ss=[...box.querySelectorAll('.rc-silo')];
+  return cars.map((c,i)=>{ const v=ss[i]?.value||'', [inv,silo]=v?v.split('|'):[null,''], t=String(ts[i]?.value??'').trim();
+    return {car:c.value.trim(), t:t===''?null:Math.max(0,parseFloat(t)||0), inv:inv||null, silo:silo||''}; });
+}
+function _railCarsTotal(){
+  const ctx=window._railPlCtx, el=document.getElementById('railpl-cars-tot'); if(!ctx||!el) return;
+  const rows=_railCarsRead(), t=rows.reduce((s,r)=>s+(r.t!=null?r.t:ctx.carCap),0);
+  el.innerHTML=`Unloaded: <b style="color:var(--text)">${_fmtInt(Math.round(t))} t</b> in ${rows.length} car${rows.length===1?'':'s'}`;
+}
+// Tonnes per inventory from a real-unloading row's railcars (blank tonnes = car capacity).
+function _unlRailcarSplit(rows, carCap){
+  const by={};
+  rows.forEach(u=>(Array.isArray(u.railcars)?u.railcars:[]).forEach(rc=>{
+    if(!rc||!rc.inv) return; by[rc.inv]=(by[rc.inv]||0)+(rc.t!=null?(parseFloat(rc.t)||0):carCap); }));
+  return by;
 }
 // Upsert (non-blank) or remove (blank) a real_rail_daily row of the given type for this stage.
 function _railUpsertRec(type, facId, pid, ds, val){
@@ -16312,7 +16379,20 @@ function _railSavePlacement(facId, pid, ds){
         const cars=Math.max(0,parseInt(raw)||0);
         const carCap=parseFloat(berths[0].props?.car_capacity_t)||RAIL_CAR_T_DEFAULT;
         const now=new Date().toISOString();
-        DB.real_unloading_daily.push({date:ds,facility_id:facId,berth_id:berths[0].id,product_id:pid,
+        // One line per car (railcar · tonnes · silo): the record's tonnes are the cars' own
+        // (blank = car capacity) and each car goes to the berth that feeds its silo.
+        const rcs=_railCarsRead().slice(0,cars), opts=window._railPlCtx?.opts||[];
+        if(rcs.length){
+          const byBerth={};
+          rcs.forEach(rc=>{ const o=opts.find(x=>x.inv===rc.inv&&x.silo===rc.silo)||opts.find(x=>x.inv===rc.inv);
+            (byBerth[o?.berth||berths[0].id]=byBerth[o?.berth||berths[0].id]||[]).push(rc); });
+          Object.entries(byBerth).forEach(([bid,list])=>{
+            const cc=parseFloat(getEl(bid)?.props?.car_capacity_t)||carCap;
+            DB.real_unloading_daily.push({date:ds,facility_id:facId,berth_id:bid,product_id:pid,mode:'rail',
+              value:list.reduce((s,rc)=>s+(rc.t!=null?rc.t:cc),0),unit:'t',cars:list.length,railcars:list,
+              source:'actual',created_at:now,updated_at:now});
+          });
+        } else DB.real_unloading_daily.push({date:ds,facility_id:facId,berth_id:berths[0].id,product_id:pid,
           mode:'rail',value:cars*carCap,unit:'t',cars,source:'actual',created_at:now,updated_at:now});
       }
     }
@@ -21690,9 +21770,19 @@ function simulate(elements, connections, horizon, includeProposed=false){
             if(amt<=0) return;
             const sil=_downS.find(s=>getSiloProducts(s).includes(pid))||_downS[0];
             if(!sil) return;
-            siloInflow[sil.id]=(siloInflow[sil.id]||0)+amt;
-            state[sil.id].composition[pid]=(state[sil.id].composition[pid]||0)+amt;
-            if(r.siloUnloadHistory[sil.id]!==undefined){ const li=r.siloUnloadHistory[sil.id].length-1; if(li>=0) r.siloUnloadHistory[sil.id][li]=(r.siloUnloadHistory[sil.id][li]||0)+Math.round(amt); }
+            // Cars entered one by one name their silo: their tonnes go into that inventory;
+            // the rest (or all, without car lines) into the product's usual one.
+            const _alloc={}; let _left=amt;
+            { const _cc=parseFloat(berth.props?.car_capacity_t)||RAIL_CAR_T_DEFAULT;
+              Object.entries(_unlRailcarSplit(_ulRows.filter(u=>u.product_id===pid),_cc)).forEach(([inv,t])=>{
+                if(!_downS.some(s=>s.id===inv)||!state[inv]) return;
+                const a=Math.min(t,_left); if(a>0){ _alloc[inv]=(_alloc[inv]||0)+a; _left-=a; } }); }
+            if(_left>0) _alloc[sil.id]=(_alloc[sil.id]||0)+_left;
+            Object.entries(_alloc).forEach(([sid,a])=>{
+              siloInflow[sid]=(siloInflow[sid]||0)+a;
+              state[sid].composition[pid]=(state[sid].composition[pid]||0)+a;
+              if(r.siloUnloadHistory[sid]!==undefined){ const li=r.siloUnloadHistory[sid].length-1; if(li>=0) r.siloUnloadHistory[sid][li]=(r.siloUnloadHistory[sid][li]||0)+Math.round(a); }
+            });
             { const _ruH=r.railUnloadedHistory?.[berth.id]; if(_ruH&&_ruH.length){ const _e=_ruH[_ruH.length-1]; _e[pid]=(_e[pid]||0)+amt; } }
             totUL+=amt;
             _realByPid[pid]=(_realByPid[pid]||0)+amt;
