@@ -4298,6 +4298,67 @@ function getBulkSiloColor(el){
   return PRODUCT_CAT_COLORS[cat]||PRODUCT_CAT_COLORS[''];
 }
 
+// ── Silos inside an inventory element ─────────────────────────────────────
+// A storage element (Bulk / Packed / Fuel / Raw Material Inventory) is the inventory the
+// simulation runs. It may name the physical silos that make it up: props.silos =
+// [{id, name, capacity}]. They only (1) add up to its capacity (props.max_capacity is kept
+// equal to their sum, so the simulation reads it unchanged) and (2) let the Daily Data form
+// take the day's reading silo by silo (real_inventory_daily.silos = {siloId: tonnes}; the
+// record's eod_volume_t is their sum). Without a reading, the inventory — real total or
+// simulated — is split over the silos in proportion to their capacity.
+function invSilos(el){ return Array.isArray(el?.props?.silos)?el.props.silos.filter(s=>s&&s.id):[]; }
+function invSilosCap(el){ return invSilos(el).reduce((a,s)=>a+(parseFloat(s.capacity)||0),0); }
+function invSiloSplit(el,total){
+  const ss=invSilos(el), cap=invSilosCap(el), t=parseFloat(total)||0;
+  return ss.map(s=>({silo:s, t:cap>0?t*(parseFloat(s.capacity)||0)/cap:t/ss.length}));
+}
+// Per-silo end-of-day tonnes of an inventory on a date: [{silo, t, real}] — the reading taken
+// silo by silo, else the day's inventory split by capacity. [] when the element has no silos.
+function inventorySilosAt(elId, dateStr, productId){
+  const el=getEl(elId), ss=invSilos(el); if(!ss.length) return [];
+  const rec=(DB.real_inventory_daily||[]).find(r=>r.date===dateStr&&r.silo_id===elId&&(!productId||r.product_id===productId));
+  if(rec&&rec.silos) return ss.map(s=>({silo:s, t:parseFloat(rec.silos[s.id])||0, real:true}));
+  const tot=rec?parseFloat(rec.eod_volume_t)||0:_supInvValueAt(elId,_addDays(dateStr,1)).value;
+  return invSiloSplit(el,tot).map(x=>({...x, real:false}));
+}
+function _invSilosSync(el){ if(invSilos(el).length) el.props.max_capacity=invSilosCap(el); }
+function _invSilosPanelHTML(el){
+  const ss=invSilos(el), u=el.type==='packed_silo'?'pallets':'t';
+  let h=`<div class="pg"><div class="pg-title">Silos</div>
+    <div class="fhint" style="margin-bottom:6px">The physical silos of this inventory. Its capacity is their sum; the simulation runs the inventory as one, and the Daily Data form takes the reading silo by silo. Without a reading, the inventory is split over the silos by capacity.</div>`;
+  ss.forEach((s,i)=>{ h+=`<div style="display:flex;gap:4px;align-items:center;margin-bottom:3px">
+      <input class="pi" style="flex:1;min-width:0" value="${esc(s.name||'')}" placeholder="Silo ${i+1}" onchange="invSiloSet('${el.id}',${i},'name',this.value)">
+      <input class="pi" type="number" style="width:90px" value="${s.capacity??''}" placeholder="${u}" title="Capacity (${u})" onchange="invSiloSet('${el.id}',${i},'capacity',this.value)">
+      <span class="maint-item-del" onclick="invSiloDel('${el.id}',${i})" title="Remove this silo">✕</span></div>`; });
+  if(ss.length){
+    h+=`<div class="fhint">Capacity: <b>${_fmtInt(Math.round(invSilosCap(el)))} ${u}</b> in ${ss.length} silo${ss.length>1?'s':''}</div>`;
+    // yesterday's close, silo by silo: the reading when one was taken, else the split by capacity
+    try{ const d=_addDays(new Date()._ymd(),-1), at=inventorySilosAt(el.id,d);
+      if(at.length) h+=`<div class="fhint">Close ${d.slice(5,7)}/${d.slice(8,10)} (${at[0].real?'reading':'split by capacity'}): ${at.map(x=>`${esc(x.silo.name||'silo')} ${at[0].real?'':'≈'}${_fmtInt(Math.round(x.t))} t`).join(' · ')}</div>`; }catch(e){}
+  }
+  else h+=`<div style="font-family:var(--mono);font-size:9px;color:var(--text-dim);padding:2px 0 4px">No silos named — the inventory is one silo.</div>`;
+  return h+`<span class="btn" style="margin-top:4px;display:inline-block;cursor:pointer" onclick="invSiloAdd('${el.id}')">+ Add silo</span></div>`;
+}
+function invSiloAdd(elId){
+  const el=getEl(elId); if(!el) return; saveProps(elId);
+  const ss=el.props.silos=invSilos(el);
+  // the first silo takes the capacity the inventory already had, so naming it changes nothing
+  ss.push({id:'sl_'+Date.now().toString(36)+Math.random().toString(36).slice(2,6), name:'Silo '+(ss.length+1), capacity:ss.length?0:(parseFloat(el.props.max_capacity)||0)});
+  _invSilosSync(el); autoSave(); renderProps(elId);
+}
+function invSiloSet(elId,i,k,v){
+  const el=getEl(elId); if(!el) return; saveProps(elId);
+  const ss=el.props.silos=invSilos(el), s=ss[i]; if(!s) return;
+  s[k]=k==='capacity'?Math.max(0,parseFloat(String(v).replace(/,/g,''))||0):String(v).trim();
+  _invSilosSync(el); autoSave(); renderProps(elId);
+}
+function invSiloDel(elId,i){
+  const el=getEl(elId); if(!el) return; saveProps(elId);
+  const ss=el.props.silos=invSilos(el), s=ss[i]; if(!s) return;
+  if(!confirm(`Remove silo "${s.name||'Silo '+(i+1)}" from ${el.name}?${ss.length>1?' The inventory capacity drops by its capacity.':' The inventory keeps its capacity.'}`)) return;
+  ss.splice(i,1); _invSilosSync(el); autoSave(); renderProps(elId);
+}
+
 // Get all product ids for a bulk silo (handles both new array and legacy single product_id)
 // Also strips any legacy '=category' suffix that may have been saved by old UI code
 function getSiloProducts(el){
@@ -5435,7 +5496,9 @@ function renderProps(id){
     }
     const v=el.props[f.k]??'';
     h+=`<div class="pf"><div class="pl">${f.l}</div>`;
-    if(f.t==='number') h+=`<input class="pi" type="number" id="pp-${f.k}" value="${v}" placeholder="0">`;
+    if(f.t==='number'&&f.k==='max_capacity'&&t.cat==='storage'&&invSilos(el).length)
+      h+=`<input class="pi" type="number" id="pp-${f.k}" value="${invSilosCap(el)}" readonly style="opacity:.65;cursor:not-allowed" title="The sum of the silos below — edit the silos to change it">`;
+    else if(f.t==='number') h+=`<input class="pi" type="number" id="pp-${f.k}" value="${v}" placeholder="0">`;
     else if(f.t==='select'){
       h+=`<select class="pi" id="pp-${f.k}"`;
       // Re-render props panel when berth_type changes so conditional fields update
@@ -5494,6 +5557,7 @@ function renderProps(id){
     h+=`</div>`;
   });
   h+=`</div>`;
+  if(t.cat==='storage') h+=_invSilosPanelHTML(el);
 
   // ── BULK SILO — multi-product panel ───────────────────
   if(el.type==='bulk_silo'){
@@ -5964,6 +6028,7 @@ function saveProps(id){
     const inp=document.getElementById(`pp-${f.k}`);
     if(inp) el.props[f.k]=f.t==='number'?parseFloat(inp.value)||0:inp.value;
   });
+  if(t.cat==='storage') _invSilosSync(el);   // named silos: capacity stays their sum
   // Save product cap edits — finish_mill (cap+pwr), kiln (cap+heat+rmr), packing (line fields)
   DB.element_product_capacities.filter(c=>c.element_id===id).forEach(pc=>{
     const cap=document.getElementById(`ppc-cap-${pc.id}`);
@@ -33633,7 +33698,8 @@ function rdCellInput(cell){
   const v=raw!==''&&isFinite(Number(raw))?Number(raw).toLocaleString('en-US',{maximumFractionDigits:2}):raw; // "12,500" (parsed back by _rdNum)
   return `<input type="text" inputmode="decimal" autocomplete="off" spellcheck="false" class="rd-product-input rd-in${v!==''?' filled':''}"`
     +` data-type="${cell.type}" data-elem="${cell.elemId}" data-prod="${cell.prodId}"`
-    +a('subtype',cell.subtype)+a('unit',cell.unit)+a('dest',cell.dest)+a('tpp',cell.tpp)+a('max',cell.max)+a('maxwhat',cell.maxWhat)+a('lbl',cell.lbl)
+    +a('subtype',cell.subtype)+a('unit',cell.unit)+a('dest',cell.dest)+a('tpp',cell.tpp)+a('max',cell.max)+a('maxwhat',cell.maxWhat)+a('lbl',cell.lbl)+a('silo',cell.silo)
+    +(cell.ph?` placeholder="${esc(cell.ph)}"`:'')
     +` value="${esc(String(v))}">`;
 }
 
@@ -33814,16 +33880,34 @@ function renderRealDataSections(){
   };
   // Inventory list. pallets=true → packed silos: values in pallets, limit = silo capacity (pallets).
   const invSection=(title,siloSet,keep,pallets)=>{
-    const rows=[];
-    siloSet.forEach(s=>m.siloProds(s).filter(p=>keep(p.id)).forEach(p=>{
-      const rec=(DB.real_inventory_daily||[]).find(r=>r.date===dateStr&&r.silo_id===s.id&&r.product_id===p.id);
-      const tpp=pallets?tppOf(p.id):0;
-      rows.push({labels:[s.name,p.name],cell:{elemId:s.id,prodId:p.id,type:'inventory',unit:pallets?'pallets':'',tpp:pallets?tpp:'',
-        value:pallets?_rdPalletsOf(rec,'eod_volume_t',tpp):(rec?.eod_volume_t??''),
-        max:parseFloat(s.props?.max_capacity)||0, maxWhat:'silo capacity', lbl:`${s.name} · ${p.name}`}});
-    }));
+    const rows=[]; let anySilos=false;
+    siloSet.forEach(s=>{ const prods=m.siloProds(s).filter(p=>keep(p.id)), ss=invSilos(s);
+      prods.forEach(p=>{
+        const rec=(DB.real_inventory_daily||[]).find(r=>r.date===dateStr&&r.silo_id===s.id&&r.product_id===p.id);
+        const tpp=pallets?tppOf(p.id):0;
+        if(!ss.length){
+          rows.push({labels:[s.name,p.name],cell:{elemId:s.id,prodId:p.id,type:'inventory',unit:pallets?'pallets':'',tpp:pallets?tpp:'',
+            value:pallets?_rdPalletsOf(rec,'eod_volume_t',tpp):(rec?.eod_volume_t??''),
+            max:parseFloat(s.props?.max_capacity)||0, maxWhat:'silo capacity', lbl:`${s.name} · ${p.name}`}});
+          return;
+        }
+        // Inventory with named silos: one field per silo; the inventory is their sum. Blank
+        // fields show (greyed) the day's inventory split over the silos by capacity.
+        anySilos=true;
+        const def=prods.length===1&&!(rec&&rec.silos)?inventorySilosAt(s.id,dateStr,p.id):[];
+        const shown=t=>{ const u=pallets&&tpp>0?t/tpp:t; return '≈ '+_fmtInt(Math.round(u)); };
+        ss.forEach((sl,i)=>{
+          const val=rec&&rec.silos?(pallets?(rec.silos_pallets?.[sl.id]??''):(rec.silos[sl.id]??'')):'';
+          rows.push({labels:[s.name,prods.length>1?`${sl.name||'Silo '+(i+1)} · ${p.name}`:(sl.name||'Silo '+(i+1))],
+            cell:{elemId:s.id,prodId:p.id,type:'inventory',silo:sl.id,unit:pallets?'pallets':'',tpp:pallets?tpp:'',value:val,
+              ph:def[i]?shown(def[i].t):'', max:parseFloat(sl.capacity)||0, maxWhat:'silo capacity',
+              lbl:`${s.name} · ${sl.name||'Silo '+(i+1)}${prods.length>1?' · '+p.name:''}`}});
+        });
+      });
+    });
     if(!rows.length) return '';
-    return rdListSection(title,`${dLbl(dateStr)} closing = ${dLbl(nextDate)} opening`,['Silo','Product'],rows,pallets?'pallets':'STn',
+    return rdListSection(title,`${dLbl(dateStr)} closing = ${dLbl(nextDate)} opening`+(anySilos?' · an inventory with silos takes every silo (0 for an empty one); greyed = its inventory split by silo capacity':''),
+      anySilos?['Inventory','Silo / Product']:['Inventory','Product'],rows,pallets?'pallets':'STn',
       pallets?tppNote(rows.map(r=>r.cell.prodId)):'');
   };
   // Shipping list for a product set. pallets=true → packed products.
@@ -33927,6 +34011,14 @@ function submitRealData(){
     alert(`${_bad.length} field${_bad.length===1?'':'s'} can't be saved (${_rdValidate(_bad[0]).bad}): ${_bad[0].dataset.lbl||''}`);
     return;
   }
+  // An inventory read silo by silo is its sum: half a reading would save a total that is too low.
+  const _part=_rdSiloPartial();
+  if(_part){
+    const sec=_part.closest('.rd-section-content'); if(sec&&sec.classList.contains('collapsed')) toggleRdSection(sec.previousElementSibling);
+    _part.focus();
+    alert(`${_part.dataset.lbl||'A silo'} is blank while other silos of the same inventory have a reading. Fill every silo of it (0 for an empty one), or leave them all blank.`);
+    return;
+  }
   // Count entries with non-blank values (all input types)
   let hasAnyNewValue=false;
   document.querySelectorAll('.rd-product-input').forEach(input=>{
@@ -34010,6 +34102,13 @@ function showPreSubmitConfirmation(facId, dateStr, hasNewValues, hasExistingValu
   };
 }
 
+// The first blank silo field of an inventory whose other silos have a reading (null when none).
+function _rdSiloPartial(){
+  const g={};
+  document.querySelectorAll('#rd-sections-container .rd-in[data-type="inventory"][data-silo]').forEach(i=>{ const k=i.dataset.elem+'|'+i.dataset.prod; (g[k]=g[k]||[]).push(i); });
+  for(const ins of Object.values(g)){ const f=ins.filter(i=>i.value.trim()!==''); if(f.length&&f.length<ins.length) return ins.find(i=>i.value.trim()===''); }
+  return null;
+}
 // "1,500" → 1500; '' stays NaN (callers skip blanks before parsing).
 function _rdNum(v){ return Number(String(v).replace(/,/g,'').trim()); }
 // A value typed in PALLETS: keep the pallet count and store tonnes (pallets × tonnes/pallet)
@@ -34085,7 +34184,28 @@ function processDataSubmission(facId, dateStr, clearFormAfter){
     }
   });
 
+  // Inventories read silo by silo: one record per inventory·product, the sum of its silos,
+  // with each silo's reading kept in rec.silos (tonnes) — and rec.silos_pallets when packed.
+  const siloGroups={};
+  inventoryInputs.forEach(input=>{ if(!input.dataset.silo) return; const k=input.dataset.elem+'|'+input.dataset.prod; (siloGroups[k]=siloGroups[k]||[]).push(input); });
+  Object.values(siloGroups).forEach(ins=>{
+    const filled=ins.filter(i=>i.value.trim()!=='');
+    if(!filled.length) return;
+    if(filled.length<ins.length) throw new Error(`Silo readings of ${ins[0].dataset.lbl||ins[0].dataset.elem} are incomplete`);
+    const i0=ins[0], pal=i0.dataset.unit==='pallets', tpp=parseFloat(i0.dataset.tpp)||0;
+    const silos={}, silosPal={}; let sum=0;
+    ins.forEach(i=>{ const v=_rdNum(i.value); if(isNaN(v)) throw new Error(`Invalid numeric value: ${i.value}`);
+      sum+=v; if(pal){ silosPal[i.dataset.silo]=v; silos[i.dataset.silo]=tpp>0?v*tpp:v; } else silos[i.dataset.silo]=v; });
+    const siloId=i0.dataset.elem, prodId=i0.dataset.prod;
+    const rec={date:dateStr,facility_id:facId,silo_id:siloId,product_id:prodId,eod_volume_t:sum,silos,source:'actual',created_at:now,updated_at:now};
+    if(pal){ _rdPallets(rec,'eod_volume_t',sum,i0); rec.silos_pallets=silosPal; }
+    DB.real_inventory_daily.push(rec);
+    inventoryCount++;
+    updates.push({type:'inventory',element:siloId,product:prodId,value:sum});
+  });
+
   inventoryInputs.forEach(input=>{
+    if(input.dataset.silo) return;   // summed above
     const val=input.value.trim();
     if(val!==''){
       const volume=_rdNum(val);
