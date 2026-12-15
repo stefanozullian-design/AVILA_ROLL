@@ -6389,13 +6389,20 @@ function scShipStats(){
 }
 const scKey=(so,st,dp)=>String(so)+'|'+st+'|'+dp;
 function scMovesOf(so,st,dp){ return (DB.pickup_moves||[]).filter(m=>String(m.sold_to)===String(so)&&m.from_element_id===dp&&(!m.ship_to_name||m.ship_to_name===st)); }
-function scState(){ return SP._sc||(SP._sc={shut:new Set(), drafts:{}, q:'', all:false, focus:null}); }
+// shut = folded groups (Internal / Other); open = unfolded ship-tos (they start folded); fam = product family filter
+function scState(){ return SP._sc||(SP._sc={shut:new Set(), open:new Set(), drafts:{}, q:'', fam:'', all:false, focus:null}); }
+// Product families of the demand points in the window (family + presentation, as the source list uses)
+function scFamilies(){
+  const known=new Set((RC.cat?.dps||[]).map(d=>d.element_id)), s=new Set();
+  scShipStats().forEach(x=>{ if(known.has(x.dp)) s.add(scFam(pmDpName(x.dp))); });
+  return [...s].filter(Boolean).sort();
+}
 
 function pmOpen(seed, editId){
   if(!RC.cat){ statMsg('Pick the Avila Roll scenario at the top first — source changes need its demand points','var(--amber)'); return; }
   const S=scState(), today=spLastReal();
   const addD=(ds,n)=>{ const d=new Date(ds+'T12:00:00'); d.setDate(d.getDate()+n); return _fltD(d); };
-  S.seedSo=null; S.focus=null;
+  S.seedSo=null; S.focus=null; S.open=new Set(); S._qPrev=null;
   if(editId){ const m=(DB.pickup_moves||[]).find(x=>x.id===editId);
     if(m){ let st=m.ship_to_name;
       if(!st){ const hit=[...scShipStats().values()].find(x=>x.so===String(m.sold_to)&&x.dp===m.from_element_id); st=hit?hit.st:'—'; }
@@ -6407,6 +6414,8 @@ function pmOpen(seed, editId){
     if(seed.from){ const st=seed.shipTo||[...scShipStats().values()].find(x=>x.so===S.seedSo&&x.dp===seed.from)?.st||'—';
       const k=scKey(seed.soldTo,st,seed.from); S.focus=k;
       if(seed.to&&!S.drafts[k]) S.drafts[k]={to:seed.to, start:addD(today,1), end:addD(today,42), pct:100, reason:seed.reason||''}; } }
+  // Everything starts folded; the ship-to being edited / opened from the table is unfolded (and not filtered away)
+  if(S.focus){ const p=S.focus.split('|'); S.open.add('s:'+p[0]+'|'+p[1]); S.fam=''; }
   pmRender();
 }
 function pmRender(){
@@ -6435,6 +6444,9 @@ function pmRender(){
         <tbody>${rows}</tbody></table>
       <div style="display:flex;gap:12px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
         <input type="text" class="sp-fi" style="width:240px" placeholder="Search ship-to, code, demand point…" value="${spEsc(S.q)}" oninput="scState().q=this.value;scBody()">
+        <select class="sp-fi" title="Product family" onchange="scState().fam=this.value;scBody()"><option value="">All product families</option>${scFamilies().map(f=>`<option value="${spEsc(f)}"${S.fam===f?' selected':''}>${spEsc(f)}</option>`).join('')}</select>
+        <button class="tb-btn sec" style="padding:2px 8px" onclick="scFoldAll(false)" title="Fold every ship-to">▸ Collapse all</button>
+        <button class="tb-btn sec" style="padding:2px 8px" onclick="scFoldAll(true)" title="Unfold every ship-to">▾ Expand all</button>
         <label style="color:var(--text-dim)"><input type="checkbox" ${S.all?'':'checked'} onchange="scState().all=!this.checked;scBody()"> only regular demand points (shipped on ≥ ${SC_REG_MIN} days in the last ${SC_REG_DAYS})</label>
         <span style="margin-left:auto;color:var(--text-dim)">10d avg = last ${SC_AVG_N} shipments not on a Saturday, averaged</span>
       </div>
@@ -6463,9 +6475,13 @@ function scBody(){
     const has=!!S.drafts[x.k]||scMovesOf(x.so,x.st,x.dp).length>0||x.k===S.focus;
     if(!S.all&&x.reg<SC_REG_MIN&&!has) return;
     if(q&&!(x.st+' '+x.so+' '+x.name+' '+pmDpName(x.dp)).toLowerCase().includes(q)) return;
+    if(S.fam&&scFam(pmDpName(x.dp))!==S.fam) return;
     const gm=groups[isInt?'INT':'OTHER'], sk=x.so+'|'+x.st;
     let s=gm.get(sk); if(!s){ s={sk, so:x.so, st:x.st, name:x.name, dps:[], tot:0}; gm.set(sk,s); }
     s.dps.push(x); s.tot+=x.avg; });
+  // A new search unfolds the ship-tos it finds (they can still be folded by hand)
+  if(S._qPrev!==q){ S._qPrev=q; if(q) ['INT','OTHER'].forEach(g=>groups[g].forEach(s=>S.open.add('s:'+s.sk))); }
+  S._shown=[...groups.INT.values(),...groups.OTHER.values()].map(s=>'s:'+s.sk);
   let nSet=0, tSet=0, bad=0, h='';
   const tdS='padding:4px 7px;border-bottom:1px solid var(--border);white-space:nowrap';
   const inp='background:var(--surface3);color:var(--text);border:1px solid var(--border2);border-radius:3px;padding:2px 4px;font-family:var(--mono);font-size:9px;color-scheme:dark';
@@ -6475,7 +6491,7 @@ function scBody(){
     h+=`<tr style="cursor:pointer" onclick="scFold('g:${gk}')"><td colspan="8" style="${tdS};background:rgba(var(--blue-rgb),.10);color:var(--blue);font-weight:700;font-size:10px">${gOpen?'▾':'▸'} ${glbl} <span style="color:var(--text-dim);font-weight:400">· ${list.length} ship-to${list.length===1?'':'s'} · ${fmt(list.reduce((a,s)=>a+s.tot,0))} t/d</span></td></tr>`;
     if(!gOpen) return;
     list.forEach(s=>{
-      const fk='s:'+s.sk, open=!S.shut.has(fk);
+      const fk='s:'+s.sk, open=S.open.has(fk);
       const nCh=s.dps.reduce((a,x)=>a+(S.drafts[x.k]?1:0)+scMovesOf(x.so,x.st,x.dp).length,0);
       h+=`<tr style="cursor:pointer" onclick="scFold('${spEsc(fk).replace(/'/g,"\\'")}')"><td style="${tdS};padding-left:20px;font-weight:700;color:var(--text-bright)">${open?'▾':'▸'} ${spEsc(s.st)} <span style="color:var(--text-dim);font-weight:400">${spEsc(s.so)}</span>${nCh?` <span style="color:var(--amber);font-weight:400">⇄ ${nCh}</span>`:''}</td><td style="${tdS};text-align:right;font-weight:700">${fmt(s.tot)}</td><td colspan="6" style="${tdS};color:var(--text-dim)">${s.dps.length} demand point${s.dps.length===1?'':'s'}</td></tr>`;
       if(!open) return;
@@ -6508,7 +6524,14 @@ function scBody(){
   if(sum) sum.innerHTML=nSet||bad?`<b style="color:var(--amber)">${nSet}</b> change${nSet===1?'':'s'} ready · ~${fmt(tSet)} t of forecast to move${bad?` · <span style="color:var(--amber)">${bad} still need${bad===1?'s':''} dates / %</span>`:''}`:'Pick a new source next to a demand point.';
   const sv=document.getElementById('sc-save'); if(sv) sv.disabled=!nSet||bad>0;
 }
-function scFold(k){ const S=scState(); S.shut.has(k)?S.shut.delete(k):S.shut.add(k); scBody(); }
+function scFold(k){ const S=scState(), set=k.startsWith('s:')?S.open:S.shut; set.has(k)?set.delete(k):set.add(k); scBody(); }
+// Collapse all = every ship-to folded (the Internal / Other headers stay open); Expand all = everything open
+function scFoldAll(open){
+  const S=scState();
+  if(open){ S.shut.clear(); (S._shown||[]).forEach(k=>S.open.add(k)); }
+  else S.open.clear();
+  scBody();
+}
 function scSet(k,f,v){
   const S=scState(), today=spLastReal();
   const addD=(ds,n)=>{ const d=new Date(ds+'T12:00:00'); d.setDate(d.getDate()+n); return _fltD(d); };
