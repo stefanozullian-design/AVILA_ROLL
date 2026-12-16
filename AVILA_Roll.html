@@ -39025,9 +39025,10 @@ function plTranslateLine(line){
   const missing=(t.missing||[]).slice(); if(!el&&name&&t.mapped) missing.push('demand point '+name+' is not in the topology');
   return {dp_name:name||'', element_id:el?el.id:null, mapped:!!(t.mapped&&el), missing, inactive:!!(el&&el.is_active===false), purchased:!!(el&&plIsPurchasedDp(el)), cls, action:t.action, source:t.parts&&t.parts.source, product:t.parts&&t.parts.product, pres:t.parts&&t.parts.presentation};
 }
-function plVersionStats(v){
+function plVersionStats(v){ return _plLinesStats(plVersionLines(v.id)); }
+function _plLinesStats(lines){
   const st={n:0, fy:0, fam:{}, ext:0, int:0, file:0, legacy:0};
-  plVersionLines(v.id).forEach(l=>{ st.n++; st.fy+=l.fy||0; st.fam[l.family||'cement']=(st.fam[l.family||'cement']||0)+(l.fy||0);
+  lines.forEach(l=>{ st.n++; st.fy+=l.fy||0; st.fam[l.family||'cement']=(st.fam[l.family||'cement']||0)+(l.fy||0);
     if(l.kind!=='LOAD') st.legacy++; else if(l.src==='EXT') st.ext+=l.fy||0; else if(l.src==='INT') st.int+=l.fy||0; else st.file+=l.fy||0; });
   return st;
 }
@@ -39483,6 +39484,43 @@ function plSplitInternal(rmx, hist, subs, s){
 //   the master file of an earlier version, or the template filled by hand.
 PL.load={files:[], unit:1, alias:{}, view:null, inp:{}};
 const PL_HIST_KEY='planHistory', PL_SUBS_KEY='planSubstitutions';
+// ── Budget folder: the budget is named first; its folder (Budget\_Budget <year>\<name>) holds the internal and external files
+// as uploaded and the master file. Build writes the master file as a review copy before anything is loaded; loading the
+// version saves the final master file over it.
+function _plSafeName(x){ return String(x||'').replace(/[\\/:*?"<>|]+/g,'-').replace(/\s+/g,' ').trim(); }
+function _plMasterName(y, label){ return `Budget ${y} master - ${_plSafeName(label)}.xlsx`; }
+async function _plYearDir(dir, y){ return /^_?budget\s*\d{4}$/i.test(dir.name)?dir:await dir.getDirectoryHandle('_Budget '+y, {create:true}); }
+async function _plWriteFile(dir, name, data){ const fh=await dir.getFileHandle(name, {create:true}); const w=await fh.createWritable(); await w.write(data); await w.close(); }
+async function plBudgetFolder(){
+  const L=PL.load, name=_plSafeName(document.getElementById('plb-name')?.value); if(!name){ statMsg('Give the budget a name first'); return; }
+  if(!window.showDirectoryPicker){ L.name=name; L.dir=null; L.dirPath=''; planRender(); statMsg('This browser cannot create folders: the files will download instead (use Chrome or Edge)'); return; }
+  const dir=await exportDir('budget', true); if(!dir){ statMsg('Pick the Budget folder (_New_Roll\\Budget): the budget folder is created inside it'); return; }
+  const y=plSettings().budget_year; const yd=await _plYearDir(dir, y);
+  let exists=false; try{ await yd.getDirectoryHandle(name); exists=true; }catch(e){}
+  if(exists&&!confirm(`A folder "${name}" already exists in ${yd.name}.\n\nUse it? Files with the same name are replaced.`)) return;
+  L.dir=await yd.getDirectoryHandle(name, {create:true}); L.name=name; L.dirPath=dir.name+(yd===dir?'':'/'+yd.name)+'/'+name; L.review=null;
+  planRender(); statMsg('Budget folder ready — '+L.dirPath);
+}
+function _plDraftLines(res){ return res.lines.map((l,k)=>({id:'draft_'+(k+1), version_id:'draft', kind:'LOAD', src:l.src, file:l.file, line_key:l.line_key, family:l.family, dp_name:l.dp_name, element_id:l.element_id, months:l.months, fy:l.fy, ...(l.ext||{})})); }
+function _plReviewSig(res){ return res.lines.length+'|'+Math.round(res.lines.reduce((a,l)=>a+l.fy,0))+'|'+res.unmatched.length+'|'+Math.round(res.unmatched.reduce((a,u)=>a+u.fy,0)); }
+// The master file of the built budget, before it is loaded: same sheets as a version's master file.
+async function plSaveReview(){
+  const L=PL.load; if(!L.files.length){ statMsg('Build the budget first'); return; }
+  await loadLib('xlsx'); const s=plSettings(), y=s.budget_year, res=_plLoadResolve(), label=L.name||('Budget '+y);
+  const v={id:'draft', label, year:y, status:'draft (for review, not loaded)', uploaded_at:new Date().toISOString(), uploaded_by:_plWho(),
+    source_files:L.files.map(f=>({name:f.name, sheet:f.sheet, rows:f.rows.length, fy_t:Math.round(f.rows.reduce((a,r)=>a+r.months.reduce((x,z)=>x+z,0),0)*(f.kind==='FILE'?(+L.unit||1):1))})),
+    left_out:res.left.map(x=>({label:x.label, why:x.why, fy:Math.round(x.fy*10)/10, file:x.file})),
+    gen_report:{unallocated:res.unmatched.map(u=>({label:u.dp, why:'not on a demand point of this scenario ('+u.why+')', t:Math.round(u.fy)}))}};
+  const fname=_plMasterName(y, label);
+  const data=XLSX.write(_plMasterWorkbook(null, {v, lines:_plDraftLines(res)}), {type:'array', bookType:'xlsx', compression:true});
+  L.review={name:fname, at:_localStamp(), data, sig:_plReviewSig(res), path:''};
+  if(L.dir){ try{ await _plWriteFile(L.dir, fname, data); L.review.path=L.dirPath+'/'+fname; }catch(e){ console.warn('review file', e); statMsg('Could not write to the budget folder ('+e.message+'): use Open a copy'); planRender(); return; } }
+  planRender(); statMsg(L.review.path?'Review file saved — '+L.review.path:'Review file ready: Open a copy');
+}
+// A browser page cannot open a file of the disk in Excel: this hands over a copy through the browser's downloads.
+function plOpenReview(){ const r=PL.load.review; if(!r) return;
+  const url=URL.createObjectURL(new Blob([r.data], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+  const a=document.createElement('a'); a.href=url; a.download=r.name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url), 10000); }
 function plLoadInput(kind, inp){ const f=(inp.files||[])[0]; inp.value=''; if(!f) return; f.arrayBuffer().then(buf=>{ PL.load.inp[kind]={name:f.name, buf}; planRender(); }); }
 function _plHandlesEnsure(){ if(PL._hTried) return; PL._hTried=true; Promise.all([dsLoadHandle(PL_HIST_KEY), dsLoadHandle(PL_SUBS_KEY)]).then(([h,s])=>{ PL._h={hist:h, subs:s}; planRender(); }).catch(()=>{ PL._h={}; }); }
 // The shipment history and the substitutions file are picked once and remembered (read again on every Build).
@@ -39492,12 +39530,13 @@ async function plPickRemembered(kind){
   await dsSaveHandle(kind==='subs'?PL_SUBS_KEY:PL_HIST_KEY, h); PL._h=PL._h||{}; PL._h[kind]=h; planRender(); statMsg((kind==='subs'?'Substitutions':'Shipment history')+' file set: '+h.name);
 }
 async function plBuildBudget(){
-  const I=PL.load.inp, H=PL._h||{}; if(!I.int&&!I.ext){ statMsg('Choose the internal and/or the external budget file first'); return; }
+  const I=PL.load.inp, H=PL._h||{}; if(!PL.load.name){ statMsg('Name the budget first (step 0)'); return; }
+  if(!I.int&&!I.ext){ statMsg('Choose the internal and/or the external budget file first'); return; }
   if(I.int&&!H.hist){ statMsg('Set the shipment history file first (Avila_Shipments_Detail.xlsx): the internal split reads it'); return; }
   // both permissions are asked together, inside the click
   const perms=await Promise.all([H.hist,H.subs].map(h=>h?h.queryPermission({mode:'read'}).then(p=>p==='granted'?p:h.requestPermission({mode:'read'})).catch(()=>'denied'):null));
   if(I.int&&perms[0]!=='granted'){ statMsg('Allow reading the shipment history file to split the internal budget'); return; }
-  PL.busy=true; planRender(); statMsg('Building the budget…');
+  PL.busy=true; planRender(); statMsg('Building the budget…'); let built='';
   try{
     await loadLib('xlsx'); const s=plSettings(); const staged=[]; const msg=[];
     if(I.ext){ const ext=_plExtParse(I.ext.buf, I.ext.name); const x=_plExtToRows(ext); staged.push({name:I.ext.name, sheet:ext.sheet, kind:'EXT', rows:x.rows, left:x.left, skipped:ext.skipped}); msg.push('external '+_plFmt(ext.fy)+' ST'); }
@@ -39514,9 +39553,11 @@ async function plBuildBudget(){
       msg.push('internal '+_plFmt(rmx.fy)+' ST');
     }
     PL.load.files=PL.load.files.filter(f=>f.kind==='FILE').concat(staged);   // a new Build replaces the previous one; extra tables stay
-    statMsg('Budget built: '+msg.join(' + ')+'. Check the rows below, then load it.');
+    built=msg.join(' + ');
   }catch(e){ statMsg('Build failed: '+e.message); console.warn(e); }
+  if(built&&PL.load.dir){ for(const k of ['int','ext']) if(I[k]){ try{ await _plWriteFile(PL.load.dir, I[k].name, I[k].buf); }catch(e){ console.warn('copy '+k, e); } } }
   PL.busy=false; planRender();
+  if(built){ await plSaveReview(); statMsg('Budget built: '+built+'. '+(PL.load.review&&PL.load.review.path?'Review file: '+PL.load.review.path:'Open the review file')+', check it, then load the version.'); }
 }
 const PL_FAM_OF_CODE={CEM:'cement', CEMENT:'cement', SLG:'slag', SLAG:'slag', ASH:'ash', FA:'ash', FLYASH:'ash', 'FLY ASH':'ash'};
 const PL_CODE_OF_FAM={cement:'CEM', slag:'SLG', ash:'ASH', other:'OTH'};
@@ -39608,7 +39649,7 @@ function plLoadExclude(i){ const u=PL.load.view&&PL.load.view.unmatched[i]; if(!
 function plLoadApply(){
   const res=_plLoadResolve(); if(!res.lines.length){ statMsg('Nothing to load'); return; }
   const s=plSettings(), g=id=>document.getElementById(id);
-  const label=(g('plq-label')?.value||'').trim()||('Budget '+s.budget_year+' · '+new Date().toISOString().slice(0,10));
+  const label=(g('plq-label')?.value||'').trim()||PL.load.name||('Budget '+s.budget_year+' · '+new Date().toISOString().slice(0,10));
   s.sat_pct=Math.max(0,Math.min(100,parseFloat(g('plq-sat')?.value)||0)); s.ships_sat=!!g('plq-ships-sat')?.checked;
   const makeActive=g('plq-active')?!!g('plq-active').checked:true;
   const unT=res.unmatched.reduce((a,u)=>a+u.fy,0);
@@ -39618,10 +39659,10 @@ function plLoadApply(){
   const fileT=f=>Math.round(f.rows.reduce((a,r)=>a+r.months.reduce((x,y)=>x+y,0),0)*(f.kind==='FILE'?(+PL.load.unit||1):1));
   const v={id, kind:'budget', source:'load', year:s.budget_year, label, status:(makeActive||!plActiveVersion())?'active':'draft', uploaded_at:now, uploaded_by:_plWho(),
     source_files:PL.load.files.map(f=>({slot:({EXT:'external', INT:'internal'})[f.kind]||'table', name:f.name, sheet:f.sheet, rows:f.rows.length, fy_t:fileT(f)})),
-    left_out:res.left.map(x=>({label:x.label, why:x.why, fy:Math.round(x.fy*10)/10, file:x.file})), note:'', generated_at:null, generated_hash:null, stale:false};
+    left_out:res.left.map(x=>({label:x.label, why:x.why, fy:Math.round(x.fy*10)/10, file:x.file})), ...(PL.load.dir?{dir:PL.load.name, dir_path:PL.load.dirPath}:{}), note:'', generated_at:null, generated_hash:null, stale:false};
   plVersions().push(v); if(!Array.isArray(DB.plan_lines)) DB.plan_lines=[];
-  res.lines.forEach((l,k)=>DB.plan_lines.push({id:`pl_${id}_${k+1}`, version_id:id, kind:'LOAD', src:l.src, file:l.file, line_key:l.line_key, family:l.family, dp_name:l.dp_name, element_id:l.element_id, months:l.months, fy:l.fy, ...(l.ext||{})}));
-  PL.load.files=[]; PL.load.alias={}; PL.load.view=null; PL.load.inp={};
+  _plDraftLines(res).forEach((l,k)=>DB.plan_lines.push({...l, id:`pl_${id}_${k+1}`, version_id:id}));
+  PL.load.files=[]; PL.load.alias={}; PL.load.view=null; PL.load.inp={}; PL.load.name=''; PL.load.dir=null; PL.load.dirPath=''; PL.load.review=null;
   const rep=plGenerate(id);
   autoSave(); planRender();
   statMsg(`Budget "${label}" loaded: ${res.lines.length} lines, ${_plFmt(rep?rep.spread_t:0)} ST${rep&&rep.unallocated_t?' · '+_plFmt(rep.unallocated_t)+' ST unallocated':''} — saving the master file…`);
@@ -39634,8 +39675,8 @@ async function plLoadTemplate(){
 // ── Master file of a version: EVERY demand point of the topology (budgeted or not) × month, in short tons. Same layout the Load card
 // reads, so it can be edited in Excel and loaded back as the next version. Plus the source lines, what was left out, and the version.
 const PL_FAM_ORDER={cement:0, slag:1, ash:2, other:3};
-function _plMasterWorkbook(vid){
-  const s=plSettings(), y=s.budget_year, v=vid?plVersions().find(x=>x.id===vid):null, L=v?plVersionLines(vid):[];
+function _plMasterWorkbook(vid, draft){
+  const s=plSettings(), y=s.budget_year, v=draft?draft.v:(vid?plVersions().find(x=>x.id===vid):null), L=draft?draft.lines:(v?plVersionLines(vid):[]);
   const facName=el=>{ const f=(DB.facilities||[]).find(x=>x.id===(el.assigned_facility_id||el.facility_id)); return f?f.name:''; };
   const byEl=new Map(), loose=new Map(); const r2=x=>Math.round(x*100)/100;
   L.forEach(l=>{ const el=l.kind==='LOAD'?xlmapFindDp(l.dp_name):null; const m=el?byEl:loose, k=el?el.id:(l.dp_name||_plLineLabel(l));
@@ -39663,7 +39704,7 @@ function _plMasterWorkbook(vid){
     'Sold-to':l.sold_to||'', 'Sold-to name':l.sold_to_name||'', 'Ship-to':l.ship_to||'', 'Ship-to name':l.ship_to_name||'', Plant:l.plant||'', Material:l.material||'', 'Material description':l.material_desc||'', Incoterms:l.incoterm||'', ...mo(l)})));
   const un=((v.gen_report||{}).unallocated||[]);
   sheet('Left out', [...(v.left_out||[]).map(x=>({What:x.label, Why:x.why, File:x.file||'', 'Total (ST)':x.fy})), ...un.map(u=>({What:u.label, Why:'unallocated: '+u.why, File:'', 'Total (ST)':u.t}))]);
-  const st=plVersionStats(v); const r=v.gen_report||{};
+  const st=draft?_plLinesStats(L):plVersionStats(v); const r=v.gen_report||{};
   sheet('Version', [{Item:'Version', Value:v.label},{Item:'Budget year', Value:v.year},{Item:'Status', Value:v.status},{Item:'Loaded', Value:String(v.uploaded_at).slice(0,16).replace('T',' ')+' · '+(v.uploaded_by||'')},
     ...(v.source_files||[]).map(f=>({Item:'File', Value:`${f.name} (sheet ${f.sheet}, ${f.rows} rows, ${_plFmt(f.fy_t)} ST)`})),
     {Item:'Total loaded (ST)', Value:Math.round(st.fy)}, ...Object.keys(st.fam).map(f=>({Item:'  '+f+' (ST)', Value:Math.round(st.fam[f])})),
@@ -39677,12 +39718,12 @@ async function plSaveMaster(vid){
   const v=plVersions().find(x=>x.id===vid); if(!v){ statMsg('No version'); return null; }
   const dir=await exportDir('budget', true);            // first: the folder prompt needs the click's user activation
   await loadLib('xlsx'); const y=v.year||plSettings().budget_year;
-  const wb=_plMasterWorkbook(vid); const fname=`Budget ${y} master - ${String(v.label).replace(/[\\/:*?"<>|]+/g,'-').trim()}.xlsx`;
+  const wb=_plMasterWorkbook(vid); const fname=_plMasterName(y, v.dir||v.label);
   if(!dir){ XLSX.writeFile(wb, fname, {compression:true}); statMsg('Master file downloaded — '+fname+' (set the Budget folder in the Versions card to save it there)'); return {downloaded:fname}; }
-  const sub=/^_?budget\s*\d{4}$/i.test(dir.name)?dir:await dir.getDirectoryHandle('_Budget '+y, {create:true});
+  const yd=await _plYearDir(dir, y); const sub=v.dir?await yd.getDirectoryHandle(v.dir, {create:true}):yd;
   const fh=await sub.getFileHandle(fname, {create:true}); const w=await fh.createWritable();
   await w.write(XLSX.write(wb,{type:'array', bookType:'xlsx', compression:true})); await w.close();
-  v.master_file={name:fname, folder:dir.name+(sub===dir?'':'/'+sub.name), at:new Date().toISOString()}; autoSave(); planRender();
+  v.master_file={name:fname, folder:dir.name+(yd===dir?'':'/'+yd.name)+(sub===yd?'':'/'+sub.name), at:new Date().toISOString()}; autoSave(); planRender();
   statMsg(`Master file saved — ${v.master_file.folder}/${fname}`); return v.master_file;
 }
 function _plLoadCardHTML(s){
@@ -39705,13 +39746,15 @@ function _plLoadCardHTML(s){
   const rem=(kind, label, hint)=>`<b>${label}</b><span>${H[kind]?`📄 <b>${_plEsc(H[kind].name)}</b> <span class="pl-muted">(remembered)</span>`:`<span class="pl-muted">${hint}</span>`} <button class="pl-btn" onclick="plPickRemembered('${kind}')">${H[kind]?'Change…':'Set…'}</button></span>`;
   return _plCard('pl-load','Load budget demand','internal + external budget → one version', L.files.length||null,
     `<div class="pl-kv">
+       <b>0 · Budget name</b><span><input class="fi" id="plb-name" value="${_plEsc(L.name||'')}" placeholder="e.g. Budget ${y} v1" style="width:220px;display:inline-block"> <button class="pl-btn" onclick="plBudgetFolder()">${L.name?'Rename / change folder':'Create the budget folder'}</button>
+         ${L.dir?`📁 <b>${_plEsc(L.dirPath)}</b>`:L.name?`<b>${_plEsc(L.name)}</b> <span class="pl-muted">(no folder: the files download)</span>`:`<span class="pl-muted">a folder in Budget\_Budget ${y} with this name keeps the internal and external files and the master file</span>`}</span>
        ${pick('int','1 · Internal budget','the RMX workbook (US RMX Cement_Slag_FA Demand Budget …xlsx: sheets Cem_Use / Slag_Use / FA_Use, thousand ST)')}
        ${pick('ext','2 · External budget','the volume budget workbook with the "External (FL)" sheet (2027 Volume Budget …xlsx, ST)')}
        ${rem('hist','Shipment history','Avila_Shipments_Detail.xlsx in _New_Roll\\RealValues: the internal split reads each plant\'s last months of shipments')}
        ${rem('subs','Substitutions (optional)','Avila_Mix_Substitutions.xlsx in _New_Roll\\PowerBI: points that replaced others in the history')}
      </div>
      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
-       <button class="pl-btn pri" onclick="plBuildBudget()" ${(I.int||I.ext)&&!PL.busy?'':'disabled'}>${PL.busy?'Building…':'Build the budget'}</button>
+       <button class="pl-btn pri" onclick="plBuildBudget()" ${L.name&&(I.int||I.ext)&&!PL.busy?'':'disabled'} title="${L.name?'':'name the budget first'}">${PL.busy?'Building…':'Build the budget'}</button>
        <span class="pl-muted">internal: each plant's cement / slag / fly ash goes to the points that supplied it (its most common mix over the last ${s.mix_months} complete months) · external: each customer row goes to its point through Demand Mapping (ADJ rows left out) · cement never goes on a purchased point</span>
      </div>
      <details style="margin-top:6px"><summary class="pl-muted" style="cursor:pointer">Add a ready demand point table (the master file of an earlier version, or the template filled by hand)</summary>
@@ -39723,12 +39766,14 @@ function _plLoadCardHTML(s){
      ${L.files.length?`<table class="pl-tbl" style="margin-top:8px"><tr><th>Built from</th><th>Rows</th><th>Total</th><th></th></tr>${files}</table>
      <div class="pl-kv" style="margin-top:8px"><b>Budget ${y}</b><span><b>${_plFmt(res.lines.reduce((a,l)=>a+l.fy,0))}</b> ST on ${new Set(res.lines.map(l=>l.element_id||l.dp_name)).size} demand points · ${Object.keys(fam).map(f=>f+' '+_plFmt(fam[f])).join(' · ')}</span>
        <b>By month</b><span>${mon.map((x,m)=>PL_MONTHS[m]+' '+_plFmt(x/1000,1)+'k').join(' · ')}</span>
+       <b>Review file</b><span>${L.review?`📄 <b>${_plEsc(L.review.path||L.review.name)}</b> <span class="pl-muted">${_plEsc(L.review.at)}</span>${L.review.sig!==_plReviewSig(res)?' <span class="pl-flag bad">out of date: changed since</span>':''} <button class="pl-btn" onclick="plOpenReview()">Open a copy</button> <button class="pl-btn" onclick="plSaveReview()">Refresh</button>
+         <br><span class="pl-muted">The master file before loading: "Source lines" shows each RMX plant × family → demand point with its share; "DP monthly" the totals per point; "Left out" what is not placed.</span>`:`<button class="pl-btn" onclick="plSaveReview()">Save the review file</button>`}</span>
        ${info?`<b>Internal split</b><span>${Object.keys(info.perFam).map(f=>`${f} ${info.perFam[f].plants} plants · ${_plFmt(info.perFam[f].fy)} ST`).join(' · ')} · mix of ${info.mixes} sold-to × family groups, ${info.window} · ${_plEsc(info.hist)}${info.subs?' · '+info.subs+' substitutions':''}${info.notAlloc?` · <span class="pl-flag bad">${info.notAlloc} plants with no history (${_plFmt(info.notAllocT)} ST): place them below</span>`:''} ${watch}${info.warnings&&info.warnings.length?'<br>⚠ '+info.warnings.map(_plEsc).join('<br>⚠ '):''}</span>`:''}
        <b>Forecast now</b><span>${curF?_plFmt(curF)+' ST in '+y+' for the matched points (replaced by the budget)':'<span class="pl-muted">no forecast for these points in '+y+'</span>'}</span>
        ${left.length?`<b>Left out</b><span>${left.length} rows · ${_plFmt(leftT)} ST <details style="display:inline-block"><summary class="pl-muted" style="cursor:pointer">show</summary><table class="pl-tbl">${left.slice(0,80).map(x=>`<tr><td>${_plEsc(x.label)}</td><td class="pl-muted">${_plEsc(x.why)}</td><td class="n">${_plFmt(x.fy)}</td></tr>`).join('')}</table></details></span>`:''}</div>
      ${res.unmatched.length?`<div style="margin-top:8px"><span class="pl-flag bad">${res.unmatched.length} not placed on a demand point of this scenario · ${_plFmt(res.unmatched.reduce((a,u)=>a+u.fy,0))} ST</span><div style="max-height:260px;overflow:auto;border:1px solid var(--border);margin-top:4px"><table class="pl-tbl"><tr><th>Name / row</th><th>ST</th><th>Use…</th></tr>${unm}</table></div></div>`:'<div style="margin-top:8px"><span class="pl-flag ok">every row is on a demand point of this scenario</span></div>'}
      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px">
-       <input class="fi" id="plq-label" placeholder="version label" value="Budget ${y} · ${new Date().toISOString().slice(0,10)}" style="width:230px">
+       <input class="fi" id="plq-label" placeholder="version label" value="${_plEsc(L.name||('Budget '+y+' · '+new Date().toISOString().slice(0,10)))}" style="width:230px">
        <label class="pl-muted">Saturday % <input class="fi" type="number" id="plq-sat" value="${s.sat_pct}" min="0" max="100" style="width:64px;display:inline-block"></label>
        <label class="pl-muted"><input type="checkbox" id="plq-ships-sat" ${s.ships_sat?'checked':''}> ships on Saturdays</label>
        <label class="pl-muted"><input type="checkbox" id="plq-active" checked> make it the active version</label>
