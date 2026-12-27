@@ -31119,17 +31119,17 @@ function rcCars(){
     else if(unloaded) state='received';
     else if(c.delivery_type==='R') state='returned';
     else if(a.dismissed) state='history';
+    else if(c.sap_status==='RECEIVED') state=(cut&&c.ship_date&&c.ship_date<cut)?'history':'received';   // SAP received it: not on the rail
     else if(cut&&c.ship_date&&c.ship_date<cut&&!a.keep) state=c.sap_status!=='IN TRANSIT'?'history':(c.ship_date>=_rcAddDays(cut,-RC_CUTOVER_LOOKBACK)?'transit':'review');
     else state='transit';
     const colour=state==='received'?'black':state==='transit'?(eta&&today>=eta?'green':'yellow'):'';
     const flags=[];
     if(unloaded&&c.sap_status==='IN TRANSIT'&&writtenAt&&(a.at||'')<writtenAt) flags.push('verify_sap');
     if(unloaded&&c.delivery_type==='R') flags.push('returned');
-    if(state==='transit'&&c.sap_status==='RECEIVED') flags.push('assign');
     if(state==='transit'&&eta&&today>_rcAddDays(eta,RC_OVERDUE_DAYS)) flags.push('overdue');
     if(c.mode==='rail'&&!c.product_id) flags.push('no_product');
     if(c.mode==='rail'&&c.qty_t==null) flags.push('no_tonnes');
-    return {...c, dep, transit, eta, eta_calc:etaCalc, eta_edited:!!a.eta, unloads, unloaded, unload_date:unloadDate,
+    return {...c, dep, transit, eta, eta_calc:etaCalc, eta_edited:!!a.eta, unloads, unloaded, unload_date:unloadDate, recv_date:unloadDate||(state==='received'?(c.gr_date||c.delivery_date||''):''),
       unload_t:unloaded?unloads.reduce((s,u)=>s+(+u.t||0),0):null, by:a.by||'', at:a.at||'', state, colour, flags, lane_dp:lane?.dp?.id||null};
   });
   _rcCache={sig,list};
@@ -31139,11 +31139,11 @@ function _rcActSig(){ let n=0, s=''; (DB.railcar_actions||[]).forEach(a=>{ n++; 
 const RC_FLAG_TXT={verify_sap:'Unloaded here, still In Transit in SAP — verify the receipt was entered in SAP',
   assign:'SAP says Received, no silo assigned here yet', overdue:`More than ${RC_OVERDUE_DAYS} days past its expected arrival`,
   returned:'SAP shows a return for a car that was unloaded here', no_product:'Material on no product', no_tonnes:'Not in tonnes'};
-// Cars shown as pills at a terminal: In Transit + unloaded in the last RC_BLACK_DAYS days.
-function rcCarsAt(facId, pid){
-  const lim=_rcAddDays(_rcToday(),-RC_BLACK_DAYS);
+// Cars shown as pills at a terminal: the ones In Transit; with withRecv also the received ones
+// (unloaded here, or received in SAP).
+function rcCarsAt(facId, pid, withRecv){
   return rcCars().filter(c=>c.dest_facility_id===facId&&(!pid||c.product_id===pid)
-    &&(c.state==='transit'||(c.state==='received'&&(c.unload_date||'')>=lim)));
+    &&(c.state==='transit'||(withRecv&&c.state==='received')));
 }
 function rcReviewAt(facId){ return rcCars().filter(c=>c.dest_facility_id===facId&&c.state==='review'); }
 function rcTransitCount(facId, pid){ return rcCars().filter(c=>c.dest_facility_id===facId&&(!pid||c.product_id===pid)&&c.state==='transit').length; }
@@ -31332,23 +31332,23 @@ function _rcDlgRender(){
   const ctx=window._rcDlg; if(!ctx) return;
   const fac=(DB.facilities||[]).find(f=>f.id===ctx.facId);
   const pn=id=>(DB.products||[]).find(p=>p.id===id)?.name||id||'—';
-  const cars=rcCarsAt(ctx.facId, ctx.pid), review=rcReviewAt(ctx.facId).filter(c=>!ctx.pid||c.product_id===ctx.pid);
+  const cars=rcCarsAt(ctx.facId, ctx.pid, !!ctx.recv), nRecv=rcCarsAt(ctx.facId, ctx.pid, true).length-rcCarsAt(ctx.facId, ctx.pid).length, review=rcReviewAt(ctx.facId).filter(c=>!ctx.pid||c.product_id===ctx.pid);
   const can=rcCanUnload(ctx.facId), m=DB.railcars_meta||{};
   [...ctx.sel].forEach(id=>{ if(!cars.some(c=>c.id===id)) ctx.sel.delete(id); });
   // one line per departure × origin × product × expected arrival
   const groups=new Map();
-  cars.forEach(c=>{ const k=[c.state==='received'?'~':'',c.eta||'',c.dep||'',c.origin_name,c.product_id].join('|');
+  cars.forEach(c=>{ const k=(c.state==='received'?['~',c.recv_date||'',c.unloaded?'u':'s']:['',c.eta||'',c.dep||'']).concat([c.origin_name,c.product_id]).join('|');
     if(!groups.has(k)) groups.set(k,{c,list:[]}); groups.get(k).list.push(c); });
   const th=s=>`<th style="text-align:left;padding:4px 8px;font-size:8px;letter-spacing:.5px;text-transform:uppercase;color:var(--text-dim);border-bottom:1px solid var(--border2);white-space:nowrap">${s}</th>`;
   const td=(s,x)=>`<td style="padding:5px 8px;border-bottom:1px solid var(--border);vertical-align:top;${x||''}">${s}</td>`;
   const pill=c=>{ const fl=c.flags.filter(f=>RC_FLAG_TXT[f]);
     const tip=[`${c.car||'(no car number)'} · delivery ${c.delivery_no}`, `${c.qty_t!=null?c.qty_t+' t':'no tonnes'} · SAP: ${c.sap_status||'—'}${c.gr_date?' · received in SAP '+c.gr_date:''}`,
-      c.state==='received'?`Unloaded ${c.unload_date} · ${c.unload_t} t${c.by?' · by '+c.by:''}`:`Expected ${c.eta||'—'}${c.eta_edited?' (edited)':''}`].concat(fl.map(f=>'⚠ '+RC_FLAG_TXT[f])).join('\n');
+      c.state==='received'?(c.unloaded?`Unloaded ${c.unload_date} · ${c.unload_t} t${c.by?' · by '+c.by:''}`:`Received in SAP ${c.recv_date||'—'}`):`Expected ${c.eta||'—'}${c.eta_edited?' (edited)':''}`].concat(fl.map(f=>'⚠ '+RC_FLAG_TXT[f])).join('\n');
     return `<span title="${esc(tip)}" style="${_rcPillSty(c,ctx.sel.has(c.id))}" onclick="_rcDlgPick('${esc(c.id)}',event)">${fl.length?'⚠ ':''}${esc(c.car||c.delivery_no)}</span>`; };
-  const rows=[...groups.values()].sort((a,b)=>(a.c.state==='received')-(b.c.state==='received')||String(a.c.eta).localeCompare(String(b.c.eta))||String(a.c.dep).localeCompare(String(b.c.dep)))
+  const rows=[...groups.values()].sort((a,b)=>(a.c.state==='received')-(b.c.state==='received')||(a.c.state==='received'?String(b.c.recv_date).localeCompare(String(a.c.recv_date)):0)||String(a.c.eta).localeCompare(String(b.c.eta))||String(a.c.dep).localeCompare(String(b.c.dep)))
     .map(g=>`<tr>${td(_rcFmt(g.c.dep),'white-space:nowrap')}${td(esc(g.c.origin_name||g.c.send_plant))}${td(esc(fac?.name||g.c.dest_name))}${td(esc(pn(g.c.product_id)))}`
-      +`${td(g.c.state==='received'?'<span style="color:var(--text-dim)">unloaded '+_rcFmt(g.c.unload_date)+'</span>':_rcFmt(g.c.eta),'white-space:nowrap')}${td(String(g.list.length),'text-align:center')}${td(g.list.map(pill).join(''))}</tr>`).join('');
-  const legend=[['yellow','In transit, before its expected switch day'],['green','Available to unload'],['black','Unloaded']]
+      +`${td(g.c.state==='received'?'<span style="color:var(--text-dim)">'+(g.c.unloaded?'unloaded ':'received ')+_rcFmt(g.c.recv_date)+'</span>':_rcFmt(g.c.eta),'white-space:nowrap')}${td(String(g.list.length),'text-align:center')}${td(g.list.map(pill).join(''))}</tr>`).join('');
+  const legend=[['yellow','In transit, before its expected switch day'],['green','In transit, available to unload']].concat(ctx.recv?[['black','Received / unloaded']]:[])
     .map(([k,t])=>`<span><span style="${_rcPillSty({colour:k})}cursor:default;padding:1px 7px">&nbsp;</span>${t}</span>`).join('');
   let h=`<div style="font-family:var(--mono);font-size:9px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:8px">
@@ -31356,7 +31356,8 @@ function _rcDlgRender(){
         <div style="color:var(--text-dim);margin-top:2px">${ctx.pid?esc(pn(ctx.pid))+' · ':''}${cars.filter(c=>c.state==='transit').length} car(s) in transit · SAP file of ${esc(m.file_written||'—')}</div></div>
       <button onclick="closeCampaignPopup()" title="Close (Esc)" style="background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:16px;line-height:1">✕</button>
     </div>
-    <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;color:var(--text-dim);margin-bottom:8px">${legend}<span style="opacity:.7">Colours are a guide — any car in transit can be unloaded.</span></div>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;color:var(--text-dim);margin-bottom:8px">${legend}<span style="opacity:.7">Colours are a guide — any car in transit can be unloaded.</span>
+      <label style="margin-left:auto;cursor:pointer;white-space:nowrap" title="Also list the cars already received: unloaded here, or received in SAP"><input type="checkbox" ${ctx.recv?'checked':''} onchange="window._rcDlg.recv=this.checked;_rcDlgRender()" style="vertical-align:-2px"> Show received (${nRecv})</label></div>
     <div style="display:flex;gap:16px;align-items:flex-start"><div style="flex:1;min-width:0">
     <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Departure')}${th('Origin')}${th('Destination')}${th('Product')}${th('Est. arrival')}${th('Cars')}${th('Railcars')}</tr></thead>
       <tbody>${rows||`<tr><td colspan="7" style="padding:14px;color:var(--text-dim)">${(DB.railcars||[]).length?'No cars in transit to this terminal.':'No transfers detail file read yet — bind Avila_Transfers_Detail.xlsx under Data Sources › Real Transfers.'}</td></tr>`}</tbody></table>`;
@@ -31375,7 +31376,7 @@ function _rcDlgRender(){
 }
 function _rcDlgPick(id, ev){
   const ctx=window._rcDlg; if(!ctx) return;
-  const cars=rcCarsAt(ctx.facId,ctx.pid), c=cars.find(x=>x.id===id); if(!c) return;
+  const cars=rcCarsAt(ctx.facId,ctx.pid,true), c=cars.find(x=>x.id===id); if(!c) return;
   if(ctx.sel.has(id)) ctx.sel.delete(id);
   else {
     // cars in transit of one product add up (unload several at once); anything else is looked at alone
@@ -31387,7 +31388,7 @@ function _rcDlgPick(id, ev){
 }
 function _rcPanelRender(){
   const ctx=window._rcDlg, box=document.getElementById('rc-dlg-panel'); if(!ctx||!box) return;
-  const cars=rcCarsAt(ctx.facId,ctx.pid).filter(c=>ctx.sel.has(c.id));
+  const cars=rcCarsAt(ctx.facId,ctx.pid,true).filter(c=>ctx.sel.has(c.id));
   if(!cars.length){ box.innerHTML=`<div style="color:var(--text-dim)">Click a railcar to unload it or see its details. Click more cars of the same product to unload them together.</div>`; return; }
   const can=rcCanUnload(ctx.facId), c0=cars[0];
   const pn=(DB.products||[]).find(p=>p.id===c0.product_id)?.name||c0.product_id||'—';
@@ -31395,7 +31396,9 @@ function _rcPanelRender(){
   const info=c=>`<div style="margin-bottom:5px;line-height:1.5"><b>${esc(c.car||'(no car number)')}</b>${c.qty_t!=null?' · '+c.qty_t+' t':''}<br><span style="color:var(--text-dim)">delivery ${esc(c.delivery_no)}${c.sales_order?' · order '+esc(c.sales_order):''} · shipped ${esc(c.ship_date||'—')} · SAP ${esc(c.sap_status||'—')}${c.gr_date?' ('+esc(c.gr_date)+')':''}</span>
     ${c.flags.filter(f=>RC_FLAG_TXT[f]).map(f=>`<div style="color:var(--amber)">⚠ ${esc(RC_FLAG_TXT[f])}</div>`).join('')}</div>`;
   let h=`<div>${cars.length>1?`<div style="font-weight:700;margin-bottom:5px">${cars.length} cars selected</div>`:''}<div style="max-height:150px;overflow:auto">${cars.map(info).join('')}</div>`;
-  if(c0.state==='received'){
+  if(c0.state==='received'&&!c0.unloaded){
+    h+=`<div style="margin:6px 0">Received in SAP${c0.recv_date?' on '+esc(c0.recv_date):''}${c0.gr_doc?' · document '+esc(c0.gr_doc):''}.<br><span style="color:var(--text-dim)">No silo was recorded for this car in the Roll.</span></div>`;
+  } else if(c0.state==='received'){
     const sn=u=>{ const el=getEl(u.inv), s=invSilos(el).find(x=>x.id===u.silo); return (el?.name||u.inv)+(s?' · '+(s.name||'Silo'):''); };
     h+=`<div style="margin:6px 0">Unloaded ${esc(c0.unload_date)}: ${c0.unloads.map(u=>`${u.t} t → ${esc(sn(u))}`).join(' + ')}${c0.by?' · by '+esc(c0.by)+' '+esc(c0.at):''}</div>
       ${can?`<button onclick="_rcDlgUndo('${esc(c0.id)}')" style="${btn}background:transparent;border:1px solid rgba(var(--red-rgb),.5);color:var(--red)">Undo unload</button>`:''}`;
@@ -31426,7 +31429,7 @@ function _rcPanelRender(){
 }
 function _rcDlgUnload(){
   const ctx=window._rcDlg; if(!ctx) return;
-  const cars=rcCarsAt(ctx.facId,ctx.pid).filter(c=>ctx.sel.has(c.id)&&c.state==='transit'); if(!cars.length) return;
+  const cars=rcCarsAt(ctx.facId,ctx.pid,true).filter(c=>ctx.sel.has(c.id)&&c.state==='transit'); if(!cars.length) return;
   const v1=document.getElementById('rc-s1')?.value||''; if(!v1){ statMsg('Pick the silo the product goes into'); return; }
   const date=document.getElementById('rc-date')?.value||_rcToday();
   if(date>_rcToday()){ statMsg('The unload date cannot be in the future'); return; }
@@ -31449,7 +31452,7 @@ function _rcDlgUnload(){
 }
 function _rcDlgDismiss(){
   const ctx=window._rcDlg; if(!ctx||!rcCanUnload(ctx.facId)) return;
-  const cars=rcCarsAt(ctx.facId,ctx.pid).filter(c=>ctx.sel.has(c.id)&&c.state==='transit'); if(!cars.length) return;
+  const cars=rcCarsAt(ctx.facId,ctx.pid,true).filter(c=>ctx.sel.has(c.id)&&c.state==='transit'); if(!cars.length) return;
   if(!confirm(`Move ${cars.length===1?'car '+(cars[0].car||cars[0].delivery_no):cars.length+' cars'} to history without unloading?\nUse this only for cars that are no longer on the rail.`)) return;
   cars.forEach(c=>{ const a=rcAction(c.id,true); a.dismissed=true; delete a.keep; a.review_by=_rcWho(); a.review_at=_rcStamp(); });
   ctx.sel.clear(); _rcChanged(`${cars.length} car${cars.length===1?'':'s'} moved to history — running simulation…`, true); _rcDlgRender();
