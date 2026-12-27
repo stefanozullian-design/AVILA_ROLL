@@ -34585,7 +34585,8 @@ function _rdRefreshFooter(){
   const ins=[...document.querySelectorAll('#rd-sections-container .rd-in')];
   const k=ins.filter(i=>i.value.trim()!=='').length, nb=ins.filter(i=>i.classList.contains('bad')).length;
   const el=document.getElementById('rd-foot-info');
-  if(el) el.innerHTML=nb?`<span style="color:var(--red)">${nb} field${nb===1?'':'s'} to fix</span>`:`${k} field${k===1?'':'s'} entered`;
+  const rc=_rdRcPending();
+  if(el) el.innerHTML=nb?`<span style="color:var(--red)">${nb} field${nb===1?'':'s'} to fix</span>`:`${k} field${k===1?'':'s'} entered`+(rc?` · ${rc} car${rc===1?'':'s'} to unload`:'');
 }
 function _rdOnInput(e){
   const i=e.target; if(!i.classList||!i.classList.contains('rd-in')) return;
@@ -34649,6 +34650,112 @@ function _rdFacilityModel(facId){
   const purchased=(DB.facilities.find(x=>x.id===facId)||{}).type==='purchased';
   return {facEls, purchased, P, isClk, kilns, finishMills, packingPlants, bulkSilos, packedSilos, railDps, railProds,
     shipProds, berths, siloProds, elProdIds, colProds, noCaps};
+}
+
+// ── Daily Data: railcars received ───────────────────────────────────────────
+// Where the transfers detail file knows a terminal's cars, the rail "Received" field is the
+// car list itself: tap the cars that were emptied, tap the silo they went into. Nothing is
+// written until the form's Save, which records the same unload as the In Transit dialog
+// (rcUnload) on the form's date. Cars already unloaded that day sit in their silo as black
+// pills (tap = undo). State: window._rdRc {key: fac|date, assign:{carId:'inv|silo'}, sel:Set}.
+function _rdRcState(facId, dateStr){
+  const k=facId+'|'+dateStr;
+  if(!window._rdRc||window._rdRc.key!==k) window._rdRc={key:k,assign:{},sel:new Set()};
+  return window._rdRc;
+}
+function _rdRcPending(){ return Object.keys(window._rdRc?.assign||{}).length; }
+function _rdRcSectionHTML(facId, dateStr, pid, pName){
+  const open=rcCarsAt(facId,pid).some(c=>c.colour==='green');
+  return `<div class="rd-section-header${open?'':' collapsed'}" onclick="toggleRdSection(this)">
+    <span class="rd-st">Received by rail · ${esc(pName)}</span>
+    <span class="rd-cnt" data-n="0"></span>
+    <span class="rd-arrow" aria-hidden="true">»</span></div>
+  <div class="rd-section-content${open?'':' collapsed'}"><div class="rd-rc" data-fac="${esc(facId)}" data-pid="${esc(pid)}" data-date="${esc(dateStr)}" style="padding:4px 10px 10px;font-family:var(--mono);font-size:10px"></div></div>`;
+}
+function _rdRcDraw(box){
+  const facId=box.dataset.fac, pid=box.dataset.pid, dateStr=box.dataset.date, st=_rdRcState(facId,dateStr), can=rcCanUnload(facId);
+  const all=rcCarsAt(facId,pid,true), transit=all.filter(c=>c.state==='transit');
+  Object.keys(st.assign).forEach(id=>{ const c=rcCars().find(x=>x.id===id); if(!c||c.state!=='transit') delete st.assign[id]; });
+  [...st.sel].forEach(id=>{ if(!transit.some(c=>c.id===id)||st.assign[id]) st.sel.delete(id); });
+  const pool=transit.filter(c=>!st.assign[c.id]);
+  const saved=all.filter(c=>c.unloaded&&c.unloads.some(u=>u.date===dateStr));
+  const opts=_railUnloadSiloOptions(facId,pid);
+  const pill=(c,kind)=>{ const noT=c.qty_t==null;
+    const sty=kind==='saved'?_rcPillSty({colour:'black'}):_rcPillSty(c,kind==='pool'&&st.sel.has(c.id))+(kind==='pending'?'border-style:dashed;':'');
+    const tip=`${c.car||c.delivery_no} · ${noT?'no tonnes in the file — unload it from the In Transit cars':c.qty_t+' t'} · delivery ${c.delivery_no}`
+      +(kind==='saved'?'\nUnloaded — tap to undo':kind==='pending'?'\nWill be unloaded on Save — tap to take it back':`\nExpected ${c.eta||'—'}`);
+    return `<span title="${esc(tip)}" style="${sty}font-size:10px;padding:4px 9px;${noT&&kind==='pool'?'opacity:.45;':''}" onclick="event.stopPropagation();_rdRcPick(this,'${esc(c.id)}','${kind}')">${esc(c.car||c.delivery_no)}</span>`; };
+  const lbl=t=>`<div style="color:var(--text-dim);margin:8px 0 3px">${t}</div>`;
+  let h='';
+  const green=pool.filter(c=>c.colour==='green'), yellow=pool.filter(c=>c.colour!=='green');
+  if(!transit.length&&!saved.length) h+=`<div style="color:var(--text-dim);padding:6px 0">No cars in transit to this terminal.</div>`;
+  if(green.length) h+=lbl(`At the terminal · ${green.length} car${green.length===1?'':'s'}${can?' · tap the ones you emptied':''}`)+`<div>${green.map(c=>pill(c,'pool')).join('')}</div>`;
+  const byEta={}; yellow.forEach(c=>(byEta[c.eta||'']=byEta[c.eta||'']||[]).push(c));
+  Object.keys(byEta).sort().forEach(e=>{ h+=lbl(`Due ${_rcFmt(e)} · ${byEta[e].length} car${byEta[e].length===1?'':'s'} · can be unloaded early`)+`<div>${byEta[e].map(c=>pill(c,'pool')).join('')}</div>`; });
+  const selCars=pool.filter(c=>st.sel.has(c.id)), selT=selCars.reduce((a,c)=>a+(c.qty_t||0),0);
+  h+=`<div style="margin:10px 0 2px;${selCars.length?'color:var(--sky);font-weight:700':'color:var(--text-dim)'}">${selCars.length
+      ?`${selCars.length} car${selCars.length===1?'':'s'} selected · ${_fmtInt(Math.round(selT))} t — now tap the silo <a href="#" onclick="event.stopPropagation();_rdRcClear(this);return false" style="color:var(--text-dim);font-weight:400;margin-left:6px">clear</a>`
+      :(opts.length?'Silos':'No silo downstream of the rail berth takes this product (Topology).')}</div>`;
+  let nPend=0, tPend=0;
+  opts.forEach(o=>{
+    const pend=transit.filter(c=>st.assign[c.id]===o.v), done=saved.filter(c=>c.unloads.some(u=>u.date===dateStr&&u.inv===o.inv&&(u.silo||'')===(o.silo||'')));
+    const addT=pend.reduce((a,c)=>a+(c.qty_t||0),0), doneT=done.reduce((a,c)=>a+c.unloads.filter(u=>u.date===dateStr&&u.inv===o.inv&&(u.silo||'')===(o.silo||'')).reduce((x,u)=>x+(+u.t||0),0),0);
+    nPend+=pend.length; tPend+=addT;
+    let free=null;
+    try{ if(o.cap>0){ const el=getEl(o.inv), ss=invSilos(el);
+      if(o.silo){ const i=ss.findIndex(x=>x.id===o.silo), lv=inventorySilosAt(o.inv,dateStr,pid)[i]; if(lv&&lv.real) free=o.cap-lv.t; }   // only from a real silo reading
+      else { const rec=(DB.real_inventory_daily||[]).find(r=>r.date===dateStr&&r.silo_id===o.inv&&r.product_id===pid); if(rec) free=o.cap-(parseFloat(rec.eod_volume_t)||0); } } }catch(e){}
+    const over=free!=null&&(addT+(selCars.length?selT:0))>free;
+    h+=`<div onclick="_rdRcDrop(this,'${esc(o.v)}')" style="display:grid;grid-template-columns:118px minmax(0,1fr) 56px;gap:8px;align-items:center;padding:6px 8px;margin-top:5px;border-radius:3px;cursor:${selCars.length?'pointer':'default'};border:1px ${selCars.length?'dashed var(--sky)':'solid var(--border2)'};${selCars.length?'background:rgba(var(--sky-rgb),.07);':''}">
+      <div style="min-width:0"><div style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(o.lbl)}">${esc(o.silo?(o.lbl.split(' · ').pop()):o.lbl)}</div>
+        <div style="color:${over?'var(--red)':'var(--text-dim)'}">${over?'would overfill':free!=null?'≈ '+_fmtInt(Math.round(free-addT))+' t free':o.cap>0?'cap '+_fmtInt(Math.round(o.cap))+' t':''}</div></div>
+      <div>${done.map(c=>pill(c,'saved')).join('')}${pend.map(c=>pill(c,'pending')).join('')}${!done.length&&!pend.length?`<span style="color:var(--text-dim)">${selCars.length?'put '+selCars.length+' here':'no cars'}</span>`:''}</div>
+      <div style="text-align:right;font-weight:700">${addT||doneT?'+'+_fmtInt(Math.round(addT+doneT))+' t':''}</div></div>`;
+  });
+  h+=`<div style="color:var(--text-dim);margin-top:8px">${nPend?`<b style="color:var(--text)">${nPend} car${nPend===1?'':'s'} · ${_fmtInt(Math.round(tPend))} t</b> will be unloaded on ${esc(dateStr)} when you save. `:''}${can?'Tap a car inside a silo to take it back. Split or edit tonnes: <a href="#" onclick="rcShowInTransit(\''+esc(facId)+'\',\''+esc(pid)+'\');return false" style="color:var(--teal)">In Transit cars</a>.':'You can only unload at your own terminal.'}</div>`;
+  box.innerHTML=h;
+  const cnt=box.closest('.rd-section-content')?.previousElementSibling?.querySelector('.rd-cnt');
+  if(cnt){ const k=saved.length+nPend; cnt.textContent=`${k} of ${transit.length+saved.length} cars`; cnt.classList.toggle('has',k>0); }
+  if(typeof _rdRefreshFooter==='function') _rdRefreshFooter();
+}
+function _rdRcPick(el, id, kind){
+  const box=el.closest('.rd-rc'); if(!box) return;
+  const facId=box.dataset.fac, st=_rdRcState(facId,box.dataset.date);
+  if(!rcCanUnload(facId)){ statMsg('You can only unload at your own terminal'); return; }
+  if(kind==='pending') delete st.assign[id];
+  else if(kind==='saved'){
+    const c=rcCars().find(x=>x.id===id);
+    if(!confirm(`Undo the unload of ${c?.car||id}? The car goes back to In Transit.`)) return;
+    const err=rcUndoUnload(id); if(err){ alert(err); return; }
+    _rcChanged(`Unload of ${c?.car||id} undone — running simulation…`, true);
+  } else {
+    const c=rcCars().find(x=>x.id===id); if(!c||c.qty_t==null){ statMsg('No tonnes in the file for this car — unload it from the In Transit cars'); return; }
+    st.sel.has(id)?st.sel.delete(id):st.sel.add(id);
+  }
+  _rdRcDraw(box);
+}
+function _rdRcClear(el){ const box=el.closest('.rd-rc'); if(!box) return; _rdRcState(box.dataset.fac,box.dataset.date).sel.clear(); _rdRcDraw(box); }
+function _rdRcDrop(el, v){
+  const box=el.closest('.rd-rc'); if(!box) return;
+  const st=_rdRcState(box.dataset.fac,box.dataset.date); if(!st.sel.size) return;
+  const cars=rcCars().filter(c=>st.sel.has(c.id)), early=cars.filter(c=>c.colour==='yellow');
+  if(early.length&&!confirm(`${early.length===1?'Car '+(early[0].car||early[0].delivery_no)+' is':early.length+' of these cars are'} not expected at the terminal yet.\nUnload anyway?`)) return;
+  cars.forEach(c=>{ st.assign[c.id]=v; }); st.sel.clear();
+  _rdRcDraw(box);
+}
+// Called by the form's Save: writes the pending cars as unloads on the form's date.
+function _rdRcApply(facId, dateStr){
+  const st=window._rdRc; if(!st||st.key!==facId+'|'+dateStr) return 0;
+  let n=0; const errs=[];
+  Object.entries(st.assign).forEach(([id,v])=>{
+    const c=rcCars().find(x=>x.id===id); if(!c) return;
+    const [inv,silo]=v.split('|'); const err=rcUnload(id,[{inv,silo:silo||'',t:c.qty_t}],dateStr);
+    if(err) errs.push(`${c.car||id}: ${err}`); else n++;
+  });
+  st.assign={}; st.sel.clear(); _rcCache=null;
+  if(n&&typeof _rcXlKick==='function') _rcXlKick();
+  if(errs.length) alert('Some cars were not unloaded:\n'+errs.join('\n'));
+  return n;
 }
 
 function renderRealDataSections(){
@@ -34738,8 +34845,16 @@ function renderRealDataSections(){
   let html='';
 
   // ── 1. RECEIVED — one section per berth (ship / rail / truck) ─────────────────
+  const _rcSeen=new Set();
   m.berths.forEach(({berth:b, type:bt, mode, prods})=>{
     if(!prods.length) return;
+    // Rail products whose cars the transfers detail file knows: the car list replaces the field.
+    if(mode==='rail'){
+      const cov=prods.filter(p=>rcCovers(facId,p.id)&&!_rcSeen.has(p.id)&&dateStr>=(DB.railcar_settings?.cutover||'9999'));
+      cov.forEach(p=>{ _rcSeen.add(p.id); html+=_rdRcSectionHTML(facId,dateStr,p.id,p.name); });
+      prods=prods.filter(p=>!_rcSeen.has(p.id));
+      if(!prods.length) return;
+    }
     const rows=prods.map(p=>({labels:[p.name],cell:{elemId:b.id,prodId:p.id,type:'unloading',subtype:mode,unit:mode==='rail'?'cars':'t',
       value:(DB.real_unloading_daily||[]).find(r=>r.date===dateStr&&r.berth_id===b.id&&r.product_id===p.id)?.value??'', lbl:`${b.name} · ${p.name}`}}));
     html+=rdListSection(`Received · ${b.name}`,bt,['Product'],rows,mode==='rail'?'railcars':'STn');
@@ -34795,6 +34910,7 @@ function renderRealDataSections(){
   container.innerHTML=html;
   if(!container._rdWired){ container.addEventListener('input',_rdOnInput); container.addEventListener('keydown',_rdOnKey); container._rdWired=true; }
   container.querySelectorAll('.rd-section-content').forEach(_rdRefreshSection);
+  container.querySelectorAll('.rd-rc').forEach(_rdRcDraw);
   _rdRefreshFooter();
 }
 
@@ -34833,7 +34949,7 @@ function submitRealData(){
     return;
   }
   // Count entries with non-blank values (all input types)
-  let hasAnyNewValue=false;
+  let hasAnyNewValue=_rdRcState(facId,dateStr)&&_rdRcPending()>0;
   document.querySelectorAll('.rd-product-input').forEach(input=>{
     if(input.value.trim()!=='') hasAnyNewValue=true;
   });
@@ -35077,6 +35193,7 @@ function processDataSubmission(facId, dateStr, clearFormAfter){
       }
     }
   });
+  unloadingCount+=_rdRcApply(facId,dateStr);   // railcars tapped into a silo
 
   autoSave();
   _demandCacheInvalidate();
