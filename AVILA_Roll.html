@@ -1773,6 +1773,7 @@ td.camp-drag-cut>div:first-child{opacity:.3}
           <button class="cv-tool" onclick="topoZoom(1.2)" title="Zoom in (or scroll wheel)">＋</button>
           <button class="cv-tool" onclick="topoZoom(1/1.2)" title="Zoom out">－</button>
           <button class="cv-tool" onclick="topoFitView()" title="Fit all visible elements in view">⤢ Fit</button>
+          <button class="cv-tool" id="topo-look-btn" onclick="topoToggleLook()" title="Switch between the diagram and the picture view. The picture view draws each element as equipment and fills every inventory to its level at the close of yesterday (solid = reading, lighter = simulated). Positions, links and editing are the same in both.">Look: Diagram</button>
           <span class="cv-div"></span>
           <button class="cv-tool" onclick="autoLayout()">Auto Layout</button>
           <button class="cv-tool" onclick="clearCanvas()">Clear</button>
@@ -4197,7 +4198,7 @@ function renderEl(el, faded){
   else if(el.is_active===false) g.setAttribute('opacity','0.12');
   // Dynamic color for bulk_silo based on product category
   const color=el.type==='bulk_silo'?getBulkSiloColor(el):t.color;
-  g.appendChild(mkShape(t.shape,color,el.state));
+  g.appendChild(_topoLook()==='picture'?mkPicture(el,color):mkShape(t.shape,color,el.state));
   const txt=document.createElementNS('http://www.w3.org/2000/svg','text');
   txt.setAttribute('x','0'); txt.setAttribute('y','30'); txt.setAttribute('text-anchor','middle');
   txt.setAttribute('fill','var(--text-dim)'); txt.setAttribute('font-family','Space Mono,monospace');
@@ -4403,6 +4404,99 @@ function isCementSilo(el){
   });
 }
 
+
+// ── Picture view ──────────────────────────────────────────────────────────
+// A second look for the same canvas: each element is drawn as equipment instead of a
+// diagram glyph, and every inventory is filled to its level at the close of yesterday.
+// Only the drawing changes. Positions, hit areas, links and events are the ones renderEl
+// already sets, and the outline keeps the el-shape class the selection code looks for.
+// Colours are theme variables only. The choice is kept per browser (avila_topo_look).
+function _topoLook(){ try{ return localStorage.getItem('avila_topo_look')==='picture'?'picture':'diagram'; }catch(e){ return 'diagram'; } }
+function topoToggleLook(){
+  try{ localStorage.setItem('avila_topo_look',_topoLook()==='picture'?'diagram':'picture'); }catch(e){}
+  const sel=S.selectedEl;
+  renderTopoCanvas();
+  const sh=sel&&document.getElementById(`eg-${sel}`)?.querySelector('.el-shape');
+  if(sh){ sh.setAttribute('filter','url(#glow)'); sh.setAttribute('stroke-width','2.5'); }
+}
+function _topoLookBtn(){ const b=document.getElementById('topo-look-btn'); if(b) b.textContent=_topoLook()==='picture'?'Look: Picture':'Look: Diagram'; }
+// Level of a storage element at the close of yesterday: the reading when there is one, else the simulation.
+function _topoLevel(el){
+  if(!el||ET[el.type]?.cat!=='storage') return null;
+  // a packed inventory states its capacity in pallets and its stock in tonnes
+  const cap=(parseFloat(el.props?.max_capacity)||0)*(el.type==='packed_silo'?_siloTPP(el):1);
+  let v; try{ v=_supInvValueAt(el.id,new Date()._ymd()); }catch(e){ return null; }
+  if(!v||!isFinite(v.value)) return null;
+  return {t:v.value, cap, pct:cap>0?Math.max(0,Math.min(1,v.value/cap)):null, real:!!v.isActual};
+}
+function _tpN(tag,attrs){ const n=document.createElementNS('http://www.w3.org/2000/svg',tag); for(const k in attrs) n.setAttribute(k,attrs[k]); return n; }
+function mkPicture(el,color){
+  const st=el.state, sc=st==='running'?'var(--green)':st==='stopped'?'var(--red)':st==='warn'?'var(--amber)':color;
+  const g=_tpN('g',{});
+  const out=(tag,a)=>{ const n=_tpN(tag,Object.assign({fill:'var(--surface2)',stroke:sc,'stroke-width':'1.5','stroke-linejoin':'round'},a)); n.classList.add('el-shape'); g.appendChild(n); return n; };
+  const dec=(tag,a)=>{ const n=_tpN(tag,Object.assign({fill:'none',stroke:sc,'stroke-width':'1','stroke-linejoin':'round','pointer-events':'none'},a)); g.appendChild(n); return n; };
+  // a storage shape: background, then the level clipped to the shape, then the outline on top
+  const store=(d,x,w,top,bot)=>{
+    g.appendChild(_tpN('path',{d,fill:'var(--surface2)','pointer-events':'none'}));
+    const lv=_topoLevel(el);
+    if(lv&&lv.pct!=null&&lv.pct>0){
+      const id='tpc-'+el.id, cp=_tpN('clipPath',{id}); cp.appendChild(_tpN('path',{d})); g.appendChild(cp);
+      const h=Math.max(1.5,(bot-top)*lv.pct);
+      g.appendChild(_tpN('rect',{x,y:bot-h,width:w,height:h,fill:invLevelColor(lv.t,lv.cap),opacity:lv.real?'0.9':'0.5','clip-path':`url(#${id})`,'pointer-events':'none'}));
+    }
+    out('path',{d,fill:'none'});
+  };
+  const railcar=()=>{ out('path',{d:'M-14 -6H14V3L9 8H-9L-14 3Z'}); dec('circle',{cx:-8,cy:10.5,r:2,fill:'var(--surface2)'}); dec('circle',{cx:8,cy:10.5,r:2,fill:'var(--surface2)'}); dec('path',{d:'M-16 13H16'}); };
+  const truck=()=>{ out('path',{d:'M-15 -6H5V7H-15Z'}); dec('path',{d:'M5 -1H11L15 3V7H5',fill:'var(--surface2)'}); dec('circle',{cx:-9,cy:9,r:2.5,fill:'var(--surface2)'}); dec('circle',{cx:9,cy:9,r:2.5,fill:'var(--surface2)'}); };
+  switch(el.type){
+    case 'bulk_silo': {
+      // wider with capacity (log scale): 1,700 t and 50,000 t silos should not look the same
+      const cap=parseFloat(el.props?.max_capacity)||0;
+      const hw=Math.round((6+Math.min(7,Math.max(0,Math.log10(Math.max(cap,1)/500))*3.5))*10)/10;
+      if(isClinkerSilo(el)) store(`M${-hw} 13V-2Q0 -22 ${hw} -2V13Z`,-hw,2*hw,-12,13);   // dome
+      else store(`M${-hw} 13V-10Q0 -16 ${hw} -10V13Z`,-hw,2*hw,-13,13);                    // silo
+      break; }
+    case 'packed_silo':
+      store('M-11 12V-10H11V12Z',-11,22,-10,12);
+      dec('path',{d:'M-11 -3H11M-11 5H11M0 -10V-3M-5 -3V5M5 -3V5M0 5V12'});
+      break;
+    case 'raw_material_storage':
+      store('M-14 12L-3 -10Q0 -13 3 -10L14 12Z',-14,28,-12,12);
+      break;
+    case 'fuel_storage':
+      store('M-13 -3Q-13 -8 -8 -8H8Q13 -8 13 -3V5Q13 10 8 10H-8Q-13 10 -13 5Z',-13,26,-8,10);
+      dec('path',{d:'M-8 10V13M8 10V13'});
+      break;
+    case 'kiln':
+      dec('rect',{x:-14,y:-13,width:6,height:24,fill:'var(--surface2)'});
+      out('polygon',{points:'-8,-8 15,-2 15,8 -8,2'});
+      dec('path',{d:'M-1 -7V5M8 -5V7','stroke-width':'2'});
+      break;
+    case 'finish_mill': case 'raw_meal_mill':
+      out('rect',{x:-13,y:-8,width:26,height:15,rx:6});
+      dec('path',{d:'M0 -8V7M-9 7V11H-5V7M5 7V11H9V7'});
+      break;
+    case 'packing_plant':
+      out('path',{d:'M-13 12V-10L-5 -4V-10L3 -4V-10L11 -4H13V12Z'});
+      dec('path',{d:'M-3 12V4H3V12'});
+      break;
+    case 'berth': {
+      const bt=String(el.props?.berth_type||'');
+      if(/rail/i.test(bt)) railcar();
+      else if(/truck/i.test(bt)) truck();
+      else { out('path',{d:'M-15 2H15L11 10H-11Z'}); dec('path',{d:'M-6 2V-5H4V2M0 -5V-11',fill:'var(--surface2)'}); }
+      break; }
+    case 'dispatch_point':
+      if(/rail/i.test(String(el.props?.dispatch_type||''))) railcar(); else truck();
+      break;
+    case 'demand_point': truck(); break;
+    case 'supply_source':
+      out('path',{d:'M-13 12V0L-5 -4V0L3 -4V0H7V-12H11V0H13V12Z'});
+      break;
+    default: return mkShape(ET[el.type]?.shape,color,el.state);
+  }
+  return g;
+}
 
 function mkShape(shape,color,state){
   const sc=state==='running'?'var(--green)':state==='stopped'?'var(--red)':state==='warn'?'var(--amber)':color;
@@ -4771,6 +4865,7 @@ function renderTopoCanvas(){
   redrawConns();
   _applyTopoView();
   updateEmpty();
+  _topoLookBtn();
   if(typeof renderTopoFacFilter==='function') renderTopoFacFilter();
   if(S.slPick) _slPickPaint(); // a re-render mid-pick keeps the orange highlighting
 }
@@ -35448,6 +35543,8 @@ function showTip(el){
   if(el.props.max_capacity) c+=`<br>Cap: ${Number(el.props.max_capacity).toLocaleString()} t`;
   if(el.props.rated_capacity_tpd) c+=`<br>Rate: ${Number(el.props.rated_capacity_tpd).toLocaleString()} t/day`;
   if(el.props.start_inventory) c+=`<br>Start: ${Number(el.props.start_inventory).toLocaleString()} t`;
+  const lv=_topoLevel(el);
+  if(lv) c+=`<br>Close of yesterday: ${_fmtInt(Math.round(lv.t))} t${lv.pct!=null?' · '+Math.round(lv.pct*100)+'%':''} (${lv.real?'reading':'simulated'})`;
   const evts=DB.element_maintenance_events.filter(m=>m.element_id===el.id);
   if(evts.length) c+=`<br>Maint: ${evts.length} event${evts.length!==1?'s':''}`;
   const tt=document.getElementById('tooltip');
