@@ -31272,8 +31272,8 @@ function realTransferFileCars(dp,pid,ds){
 //   DB.railcars_meta    file name, when it was written (= the pipeline run) and read
 //   DB.railcar_settings { cutover:'YYYY-MM-DD' } — cars shipped before it are history only
 // Rules agreed with the user on 2026-12-27:
-//  · a car is In Transit until the terminal manager unloads it HERE (SAP's goods receipt is
-//    shown, it does not unload); unloading writes the usual real_unloading_daily car line, so
+//  · a car is In Transit until the terminal manager unloads it HERE or SAP shows it Received,
+//    whichever comes first (rcSyncReceived); unloading writes the usual real_unloading_daily car line, so
 //    a real inventory reading still wins;
 //  · the file's date is when the shipment was created — the car leaves on the first origin
 //    switch day on or after it, and is expected on the first destination switch day after the
@@ -31386,8 +31386,10 @@ function _rcIngestDetail(raw, fileName){
     date_min:dmin,date_max:dmax,lanes:[...lanes].sort(),from_detail:true};
   _rcCache=null;
   rcSyncDispatches();
+  const rcv=rcSyncReceived();
   const trk=rcSyncTrucks();
   const warnings=[];
+  if(rcv.nosilo) warnings.push(`${rcv.nosilo} car(s) received in SAP are registered as unloaded with no silo chosen (In Transit cars › Show received)`);
   if(trk.unlinked.length) warnings.push('Truck transfers with no silo link in the Topology (not in the simulation): '+trk.unlinked.join(', '));
   if(skipped) warnings.push(`${skipped} row(s) skipped (no delivery number, or repeated)`);
   const rail=cars.filter(c=>c.mode==='rail');
@@ -31441,18 +31443,19 @@ function rcCars(){
     const flags=[];
     if(unloaded&&c.sap_status==='IN TRANSIT'&&writtenAt&&(a.at||'')<writtenAt) flags.push('verify_sap');
     if(unloaded&&c.delivery_type==='R') flags.push('returned');
+    if(unloaded&&unloads.some(u=>!u.inv)) flags.push('assign');
     if(state==='transit'&&eta&&today>_rcAddDays(eta,RC_OVERDUE_DAYS)) flags.push('overdue');
     if(c.mode==='rail'&&!c.product_id) flags.push('no_product');
     if(c.mode==='rail'&&c.qty_t==null) flags.push('no_tonnes');
     return {...c, dep, transit, eta, eta_calc:etaCalc, eta_edited:!!a.eta, unloads, unloaded, unload_date:unloadDate, recv_date:unloadDate||(state==='received'?(c.gr_date||c.delivery_date||''):''),
-      unload_t:unloaded?unloads.reduce((s,u)=>s+(+u.t||0),0):null, by:a.by||'', at:a.at||'', state, colour, flags, lane_dp:lane?.dp?.id||null};
+      unload_t:unloaded?unloads.reduce((s,u)=>s+(+u.t||0),0):null, auto:!!a.auto, by:a.by||'', at:a.at||'', state, colour, flags, lane_dp:lane?.dp?.id||null};
   });
   _rcCache={sig,list};
   return list;
 }
 function _rcActSig(){ let n=0, s=''; (DB.railcar_actions||[]).forEach(a=>{ n++; s=(a.at||'')>s?(a.at||''):s; n+=(a.unloads||[]).length+(a.eta?1:0)+(a.keep?1:0)+(a.dismissed?1:0); }); return n+':'+s; }
 const RC_FLAG_TXT={verify_sap:'Unloaded here, still In Transit in SAP — verify the receipt was entered in SAP',
-  assign:'SAP says Received, no silo assigned here yet', overdue:`More than ${RC_OVERDUE_DAYS} days past its expected arrival`,
+  assign:'Received in SAP and registered as unloaded — no silo chosen yet (the tonnes sit in the product\'s usual inventory)', overdue:`More than ${RC_OVERDUE_DAYS} days past its expected arrival`,
   returned:'SAP shows a return for a car that was unloaded here', no_product:'Material on no product', no_tonnes:'Not in tonnes'};
 // Cars shown as pills at a terminal: the ones In Transit; with withRecv also the received ones
 // (unloaded here, or received in SAP).
@@ -31485,29 +31488,37 @@ function rcUnload(id, parts, date){
   if(c.unloaded) return 'Already unloaded';
   parts=(parts||[]).filter(p=>p&&p.inv&&(+p.t||0)>0);
   if(!parts.length) return 'Pick a silo and tonnes';
+  const done=_rcWriteUnload(c,parts,date);
+  if(!done.length) return 'No silo at this terminal takes that product';
+  const a=rcAction(id,true); a.unloads=done; a.by=_rcWho(); a.at=_rcStamp(); delete a.auto;
+  return '';
+}
+// Writes a car's lines on the day's real_unloading_daily rows (no permission or state checks).
+// With noSilo a part without an inventory is written with no silo: the simulation puts those
+// tonnes in the product's usual inventory behind the berth.
+function _rcWriteUnload(c, parts, date, noSilo){
   const opts=_railUnloadSiloOptions(c.dest_facility_id,c.product_id), now=new Date().toISOString();
   if(!DB.real_unloading_daily) DB.real_unloading_daily=[];
   const done=[];
   parts.forEach(p=>{
-    const o=opts.find(x=>x.inv===p.inv&&x.silo===(p.silo||''))||opts.find(x=>x.inv===p.inv); if(!o) return;
+    const o=p.inv?(opts.find(x=>x.inv===p.inv&&x.silo===(p.silo||''))||opts.find(x=>x.inv===p.inv)):null;
+    const berth=o?o.berth:(noSilo&&!p.inv?(opts[0]?.berth||_rcRailBerths(c.dest_facility_id)[0]?.id):null);
+    if(!berth) return;
     const t=Math.round((+p.t)*100)/100;
-    let row=DB.real_unloading_daily.find(u=>u.date===date&&u.berth_id===o.berth&&u.product_id===c.product_id&&(u.mode||'rail')==='rail');
-    if(!row){ row={date,facility_id:c.dest_facility_id,berth_id:o.berth,product_id:c.product_id,mode:'rail',value:0,unit:'t',cars:0,railcars:[],source:'actual',created_at:now,updated_at:now}; DB.real_unloading_daily.push(row); }
-    if(row.unit==='cars'){ const cc=parseFloat(getEl(o.berth)?.props?.car_capacity_t)||RAIL_CAR_T_DEFAULT; row.cars=parseFloat(row.value)||0; row.value=row.cars*cc; row.unit='t'; }
+    let row=DB.real_unloading_daily.find(u=>u.date===date&&u.berth_id===berth&&u.product_id===c.product_id&&(u.mode||'rail')==='rail');
+    if(!row){ row={date,facility_id:c.dest_facility_id,berth_id:berth,product_id:c.product_id,mode:'rail',value:0,unit:'t',cars:0,railcars:[],source:'actual',created_at:now,updated_at:now}; DB.real_unloading_daily.push(row); }
+    if(row.unit==='cars'){ const cc=parseFloat(getEl(berth)?.props?.car_capacity_t)||RAIL_CAR_T_DEFAULT; row.cars=parseFloat(row.value)||0; row.value=row.cars*cc; row.unit='t'; }
     if(!Array.isArray(row.railcars)) row.railcars=[];
-    row.railcars.push({car:c.car,t,inv:o.inv,silo:o.silo||'',delivery:c.id});
+    row.railcars.push({car:c.car,t,inv:o?o.inv:'',silo:o?(o.silo||''):'',delivery:c.id});
     row.value=Math.round(((parseFloat(row.value)||0)+t)*100)/100;
     if(!done.length) row.cars=(parseInt(row.cars)||0)+1;
     row.updated_at=now;
-    done.push({date,inv:o.inv,silo:o.silo||'',t,berth:o.berth});
+    done.push({date,inv:o?o.inv:'',silo:o?(o.silo||''):'',t,berth});
   });
-  if(!done.length) return 'No silo at this terminal takes that product';
-  const a=rcAction(id,true); a.unloads=done; a.by=_rcWho(); a.at=_rcStamp();
-  return '';
+  return done;
 }
-function rcUndoUnload(id){
-  const c=rcCars().find(x=>x.id===id), a=rcAction(id); if(!c||!a||!(a.unloads||[]).length) return 'Nothing to undo';
-  if(!rcCanUnload(c.dest_facility_id)) return 'You can only correct unloads at your own terminal';
+// Takes a car's lines back off real_unloading_daily.
+function _rcRemoveUnload(id){
   const now=new Date().toISOString(); let first=true;
   (DB.real_unloading_daily||[]).forEach(u=>{
     if(!Array.isArray(u.railcars)) return;
@@ -31518,8 +31529,64 @@ function rcUndoUnload(id){
     u.updated_at=now;
   });
   DB.real_unloading_daily=(DB.real_unloading_daily||[]).filter(u=>!(Array.isArray(u.railcars)&&!u.railcars.length&&!((parseFloat(u.value)||0)>0)&&(u.mode||'')==='rail'));
+}
+function rcUndoUnload(id){
+  const c=rcCars().find(x=>x.id===id), a=rcAction(id); if(!c||!a||!(a.unloads||[]).length) return 'Nothing to undo';
+  if(!rcCanUnload(c.dest_facility_id)) return 'You can only correct unloads at your own terminal';
+  if(a.auto) return 'SAP received this car, so it stays unloaded — its silo can be changed under In Transit cars';
+  _rcRemoveUnload(id);
   a.undone=(a.undone||[]).concat([{unloads:a.unloads,by:a.by,at:a.at,undone_by:_rcWho(),undone_at:_rcStamp()}]);
   a.unloads=[]; a.by=_rcWho(); a.at=_rcStamp();
+  rcSyncReceived();   // SAP already received it → registered again from SAP's receipt
+  return '';
+}
+// ── SAP receipts unload ─────────────────────────────────────────────────────
+// Rule added 2026-12-28: a car is unloaded either because the terminal manager unloaded it in
+// the Roll, or because SAP shows it Received — whichever comes first. A Received car nobody
+// unloaded here is registered as unloaded on SAP's goods-receipt date with SAP's tonnes
+// (action.auto, by 'SAP'): into the silo when the terminal has only one for the product, with
+// no silo otherwise (flag 'assign'; the manager picks it in the In Transit dialog). It follows
+// the file: a changed quantity or date is rewritten, a receipt SAP takes back is removed. A car
+// the file no longer lists keeps its record. Receipts dated before the cut-over stay history.
+function rcSyncReceived(){
+  rcEnsure();
+  const cut=DB.railcar_settings.cutover||'', res={added:0,removed:0,nosilo:0}; if(!cut) return res;
+  const acts=rcActionsMap(), today=_rcToday();
+  DB.railcars.forEach(c=>{
+    if(c.mode!=='rail') return;
+    const a=acts.get(c.id), has=!!(a&&(a.unloads||[]).length);
+    if(has&&!a.auto) return;                                    // the manager's unload stands
+    const d0=c.gr_date||c.ship_date||'', date=d0>today?today:d0;
+    const want=c.sap_status==='RECEIVED'&&c.delivery_type!=='R'&&!!date&&date>=cut&&!!c.dest_facility_id&&!!c.product_id&&c.qty_t>0&&!(a&&a.dismissed);
+    let keep=null;
+    if(has){
+      const u=a.unloads, tot=u.reduce((x,y)=>x+(+y.t||0),0);
+      if(want&&u[0].date===date&&Math.abs(tot-c.qty_t)<0.005){ if(u.some(x=>!x.inv)) res.nosilo++; return; }
+      if(u.length===1&&u[0].inv) keep={inv:u[0].inv,silo:u[0].silo||''};   // the silo someone chose stays
+      _rcRemoveUnload(c.id); a.unloads=[]; res.removed++;
+      if(!want){ delete a.auto; a.by=''; a.at=_rcStamp(); return; }
+    }
+    if(!want) return;
+    _rcRemoveUnload(c.id);                                       // lines another browser may have written
+    const opts=_railUnloadSiloOptions(c.dest_facility_id,c.product_id);
+    const part=keep||(opts.length===1?{inv:opts[0].inv,silo:opts[0].silo}:{inv:'',silo:''});
+    const done=_rcWriteUnload(c,[{...part,t:c.qty_t}],date,true);
+    if(!done.length) return;
+    const act=rcAction(c.id,true); act.unloads=done; act.auto=true; act.by='SAP'; act.at=_rcStamp();
+    res.added++; if(!done[0].inv) res.nosilo++;
+  });
+  _rcCache=null;
+  return res;
+}
+// The manager's silo for a car SAP received (it stays SAP's receipt: date and tonnes are SAP's).
+function rcAssignSilo(id, inv, silo){
+  const c=rcCars().find(x=>x.id===id), a=rcAction(id); if(!c||!a||!a.auto||!(a.unloads||[]).length) return 'Car not found';
+  if(!rcCanUnload(c.dest_facility_id)) return 'You can only choose silos at your own terminal';
+  const date=a.unloads[0].date, t=a.unloads.reduce((x,y)=>x+(+y.t||0),0), prev=a.unloads;
+  _rcRemoveUnload(id);
+  let done=_rcWriteUnload(c,[{inv,silo:silo||'',t}],date);
+  if(!done.length){ a.unloads=_rcWriteUnload(c,prev.map(u=>({inv:u.inv,silo:u.silo,t:u.t})),date,true); return 'No silo at this terminal takes that product'; }
+  a.unloads=done; a.silo_by=_rcWho(); a.at=_rcStamp();
   return '';
 }
 
@@ -31752,7 +31819,8 @@ function _rcDlgPick(id, ev){
   else {
     // cars in transit of one product add up (unload several at once); anything else is looked at alone
     const first=cars.find(x=>ctx.sel.has(x.id));
-    if(!first||c.state!=='transit'||first.state!=='transit'||first.product_id!==c.product_id) ctx.sel.clear();
+    const grp=x=>x.state==='transit'?'t':(x.auto?'a':x.id);
+    if(!first||grp(c)!==grp(first)||first.product_id!==c.product_id) ctx.sel.clear();
     ctx.sel.add(id);
   }
   _rcDlgRender();
@@ -31776,8 +31844,15 @@ function _rcPanelRender(){
   if(c0.state==='received'&&!c0.unloaded){
     h+=`<div style="margin:6px 0">Received in SAP${c0.recv_date?' on '+esc(c0.recv_date):''}${c0.gr_doc?' · document '+esc(c0.gr_doc):''}.<br><span style="color:var(--text-dim)">No silo was recorded for this car in the Roll.</span></div>`;
   } else if(c0.state==='received'){
-    const sn=u=>{ const el=getEl(u.inv), s=invSilos(el).find(x=>x.id===u.silo); return (el?.name||u.inv)+(s?' · '+(s.name||'Silo'):''); };
-    h+=`<div style="margin:6px 0">Unloaded ${esc(c0.unload_date)}: ${c0.unloads.map(u=>`${u.t} t → ${esc(sn(u))}`).join(' + ')}${c0.by?' · by '+esc(c0.by)+' '+esc(c0.at):''}</div>
+    const sn=u=>{ if(!u.inv) return 'silo not chosen'; const el=getEl(u.inv), s=invSilos(el).find(x=>x.id===u.silo); return (el?.name||u.inv)+(s?' · '+(s.name||'Silo'):''); };
+    h+=`<div style="margin:6px 0">${c0.auto?'Received in SAP, registered as unloaded':'Unloaded'} ${esc(c0.unload_date)}: ${c0.unloads.map(u=>`${u.t} t → ${esc(sn(u))}`).join(' + ')}${c0.by?' · by '+esc(c0.by)+' '+esc(c0.at):''}</div>`;
+    if(c0.auto){
+      const opts=_railUnloadSiloOptions(ctx.facId,c0.product_id), cur=c0.unloads.length===1&&c0.unloads[0].inv?c0.unloads[0].inv+'|'+(c0.unloads[0].silo||''):'';
+      const n=cars.filter(c=>c.auto).length;
+      if(can&&opts.length&&(opts.length>1||!cur)) h+=`<div style="display:flex;gap:8px;align-items:flex-end;margin-top:8px;border-top:1px solid var(--border2);padding-top:8px">
+        <div style="flex:1;min-width:0"><div class="fl">Silo it went into</div><select class="fi" id="rc-as" style="width:100%"><option value="">— silo —</option>${opts.map(o=>`<option value="${o.v}"${o.v===cur?' selected':''}>${esc(o.lbl)}</option>`).join('')}</select></div>
+        <button onclick="_rcDlgAssign()" style="${btn}background:var(--teal);border:none;color:var(--on-lime);font-weight:700">Set silo${n>1?' · '+n+' cars':''}</button></div>`;
+    } else h+=`
       ${can?`<button onclick="_rcDlgUndo('${esc(c0.id)}')" style="${btn}background:transparent;border:1px solid rgba(var(--red-rgb),.5);color:var(--red)">Undo unload</button>`:''}`;
   } else if(!c0.product_id){
     h+=`<div style="color:var(--red)">Material ${esc(c0.material)} is on no product — add it under Products (SAP Material Code) to unload this car.</div>`;
@@ -31825,6 +31900,14 @@ function _rcDlgUnload(){
   });
   ctx.sel.clear();
   _rcChanged(errs.length?('⚠ '+errs.join(' · ')):`${cars.length} car${cars.length===1?'':'s'} unloaded — running simulation…`, true);
+  _rcDlgRender();
+}
+function _rcDlgAssign(){
+  const ctx=window._rcDlg; if(!ctx) return;
+  const v=document.getElementById('rc-as')?.value||''; if(!v){ statMsg('Pick the silo the product went into'); return; }
+  const [inv,silo]=v.split('|'), cars=rcCarsAt(ctx.facId,ctx.pid,true).filter(c=>ctx.sel.has(c.id)&&c.auto), errs=[];
+  cars.forEach(c=>{ const e=rcAssignSilo(c.id,inv,silo||''); if(e) errs.push((c.car||c.delivery_no)+': '+e); });
+  _rcChanged(errs.length?('⚠ '+errs.join(' · ')):`Silo set for ${cars.length} car${cars.length===1?'':'s'} — running simulation…`, true);
   _rcDlgRender();
 }
 function _rcDlgDismiss(){
@@ -35060,7 +35143,7 @@ function _rdRcDraw(box){
   const pill=(c,kind,partT)=>{ const ed=kind!=='saved'&&st.tons[c.id]!=null, noT=c.qty_t==null&&!ed;
     const sty=kind==='saved'?_rcPillSty({colour:'black'}):_rcPillSty(c,kind==='pool'&&st.sel.has(c.id))+(kind==='pending'?'border-style:dashed;':'');
     const tip=`${c.car||c.delivery_no} · ${noT?'no tonnes in the file — tap it and type them':ed?st.tons[c.id]+' t (typed; SAP '+(c.qty_t!=null?c.qty_t+' t':'none')+')':c.qty_t+' t'} · delivery ${c.delivery_no}`
-      +(kind==='saved'?'\nUnloaded — tap to undo':kind==='pending'?'\nWill be unloaded on Save — tap to take it back':`\nExpected ${c.eta||'—'}`);
+      +(kind==='saved'?(c.auto?'\nReceived in SAP — tap to choose its silo':'\nUnloaded — tap to undo'):kind==='pending'?'\nWill be unloaded on Save — tap to take it back':`\nExpected ${c.eta||'—'}`);
     return `<span title="${esc(tip)}" style="${sty}font-size:10px;padding:4px 9px;${noT&&kind==='pool'?'opacity:.45;':''}" onclick="event.stopPropagation();_rdRcPick(this,'${esc(c.id)}','${kind}')">${esc(c.car||c.delivery_no)}${partT!=null?' · '+partT+' t':ed&&kind==='pending'?' · '+st.tons[c.id]+' t':''}</span>`; };
   const lbl=t=>`<div style="color:var(--text-dim);margin:8px 0 3px">${t}</div>`;
   let h='';
@@ -35069,6 +35152,8 @@ function _rdRcDraw(box){
   if(green.length) h+=lbl(`At the terminal · ${green.length} car${green.length===1?'':'s'}${can?' · tap the ones you emptied':''}`)+`<div>${green.map(c=>pill(c,'pool')).join('')}</div>`;
   const byEta={}; yellow.forEach(c=>(byEta[c.eta||'']=byEta[c.eta||'']||[]).push(c));
   Object.keys(byEta).sort().forEach(e=>{ h+=lbl(`Due ${_rcFmt(e)} · ${byEta[e].length} car${byEta[e].length===1?'':'s'} · can be unloaded early`)+`<div>${byEta[e].map(c=>pill(c,'pool')).join('')}</div>`; });
+  const noSilo=saved.filter(c=>c.unloads.some(u=>u.date===dateStr&&!u.inv));
+  if(noSilo.length) h+=lbl(`Received in SAP on this date · silo not chosen · ${noSilo.length} car${noSilo.length===1?'':'s'}${can?' · tap one to choose its silo':''}`)+`<div>${noSilo.map(c=>pill(c,'saved')).join('')}</div>`;
   const selCars=pool.filter(c=>st.sel.has(c.id)), selT=selCars.reduce((a,c)=>a+_rdRcT(st,c),0);
   const lnk='color:var(--text-dim);font-weight:400;margin-left:6px';
   const armed=selCars.length>0||!!spCar;
@@ -35109,6 +35194,7 @@ function _rdRcPick(el, id, kind){
   if(kind==='pending') delete st.assign[id];
   else if(kind==='saved'){
     const c=rcCars().find(x=>x.id===id);
+    if(c&&c.auto){ rcShowInTransit(facId,box.dataset.pid); window._rcDlg.recv=true; window._rcDlg.sel.add(id); _rcDlgRender(); return; }
     if(!confirm(`Undo the unload of ${c?.car||id}? The car goes back to In Transit.`)) return;
     const err=rcUndoUnload(id); if(err){ alert(err); return; }
     _rcChanged(`Unload of ${c?.car||id} undone — running simulation…`, true);
