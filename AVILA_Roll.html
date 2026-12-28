@@ -13701,15 +13701,14 @@ function _renderSupplyViewInner(wrap){
             });
           }
 
-          // 🚂 RAIL ARRIVALS — THREE rows per rail-fed product, mirroring the Logistics › Rail
+          // 🚂 RAIL ARRIVALS — TWO rows per rail-fed product, mirroring the Logistics › Rail
           // Schedule destination table (same railTerminalPulls numbers, so the pages agree):
-          //   ① Available to pull — cars at the railroad's yard (APLY), with a transit bar /
-          //      bottom strip while cars are rolling (click → In-Transit popup, edit batches);
-          //   ② Pulled to local yard — cars ON HAND at the terminal's own track (carry + pull);
-          //   ③ Unloaded to silo — cars emptied per day (the berth's unload rate caps it).
-          // Pulls happen on the berth's switch days, capped by the local yard's room
-          // (max_cars_per_pull − cars still there); unloading starts the SAME day as the pull.
-          // Dbl-click a cell → Reconcile Rail Yard, to enter the real counts.
+          //   ① In Transit — cars not yet received: green = available at the terminal (the
+          //      number), yellow = still rolling. A switch day still ahead takes a typed target
+          //      (cars wanted available at that switch), planned backward;
+          //   ② Received — cars unloaded into the silo per day.
+          // The simulation still pulls on the berth's switch days (its internal step); the
+          // pages no longer show it. Click a cell → the railcars on that date (rcCellOpen).
           const _railPids=gr.pids.filter(pid=>_railBerths.length&&_railFedPids.has(pid));
           if(_railPids.length){
             const _pulls=railTerminalPulls(fac.id);
@@ -13718,7 +13717,7 @@ function _renderSupplyViewInner(wrap){
             // Sim day number of a date (calendar difference — safe across the DST change).
             const _simDayOf=ds=>Math.round((new Date(ds+'T00:00:00')-new Date(S.simCfg.start_date+'T00:00:00'))/864e5)+1;
             h+=`<tr class="sup-sec-hdr" data-seckey="termRail" onclick="_supToggleSec('termRail')" style="cursor:pointer;background:rgba(var(--purple-rgb),.06);border-top:1px solid rgba(var(--purple-rgb),.4)">
-              <td title="Per product: cars available at the rail yard (bar = in transit, click it to edit the batches), cars on hand at the local yard, and cars unloaded into the silo · unloading starts the day of the pull · dbl-click a cell to reconcile the physical counts" style="${stickyLeft('var(--surface)',depth+1,'border-bottom:1px solid var(--border),')}color:${rc};font-size:8px;letter-spacing:.5px;font-weight:700;text-transform:uppercase"><span class="sup-arrow">${_supSecArrow('termRail')}</span> RAIL ARRIVALS ${suffix} <span style="opacity:.55;font-weight:400;font-size:7px;margin-left:3px;text-transform:none">cars @ ${Math.round(_railCarCap)}t${_pulls.pullCap?` · pull ≤ ${_pulls.pullCap}`:''}${_pulls.unloadRate?` · unload ${_pulls.unloadRate}/d`:''}</span> <span style="opacity:.35;font-weight:400;font-size:8px;margin-left:3px;cursor:help">ⓘ</span></td>${_blankCells()}</tr>`;
+              <td title="Per product: cars in transit (not yet received) and cars received into the silo each day · click a cell to see the railcars on that date" style="${stickyLeft('var(--surface)',depth+1,'border-bottom:1px solid var(--border),')}color:${rc};font-size:8px;letter-spacing:.5px;font-weight:700;text-transform:uppercase"><span class="sup-arrow">${_supSecArrow('termRail')}</span> RAIL ARRIVALS ${suffix} <span style="opacity:.55;font-weight:400;font-size:7px;margin-left:3px;text-transform:none">cars @ ${Math.round(_railCarCap)}t${_pulls.pullCap?` · pull ≤ ${_pulls.pullCap}`:''}${_pulls.unloadRate?` · unload ${_pulls.unloadRate}/d`:''}</span> <span style="opacity:.35;font-weight:400;font-size:8px;margin-left:3px;cursor:help">ⓘ</span></td>${_blankCells()}</tr>`;
             _railPids.forEach(pid=>{
               const pname=_pNameOf(pid);
               // Product sub-header inside the rail section
@@ -13726,77 +13725,53 @@ function _renderSupplyViewInner(wrap){
               const _countRec=(type,ds)=>(DB.real_rail_daily||[]).find(rr=>rr.type===type&&rr.date===ds&&rr.facility_id===fac.id&&(!rr.product_id||rr.product_id===pid));
               const _cars=t=>Math.round((t||0)/_pulls.carCap);
               const _rowLbl=(label,unit,ttl)=>`<td title="${esc(ttl)}" style="${stickyLeft('var(--surface)',depth+3,'border-bottom:1px solid var(--border),')}color:${rc};font-size:9px">${label} <span style="font-size:7px;opacity:.55">${unit}</span></td>`;
-              // ① AVAILABLE TO PULL — cars at the railroad's yard after today's pull. A transit
-              // bar (nothing landed yet) or a bottom strip (cars at the yard, more rolling)
-              // shows the cars still on the railroad; click it → In-Transit popup.
-              h+=`<tr class="supsec-termRail">${_rowLbl('⇢ In Transit'+rcChip(fac.id,pid),'RAIL CARS @ YARD','Cars on the way to this terminal. Number = cars at the railroad yard, available to pull on a switch day; bar/strip = cars still rolling — click to view / edit the batches. 🚃 = the railcars SAP shows in transit: click to see them and unload. Dbl-click a cell to reconcile the physical count')}`;
+              // ① IN TRANSIT — cars on their way and not yet received, at the start of the day.
+              // Green cell = cars available at the terminal (the number; yellow bottom edge when
+              // more are rolling); yellow cell = only cars still rolling (the number). A switch
+              // day still ahead is an input: the cars wanted available at that switch, planned
+              // backward (as on the Rail Schedule).
+              h+=`<tr class="supsec-termRail">${_rowLbl('⇢ In Transit'+rcChip(fac.id,pid),'RAIL CARS','Cars on the way to this terminal and not yet received. Green = cars available at the terminal (yellow edge: more still rolling); yellow = cars still rolling, none there yet. Either can be received. Click a cell to see the railcars on that date; on a coming switch day, type the cars you want available and the departure is planned backward (dbl-click it for the railcars)')}`;
               months.forEach(mon=>{ const isCol=collapsed.has(mon.ym);
-                const lastA=_cars(_pulls.aplyT(pid,_simDayOf(mon.dates[mon.dates.length-1])));
-                h+=`<td title="cars at the rail yard at month end" style="border-left:2px solid rgba(var(--purple-rgb),.1);font-size:9px;color:${rc};text-align:center;padding:4px 6px;border-bottom:1px solid var(--border)">${lastA>0?lastA.toLocaleString():''}</td>`;
+                const lastA=_cars(_pulls.inTransitT(pid,_simDayOf(mon.dates[mon.dates.length-1])));
+                h+=`<td title="cars in transit at month end (available + rolling)" style="border-left:2px solid rgba(var(--purple-rgb),.1);font-size:9px;color:${rc};text-align:center;padding:4px 6px;border-bottom:1px solid var(--border)">${lastA>0?lastA.toLocaleString():''}</td>`;
                 if(!isCol) mon.dates.forEach(ds=>{
-                  const d=_simDayOf(ds), aCars=_cars(_pulls.aplyT(pid,d)), trCars=_cars(_pulls.transitT(pid,d));
-                  const dbl=`ondblclick="event.stopPropagation();showRailPlacementPopup('${fac.id}','${pid}','${ds}')"`;
-                  const click=trCars>0?`onclick="event.stopPropagation();showRailTransitPopup('${fac.id}','${pid}','${ds}')"`:'';
-                  const isReal=!!_countRec('railyard_count',ds);
-                  const ttl=`${pname} · ${aCars} cars at the rail yard ${ds}${isReal?' · actual count':''}`
-                    +(trCars>0?`\n${trCars} more still rolling — click to view / edit the batches`:'')+'\nDbl-click to reconcile the physical count';
-                  if(!(aCars>0)&&trCars>0){
-                    h+=`<td class="sup-day-${mon.ym}" ${dbl} ${click} title="${esc(ttl)}" style="cursor:pointer;padding:3px 2px;border-bottom:1px solid var(--border);${tdSty(ds)}"><div style="height:11px;background:rgba(var(--amber-rgb),.16);display:flex;align-items:center;justify-content:center;font-size:8px;color:var(--simulated);letter-spacing:.5px">⇥</div></td>`;
+                  const d=_simDayOf(ds), trCars=_cars(_pulls.transitT(pid,d));
+                  const open=`event.stopPropagation();rcCellOpen('${fac.id}','${pid}','${ds}',${trCars>0?1:0})`;
+                  if(_pulls.isPullDay(d)&&d>=_todayD){
+                    const carsOn=_cars(_pulls.onHandT(pid,d));
+                    const info=_railPullInfo(_pulls,_railArrAll,pid,d), carry=Math.max(0,carsOn-info.cars);
+                    const ttl=`${pname} · ${carsOn} cars available at the terminal on the ${ds} switch${info.cars>0?` (${carry} already there + ${info.cars} arriving)`:''}${trCars>0?` · ${trCars} more still rolling`:''} · planned`
+                      +_railPullTipLines(info,_pulls.carCap,true)+'\nDbl-click to see the railcars on this date';
+                    h+=`<td class="sup-day-${mon.ym}" ondblclick="${open}" title="${esc(ttl)}" style="cursor:cell;padding:1px 2px;border-bottom:1px solid var(--border);${tdSty(ds)};${_railTransitCellSty(carsOn,trCars)}${info.short>0?'box-shadow:inset 0 -2px 0 var(--red);':''}"><input class="rail-pull-cell" data-dest="${fac.id}" data-pid="${pid}" data-day="${d}" data-base="${carsOn}" data-carry="${carry}" value="${carsOn}" onchange="_rpPullTarget(this)" style="width:34px;background:transparent;border:none;color:${info.short>0?'var(--red)':'var(--text)'};font-family:var(--mono);font-size:9px;text-align:center;padding:3px 2px;outline:none;font-weight:400"></td>`;
                     return;
                   }
-                  const col=isReal?rcReal:(aCars>0?rc:'rgba(var(--purple-rgb),calc(var(--zero-k)*.25))');
-                  const strip=trCars>0?'box-shadow:inset 0 -3px 0 rgba(var(--amber-rgb),.35);':'';
-                  h+=`<td class="sup-day-${mon.ym} ${isReal?'cell-real':''}" ${dbl} ${click} title="${esc(ttl)}" style="cursor:${trCars>0?'pointer':'cell'};font-size:9px;color:${col};text-align:center;padding:4px 6px;border-bottom:1px solid var(--border);font-weight:${isReal?'700':'400'};${strip}${tdSty(ds)}">${aCars>0?aCars:(trCars>0?0:'')}</td>`; });
+                  const aCars=_cars(_pulls.availT(pid,d));
+                  if(!(aCars>0)&&!(trCars>0)){
+                    h+=`<td class="sup-day-${mon.ym}" onclick="${open}" title="No cars in transit — click to see the railcars on ${ds}" style="cursor:pointer;border-bottom:1px solid var(--border);${tdSty(ds)}"></td>`;
+                    return;
+                  }
+                  const ttl=`${pname} · ${ds}\n${aCars} car${aCars===1?'':'s'} available at the terminal · ${trCars} still rolling\nClick to see the railcars on this date`;
+                  h+=`<td class="sup-day-${mon.ym}" onclick="${open}" title="${esc(ttl)}" style="cursor:pointer;font-size:9px;color:var(--text);text-align:center;padding:4px 6px;border-bottom:1px solid var(--border);${tdSty(ds)};${_railTransitCellSty(aCars,trCars)}">${aCars>0?aCars:trCars}</td>`; });
               });
               h+=`</tr>`;
-              // ② PULLED TO LOCAL YARD — cars ON HAND at the local yard (carry-over + today's
-              // pull), a running balance: never an empty cell while cars wait to unload. A pull
-              // day ahead takes a typed target (the on-hand wanted after the pull; the pull =
-              // typed − carry is planned backward, as on the Rail Schedule).
-              h+=`<tr class="supsec-termRail">${_rowLbl('⇢ Pulled to local yard','RAIL CARS ON HAND','Cars on hand at the local yard (carried over + pulled on the switch day) — unloading into the silo starts the same day. Dbl-click a cell to reconcile the physical car count')}`;
-              months.forEach(mon=>{ const isCol=collapsed.has(mon.ym);
-                const mT=mon.dates.reduce((s,ds)=>s+_pulls.pulledT(pid,_simDayOf(ds)),0);
-                const mCars=mon.dates.reduce((s,ds)=>s+_cars(_pulls.pulledT(pid,_simDayOf(ds))),0);
-                h+=`<td title="${_fmtInt(Math.round(mT))} t pulled this month" style="border-left:2px solid rgba(var(--purple-rgb),.1);font-size:9px;color:${rc};text-align:center;padding:4px 6px;border-bottom:1px solid var(--border)">${mCars>0?mCars.toLocaleString():''}</td>`;
-                if(!isCol) mon.dates.forEach(ds=>{
-                  const d=_simDayOf(ds), tOn=_pulls.onHandT(pid,d), carsOn=_cars(tOn), tP=_pulls.pulledT(pid,d);
-                  const dbl=`ondblclick="event.stopPropagation();showRailPlacementPopup('${fac.id}','${pid}','${ds}')"`;
-                  if(!_pulls.isPullDay(d)&&!(carsOn>0)){
-                    h+=`<td class="sup-day-${mon.ym}" ${dbl} title="No cars at the local yard, not a pull day — dbl-click to reconcile the physical car count" style="cursor:cell;border-bottom:1px solid var(--border);${tdSty(ds)}"></td>`;
-                    return;
-                  }
-                  const info=_railPullInfo(_pulls,_railArrAll,pid,d);
-                  const pCars=info.cars, carry=Math.max(0,carsOn-pCars);
-                  const isReal=info.allReal||!!_countRec('localyard_count',ds)||!!_countRec('placed',ds);
-                  const col=info.short>0?'var(--red)':isReal?rcReal:(carsOn>0?rc:'rgba(var(--purple-rgb),calc(var(--zero-k)*.25))');
-                  const editable=_pulls.isPullDay(d)&&d>=_todayD;
-                  const ttl=`${pname} · ${carsOn} cars on hand at the local yard ${ds}${_pulls.isPullDay(d)&&pCars>0?` (${carry} carried + ${pCars} pulled)`:''}${isReal?' · actual':' · planned'} — unloading from the same day`
-                    +_railPullTipLines(info,_pulls.carCap,editable)+'\nDbl-click to reconcile the physical car count';
-                  if(editable){
-                    h+=`<td class="sup-day-${mon.ym} ${isReal?'cell-real':''}" ${dbl} title="${esc(ttl)}" style="cursor:cell;padding:1px 2px;border-bottom:1px solid var(--border);${info.short>0?'box-shadow:inset 0 -2px 0 var(--red);':''}${tdSty(ds)}"><input class="rail-pull-cell" data-dest="${fac.id}" data-pid="${pid}" data-day="${d}" data-base="${carsOn}" data-carry="${carry}" value="${carsOn}" onchange="_rpPullTarget(this)" style="width:34px;background:transparent;border:none;color:${col};font-family:var(--mono);font-size:9px;text-align:center;padding:3px 2px;outline:none;font-weight:${isReal?'700':'400'}"></td>`;
-                    return;
-                  }
-                  h+=`<td class="sup-day-${mon.ym} ${isReal?'cell-real':(ds<todayStr&&carsOn>0?'cell-gap':'')}" ${dbl} title="${esc(ttl)}" style="cursor:cell;font-size:9px;color:${col};text-align:center;padding:4px 6px;border-bottom:1px solid var(--border);font-weight:${isReal?'700':'400'};${tdSty(ds)}">${carsOn>0?carsOn:0}</td>`; });
-              });
-              h+=`</tr>`;
-              // ③ UNLOADED TO SILO — cars emptied into the silo per day (the unload rate caps
-              // the forecast; a real unloading entry shows bold). Dbl-click → Reconcile popup.
-              h+=`<tr class="supsec-termRail">${_rowLbl('⇢ Unloaded to silo','RAIL CARS','Cars unloaded from the local yard into the silo each day'+(_pulls.unloadRate?` (≤ ${_pulls.unloadRate} cars/day)`:'')+'. Dbl-click a cell to enter the real unloaded count')}`;
+              // ② RECEIVED — cars unloaded into the silo each day (real = railcars unloaded here
+              // or received in SAP). Click → the railcars on that date.
+              h+=`<tr class="supsec-termRail">${_rowLbl('⇢ Received','RAIL CARS','Cars received into the silo each day. Click a cell to see the railcars on that date')}`;
               months.forEach(mon=>{ const isCol=collapsed.has(mon.ym);
                 const mUT=mon.dates.reduce((s,ds)=>s+_pulls.unloadedT(pid,_simDayOf(ds)),0);
                 const mUC=mon.dates.reduce((s,ds)=>s+_cars(_pulls.unloadedT(pid,_simDayOf(ds))),0);
-                h+=`<td title="${_fmtInt(Math.round(mUT))} t unloaded this month" style="border-left:2px solid rgba(var(--purple-rgb),.1);font-size:9px;color:${rc};text-align:center;padding:4px 6px;border-bottom:1px solid var(--border)">${mUC>0?mUC.toLocaleString():''}</td>`;
+                h+=`<td title="${_fmtInt(Math.round(mUT))} t received this month" style="border-left:2px solid rgba(var(--purple-rgb),.1);font-size:9px;color:${rc};text-align:center;padding:4px 6px;border-bottom:1px solid var(--border)">${mUC>0?mUC.toLocaleString():''}</td>`;
                 if(!isCol) mon.dates.forEach(ds=>{
                   const d=_simDayOf(ds), uT=_pulls.unloadedT(pid,d), uCars=_cars(uT);
-                  const dbl=`ondblclick="event.stopPropagation();showRailPlacementPopup('${fac.id}','${pid}','${ds}')"`;
+                  const open=`event.stopPropagation();rcCellOpen('${fac.id}','${pid}','${ds}',0)`;
                   const isReal=_pulls.berths.some(b=>realUnloadTonnesBerthProdDay(b.id,pid,ds)>0);
                   if(!(uCars>0)&&!isReal){
-                    h+=`<td class="sup-day-${mon.ym}" ${dbl} title="Nothing unloaded — dbl-click to enter the real unloaded count" style="cursor:cell;border-bottom:1px solid var(--border);${tdSty(ds)}"></td>`;
+                    h+=`<td class="sup-day-${mon.ym}" onclick="${open}" title="Nothing received — click to see the railcars on ${ds}" style="cursor:pointer;border-bottom:1px solid var(--border);${tdSty(ds)}"></td>`;
                     return;
                   }
                   const col=isReal?rcReal:(uCars>0?rc:'rgba(var(--purple-rgb),calc(var(--zero-k)*.25))');
-                  const ttl=`${pname} · ${uCars} cars (${_fmtInt(Math.round(uT))} t) unloaded into the silo ${ds}${isReal?' · actual':' · planned'}\nDbl-click to enter the real unloaded count`;
-                  h+=`<td class="sup-day-${mon.ym} ${isReal?'cell-real':(ds<todayStr&&uCars>0?'cell-gap':'')}" ${dbl} title="${esc(ttl)}" style="cursor:cell;font-size:9px;color:${col};text-align:center;padding:4px 6px;border-bottom:1px solid var(--border);font-weight:${isReal?'700':'400'};${tdSty(ds)}">${uCars>0?uCars:0}</td>`; });
+                  const ttl=`${pname} · ${uCars} cars (${_fmtInt(Math.round(uT))} t) received into the silo ${ds}${isReal?' · actual':' · planned'}\nClick to see the railcars on this date`;
+                  h+=`<td class="sup-day-${mon.ym} ${isReal?'cell-real':(ds<todayStr&&uCars>0?'cell-gap':'')}" onclick="${open}" title="${esc(ttl)}" style="cursor:pointer;font-size:9px;color:${col};text-align:center;padding:4px 6px;border-bottom:1px solid var(--border);font-weight:${isReal?'700':'400'};${tdSty(ds)}">${uCars>0?uCars:0}</td>`; });
               });
               h+=`</tr>`;
             });
@@ -16038,8 +16013,20 @@ function railTerminalPulls(destFacId){
       return hist('railArrivedHistory',pid,d)>0.001?atY:Math.max(0,atY-_pulledT(pid,d)); },
     onHandT:(pid,d)=>hist('railYardHistory',pid,d)+_pulledT(pid,d),                  // at the LOCAL YARD once today's pull is in
     carryT:(pid,d)=>hist('railYardHistory',pid,d),                                   // carried over from yesterday (before the pull)
+    // The two rows the pages show — IN TRANSIT = every car on its way and not yet received, at
+    // the start of the day: availT (at the terminal: railroad yard + local yard) + transitT
+    // (still rolling). RECEIVED = unloadedT.
+    availT:(pid,d)=>hist('railAtRailyardHistory',pid,d)+hist('railYardHistory',pid,d),
+    inTransitT:(pid,d)=>hist('railTransitHistory',pid,d)+hist('railAtRailyardHistory',pid,d)+hist('railYardHistory',pid,d),
     unloadedT:(pid,d)=>hist('railUnloadedHistory',pid,d),                            // unloaded into the silo that day
   };
+}
+// The look of an In Transit cell, shared by the Supply page and the Rail Schedule — the pills'
+// colours: green = cars available at the terminal (the number), with a yellow bottom edge when
+// more are still rolling; yellow = nothing there yet, the number is the cars rolling.
+function _railTransitCellSty(aCars, trCars){
+  return aCars>0?`background:rgba(var(--green-rgb),.22);${trCars>0?'box-shadow:inset 0 -3px 0 rgba(var(--yellow-rgb),.95);':''}`
+        :trCars>0?'background:rgba(var(--yellow-rgb),.25);':'';
 }
 // One terminal pull cell, shared by the Rail Schedule and the Supply page so both show the same
 // number, status and explanation: the simulated cars pulled on day d, the arrival records behind
@@ -16064,7 +16051,7 @@ function _railPullTipLines(info, carCap, editable){
   if(info.ents.length||info.ignored.length) s+='\nFrom (origin — switch day the cars left):\n'+_railArrivalSourceText([...info.ents,...info.ignored],carCap);
   if(info.adj) s+=`\nYard count / placed record: ${info.adj>0?'+':''}${info.adj} cars`;
   if(info.short) s+=`\n⚠ ${info.short} planned car${info.short===1?'':'s'} not shipped — the origin is short`;
-  if(editable) s+='\nType the cars you want ON HAND after this pull (carry-over + pull) — the departure is planned backward from this switch';
+  if(editable) s+='\nType the cars you want available at the terminal on this switch (already there + arriving) — the departure is planned backward from it';
   return s;
 }
 // Cars available to push at origin switch d for product pid — the simulation's yard AFTER
@@ -16539,7 +16526,7 @@ function _railCampClearReal(dpId, dateStr){
 // The optional "spotted" field still records a rail-yard→local-yard move ('placed').
 function showRailPlacementPopup(facId, pid, ds){
   // Where the transfers detail file knows the cars, the car list is the yard: open it instead.
-  if(rcCovers(facId,pid)&&ds>=(DB.railcar_settings.cutover||'')){ rcShowInTransit(facId,pid); return; }
+  if(rcCovers(facId,pid)&&ds>=(DB.railcar_settings.cutover||'')){ rcShowInTransit(facId,pid,ds); return; }
   const fac=DB.facilities.find(f=>f.id===facId);
   const prod=DB.products.find(p=>p.id===pid);
   const railBerths=(DB.elements||[]).filter(e=>e.type==='berth'&&(e.props?.berth_type||'')==='Rail Receiving'
@@ -16875,7 +16862,7 @@ function _rtKey(e){
 }
 function showRailTransitPopup(destFacId, pid, ds){
   // Where the transfers detail file knows the cars, the arrows open the railcars themselves.
-  if(rcCovers(destFacId,pid)){ rcShowInTransit(destFacId,pid); return; }
+  if(rcCovers(destFacId,pid)){ rcShowInTransit(destFacId,pid,ds); return; }
   const fac=DB.facilities.find(f=>f.id===destFacId);
   const prod=DB.products.find(p=>p.id===pid);
   const dayN=_rtDayOf(ds);
@@ -17481,100 +17468,69 @@ function rpRender(){
     const tKey='d:'+destFacId;
     const _origNames=[...new Set(origins.map(o=>_facName(_railDpFacId(o.dp))))];
 
-    // RAIL ARRIVAL — three rows per product: AVAILABLE TO PULL (cars at the railroad's yard,
-    // with a transit bar while batches are rolling — click it to edit them), PULLED TO LOCAL
-    // YARD (cars on hand at the terminal's track: carry-over + the switch-day pull, capped by
-    // the local yard's room) and UNLOADED TO SILO (cars/day at the berth's unload rate,
-    // starting the day of the pull). Numbers are the simulation's (railTerminalPulls), so
-    // yard counts count and records the simulation never ships don't. A pull day that is
-    // still ahead is an input: type the cars you want on hand and the pull is planned
-    // backward (_rpPullTarget → the same confirmed pushes the ORIGINS rows edit).
+    // RAIL ARRIVAL — two rows per product: IN TRANSIT (cars not yet received: green = available
+    // at the terminal, yellow = still rolling) and RECEIVED (cars unloaded into the silo per
+    // day). Numbers are the simulation's (railTerminalPulls), so yard counts count and
+    // records the simulation never ships don't. The switch-day pull stays inside the
+    // simulation; a switch day still ahead is an input on the IN TRANSIT row: type the cars
+    // you want available at the terminal and the departure is planned backward
+    // (_rpPullTarget → the same confirmed pushes the ORIGINS rows edit). Click a cell → the
+    // railcars on that date.
     const pulls=railTerminalPulls(destFacId);
     const _todayD=todayDayOffset(), _todayStr=new Date()._ymd();
     const _realInv=new Set((DB.real_inventory_daily||[]).map(r=>r.silo_id+'|'+r.date));
     const _carsOf=t=>Math.round((t||0)/pulls.carCap);
     const _dowNm=d=>['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][_rpDow(d)];
-    // One pull cell: the CARS ON HAND at the local yard (carry-over + today's pull — a running
-    // balance, so cars waiting to unload never show as an empty cell). On a pull day still
-    // ahead the cell is an input: type the on-hand you want after the pull and the pull
-    // (typed − carry) is planned backward into the origin's pushes. _railPullInfo is shared
-    // with the Supply page's cells, so both pages agree.
-    const _pullCell=(pid,d)=>{
-      const tSty=_tpTdSty(d);
-      const ds=rpDayDate(d), pNm=_pName(pid);
-      // Dbl-click any day → Reconcile Rail Yard: the same popup (and records) as the Supply
-      // page's cells. On a pull day ahead, a single click still types a target.
-      const dbl=`ondblclick="event.stopPropagation();showRailPlacementPopup('${destFacId}','${pid}','${ds}')"`;
-      // Car list is the record here: a past day shows what was unloaded (row below), not a pull.
-      if(ds<_todayStr&&ds>=(DB.railcar_settings?.cutover||'9999')&&rcCovers(destFacId,pid))
-        return `<td ${dbl} title="Past day — see Unloaded for what was received; dbl-click for the railcars" style="${tSty||''}"></td>`;
-      const carsOn=_carsOf(pulls.onHandT(pid,d));
-      if(!pulls.isPullDay(d)&&!(carsOn>0))
-        return `<td ${dbl} title="No cars at the local yard, not a pull day — dbl-click to reconcile the physical car count" style="cursor:cell;${tSty||''}"></td>`;
-      const info=_railPullInfo(pulls,arrivals,pid,d), {tP,cars,short,allReal}=info;
-      const carry=Math.max(0,carsOn-cars);
-      const cls=short>0?'rp-over':allReal?'rp-real':(info.ents.length||cars>0)?'rp-committed':'rp-proposed';
-      const past=d<_todayD;
-      const ttl=`${pNm} — ${_dowNm(d)} ${ds.slice(5)}: ${carsOn} car${carsOn===1?'':'s'} on hand at the local yard`
-        +(pulls.isPullDay(d)&&cars>0?` (${carry} carried over + ${cars} pulled, ${Math.round(tP).toLocaleString()} t)`:'')
-        +`, unloading from today${pulls.unloadRate?` at ≤ ${pulls.unloadRate} cars/day`:''}`
-        +_railPullTipLines(info,pulls.carCap,!past&&pulls.isPullDay(d))+'\nDbl-click to reconcile the physical car count';
-      if(past||!pulls.isPullDay(d)){
-        const col=short>0?'var(--red)':allReal?'var(--teal)':carsOn>0?'var(--sky)':'var(--text-dim)';
-        return `<td class="${_srcC(ds,carsOn,allReal)}" ${dbl} title="${esc(ttl)}" style="cursor:cell;color:${col};${allReal?'font-weight:700;':''}${tSty}">${carsOn>0?carsOn:'—'}</td>`;
-      }
-      return `<td class="tp-col-switch" ${dbl} style="cursor:cell;${tSty||''}"><input type="number" min="0" step="1" value="${carsOn}" data-dest="${destFacId}" data-pid="${pid}" data-day="${d}" data-base="${carsOn}" data-carry="${carry}" title="${esc(ttl)}" onchange="_rpPullTarget(this)" class="rp-push-inp rp-pull-inp ${cls}"></td>`;
-    };
-    const _pullCellsFor=pid=>months.map(mon=>{const isCol=window._rpColapsed.has(mon.ym);
-      const monC=mon.days.reduce((s,d)=>s+_carsOf(pulls.pulledT(pid,d)),0);
-      const mTd=`<td class="logi-mcol" style="${_mTdSty}" title="cars pulled to the local yard this month">${monC>0?monC+' cars':'—'}</td>`;
-      return mTd+(isCol?[]:mon.days).map(d=>_pullCell(pid,d)).join('');
-    }).join('');
-    // AVAILABLE TO PULL (APLY) — cars sitting at the railroad's yard after today's pull, plus
-    // a transit bar while more cars are rolling: a full amber band when nothing has landed
-    // yet (no number — cars aren't available until transit ends; count lives in the
-    // tooltip and the In-Transit popup), a thin bottom strip under the number when cars are at
-    // the yard AND more are coming. Click the bar/strip → In-Transit popup (edit batches).
+    // IN TRANSIT — cars not yet received at the start of the day. Green cell = cars available
+    // at the terminal (the number; yellow bottom edge when more are rolling); yellow cell = only
+    // cars still rolling. A switch day still ahead is an input: the cars wanted available at
+    // that switch (already there + arriving), planned backward into the origin's pushes.
+    // _railPullInfo and _railTransitCellSty are shared with the Supply page, so both agree.
     const _aplyCell=(pid,d)=>{
       const tSty=_tpTdSty(d), ds=rpDayDate(d), pNm=_pName(pid);
-      const dbl=`ondblclick="event.stopPropagation();showRailPlacementPopup('${destFacId}','${pid}','${ds}')"`;
-      const aCars=_carsOf(pulls.aplyT(pid,d)), trCars=_carsOf(pulls.transitT(pid,d));
-      const click=trCars>0?`onclick="event.stopPropagation();showRailTransitPopup('${destFacId}','${pid}','${ds}')"`:'';
-      const real=!!(DB.real_rail_daily||[]).find(rr=>rr.type==='railyard_count'&&rr.date===ds&&rr.facility_id===destFacId&&(!rr.product_id||rr.product_id===pid));
-      const ttl=`${pNm} — ${_dowNm(d)} ${ds.slice(5)}: ${aCars} car${aCars===1?'':'s'} at the rail yard, available to pull${real?' · actual count':''}`
-        +(trCars>0?`\n${trCars} more car${trCars===1?'':'s'} still rolling — click to view / edit the batches in transit`:'')
-        +'\nDbl-click to reconcile the physical count';
-      if(!(aCars>0)&&trCars>0)
-        return `<td ${dbl} ${click} title="${esc(ttl)}" style="cursor:pointer;padding:3px 2px;${tSty||''}"><div style="height:12px;background:rgba(var(--amber-rgb),.16);display:flex;align-items:center;justify-content:center;font-family:var(--mono);font-size:8px;color:var(--simulated);letter-spacing:.5px">⇥</div></td>`;
-      if(!(aCars>0)&&!real)
-        return `<td ${dbl} title="${esc(ttl)}" style="cursor:cell;${tSty||''}"></td>`;
-      const col=real?'var(--teal)':'var(--simulated)';
-      const strip=trCars>0?'box-shadow:inset 0 -3px 0 rgba(var(--amber-rgb),.35);':'';
-      return `<td class="${_srcC(ds,aCars,real)}" ${dbl} ${click} title="${esc(ttl)}" style="cursor:${trCars>0?'pointer':'cell'};color:${col};${real?'font-weight:700;':''}${strip}${tSty}">${aCars}</td>`;
+      const trCars=_carsOf(pulls.transitT(pid,d));
+      const open=`event.stopPropagation();rcCellOpen('${destFacId}','${pid}','${ds}',${trCars>0?1:0})`;
+      if(pulls.isPullDay(d)&&d>=_todayD){
+        const carsOn=_carsOf(pulls.onHandT(pid,d));
+        const info=_railPullInfo(pulls,arrivals,pid,d), {tP,cars,short,allReal}=info;
+        const carry=Math.max(0,carsOn-cars);
+        const cls=short>0?'rp-over':allReal?'rp-real':(info.ents.length||cars>0)?'rp-committed':'rp-proposed';
+        const ttl=`${pNm} — ${_dowNm(d)} ${ds.slice(5)}: ${carsOn} car${carsOn===1?'':'s'} available at the terminal on this switch`
+          +(cars>0?` (${carry} already there + ${cars} arriving, ${Math.round(tP).toLocaleString()} t)`:'')
+          +(trCars>0?` · ${trCars} more still rolling`:'')
+          +_railPullTipLines(info,pulls.carCap,true)+'\nDbl-click to see the railcars on this date';
+        return `<td class="tp-col-switch" ondblclick="${open}" style="cursor:cell;${tSty||''};${_railTransitCellSty(carsOn,trCars)}"><input type="number" min="0" step="1" value="${carsOn}" data-dest="${destFacId}" data-pid="${pid}" data-day="${d}" data-base="${carsOn}" data-carry="${carry}" title="${esc(ttl)}" onchange="_rpPullTarget(this)" class="rp-push-inp rp-pull-inp ${cls}"></td>`;
+      }
+      const aCars=_carsOf(pulls.availT(pid,d));
+      if(!(aCars>0)&&!(trCars>0))
+        return `<td onclick="${open}" title="No cars in transit — click to see the railcars on this date" style="cursor:pointer;${tSty||''}"></td>`;
+      const ttl=`${pNm} — ${_dowNm(d)} ${ds.slice(5)}: ${aCars} car${aCars===1?'':'s'} available at the terminal · ${trCars} still rolling`
+        +'\nClick to see the railcars on this date';
+      return `<td onclick="${open}" title="${esc(ttl)}" style="cursor:pointer;color:var(--text);${tSty||''};${_railTransitCellSty(aCars,trCars)}">${aCars>0?aCars:trCars}</td>`;
     };
     const _aplyCellsFor=pid=>months.map(mon=>{const isCol=window._rpColapsed.has(mon.ym);
-      const lastA=_carsOf(pulls.aplyT(pid,mon.days[mon.days.length-1]));
-      const mTd=`<td class="logi-mcol" style="${_mTdSty}" title="cars at the rail yard at month end">${lastA>0?lastA+' cars':'—'}</td>`;
+      const lastA=_carsOf(pulls.inTransitT(pid,mon.days[mon.days.length-1]));
+      const mTd=`<td class="logi-mcol" style="${_mTdSty}" title="cars in transit at month end (available + rolling)">${lastA>0?lastA+' cars':'—'}</td>`;
       return mTd+(isCol?[]:mon.days).map(d=>_aplyCell(pid,d)).join('');
     }).join('');
-    // UNLOADED TO SILO — cars emptied into the silo per day (forecast from the unload rate,
-    // bold when the day has a real unloading entry). Dbl-click → the same Reconcile popup.
-    const _unlCell=(pid,d)=>{
+    // RECEIVED — cars unloaded into the silo per day (bold when the day has a real unloading
+    // entry: railcars unloaded here or received in SAP). Click → the railcars on that date.
+    const _recvCell=(pid,d)=>{
       const tSty=_tpTdSty(d), ds=rpDayDate(d), pNm=_pName(pid);
-      const dbl=`ondblclick="event.stopPropagation();showRailPlacementPopup('${destFacId}','${pid}','${ds}')"`;
+      const open=`event.stopPropagation();rcCellOpen('${destFacId}','${pid}','${ds}',0)`;
       const uT=pulls.unloadedT(pid,d), uCars=_carsOf(uT);
       const real=pulls.berths.some(b=>realUnloadTonnesBerthProdDay(b.id,pid,ds)>0);
       if(!(uCars>0)&&!real)
-        return `<td ${dbl} title="Nothing unloaded — dbl-click to enter the real unloaded count" style="cursor:cell;${tSty||''}"></td>`;
-      const ttl=`${pNm} — ${_dowNm(d)} ${ds.slice(5)}: ${uCars} car${uCars===1?'':'s'} (${Math.round(uT).toLocaleString()} t) unloaded into the silo${real?' · actual':''}`
-        +'\nDbl-click to enter the real unloaded count';
+        return `<td onclick="${open}" title="Nothing received — click to see the railcars on this date" style="cursor:pointer;${tSty||''}"></td>`;
+      const ttl=`${pNm} — ${_dowNm(d)} ${ds.slice(5)}: ${uCars} car${uCars===1?'':'s'} (${Math.round(uT).toLocaleString()} t) received into the silo${real?' · actual':''}`
+        +'\nClick to see the railcars on this date';
       const col=real?'var(--teal)':'var(--simulated)';
-      return `<td class="${_srcC(ds,uCars,real)}" ${dbl} title="${esc(ttl)}" style="cursor:cell;color:${col};${real?'font-weight:700;':''}${tSty}">${uCars>0?uCars:0}</td>`;
+      return `<td class="${_srcC(ds,uCars,real)}" onclick="${open}" title="${esc(ttl)}" style="cursor:pointer;color:${col};${real?'font-weight:700;':''}${tSty}">${uCars>0?uCars:0}</td>`;
     };
-    const _unlCellsFor=pid=>months.map(mon=>{const isCol=window._rpColapsed.has(mon.ym);
+    const _recvCellsFor=pid=>months.map(mon=>{const isCol=window._rpColapsed.has(mon.ym);
       const monC=mon.days.reduce((s,d)=>s+_carsOf(pulls.unloadedT(pid,d)),0);
-      const mTd=`<td class="logi-mcol" style="${_mTdSty}" title="cars unloaded this month">${monC>0?monC+' cars':'—'}</td>`;
-      return mTd+(isCol?[]:mon.days).map(d=>_unlCell(pid,d)).join('');
+      const mTd=`<td class="logi-mcol" style="${_mTdSty}" title="cars received this month">${monC>0?monC+' cars':'—'}</td>`;
+      return mTd+(isCol?[]:mon.days).map(d=>_recvCell(pid,d)).join('');
     }).join('');
     // Which origin(s) ship a product here — shown on its line.
     const _arrFrom=pid=>[...new Set(origins.filter(o=>railDpProducts(o.dp).includes(pid)).map(o=>_facName(_railDpFacId(o.dp))))];
@@ -17639,19 +17595,17 @@ function rpRender(){
       const silos=_silosOf(pid), silo0=silos[0];
       const _cap=(cls,label,unit,hue,o={})=>`${_tr(`rp-sec rp-caps rp-d ${cls}`,pP,o.key)}${_lbl(3,`${label}${_meta(unit)}`,{hue,...o})}`;
       destRows.push(`${_tr('rp-sec rp-d rp-hdr-blank',['dest',tKey],pKey)}${_lbl(2,`${_pChip(pid)}${esc(silo0?silo0.name:_pName(pid))}${_meta((from.length?'← '+esc(from.join(' · ')):'')+(silo0?'':(from.length?' · ':'')+'no silo'))}`,
-        {key:pKey,title:`${_pName(pid)} at ${destFac?.name||destFacId} — click to show/hide inventory, demand and pulls`})}${_blankCells()}</tr>`);
+        {key:pKey,title:`${_pName(pid)} at ${destFac?.name||destFacId} — click to show/hide inventory, demand and railcars`})}${_blankCells()}</tr>`);
       silos.forEach(silo=>destRows.push(`${_cap('tp-row-inv','Inventory',silos.length>1?esc(silo.name)+' · t':'t',HUE_INV,
         {title:`${silo.name} — inventory at the start of the day (t)`})}${_invCellsFor(silo)}</tr>`));
       const els=demEls.filter(el=>_demElMatchesProd(el,pid));
       destRows.push(`${_cap('tp-row-dem','Demand',els.length?'total · t':'t',HUE_DEM,
         els.length?{key:dKey,title:`${_pName(pid)} demand at ${destFac?.name||destFacId} — click to show/hide its ${els.length} demand point${els.length===1?'':'s'}`}:{})}${_demCellsFor(els)}</tr>`);
       els.forEach(el=>destRows.push(`${_tr('rp-leaf rp-d tp-row-dem',[...pP,dKey])}${_lbl(4,`${esc(el.name||el.id)}${_meta('t')}`,{hue:HUE_DEM})}${_demCellsFor([el])}</tr>`));
-      destRows.push(`${_cap('tp-row-arrival','In Transit'+rcChip(destFacId,pid),'cars @ rail yard',HUE_RAIL,
-        {title:`${_pName(pid)} cars on the way to ${destFac?.name||destFacId}. Number = cars at the railroad's yard, available to pull; bar/strip = cars still rolling — click it to view or edit the batches. 🚃 = the railcars SAP shows in transit: click to see them and unload.`})}${_aplyCellsFor(pid)}</tr>`);
-      destRows.push(`${_cap('tp-row-arrival','Pulled to local yard','cars on hand',HUE_RAIL,
-        {title:`${_pName(pid)} cars on hand at the ${destFac?.name||destFacId} local yard (carry-over + pull). Type into a coming switch to plan the departure backward.`})}${_pullCellsFor(pid)}</tr>`);
-      destRows.push(`${_cap('tp-row-arrival','Unloaded to silo','cars',HUE_RAIL,
-        {title:`${_pName(pid)} cars unloaded into the ${destFac?.name||destFacId} silo per day${pulls.unloadRate?` (≤ ${pulls.unloadRate} cars/day)`:''}.`})}${_unlCellsFor(pid)}</tr>`);
+      destRows.push(`${_cap('tp-row-arrival','In Transit'+rcChip(destFacId,pid),'cars',HUE_RAIL,
+        {title:`${_pName(pid)} cars on the way to ${destFac?.name||destFacId} and not yet received. Green = available at the terminal (yellow edge: more still rolling); yellow = still rolling, none there yet. Either can be received. Click a cell to see the railcars on that date; type into a coming switch to plan the departure backward.`})}${_aplyCellsFor(pid)}</tr>`);
+      destRows.push(`${_cap('tp-row-arrival','Received','cars',HUE_RAIL,
+        {title:`${_pName(pid)} cars received into the ${destFac?.name||destFacId} silo per day. Click a cell to see the railcars on that date.`})}${_recvCellsFor(pid)}</tr>`);
     });
   });
   // destRows are assigned into the single merged table at the end (after origin rows).
@@ -17920,8 +17874,8 @@ function rpRender(){
     <span style="opacity:.7">▣ AVAILABLE:</span>
     <span>type the cars really standing in the yard at a switch; blank the cell to undo</span>
     <span style="opacity:.35">|</span>
-    <span style="opacity:.7">PULLED TO LOCAL YARD:</span>
-    <span>cars a terminal pulls on its switch day — type into a coming switch to plan the departure backward
+    <span style="opacity:.7">IN TRANSIT:</span>
+    <span>green = cars available at a terminal, yellow = still rolling — click a cell for the railcars on that date; type into a coming switch to plan the departure backward
       (<span style="color:var(--red)">red</span> = the origin can't supply it)</span>`;
 }
 
@@ -31762,17 +31716,47 @@ function _rcOverlay(html, border, maxW){
   ov.innerHTML=`<div style="background:var(--surface);border:1px solid ${border||'var(--sky)'};padding:18px;border-radius:6px;max-width:${maxW||'860px'};width:94%;max-height:90vh;overflow:auto;box-shadow:0 8px 32px rgba(0,0,0,.6)">${html}</div>`;
   ov.style.display='flex';
 }
-function rcShowInTransit(facId, pid){
-  window._rcDlg={facId, pid:pid||'', sel:new Set()};
+// date (optional) = the day of the cell that was clicked: the dialog then lists the cars as of
+// that date — in transit on it, and received on it or after it having shipped before.
+function rcShowInTransit(facId, pid, date){
+  window._rcDlg={facId, pid:pid||'', sel:new Set(), date:date||''};
   _rcDlgRender();
+}
+// A rail cell of the Supply page or the Rail Schedule was clicked.
+function rcCellOpen(facId, pid, ds, rolling){
+  if(rolling) showRailTransitPopup(facId,pid,ds); else showRailPlacementPopup(facId,pid,ds);
+}
+// The cars of a terminal as of a date. In transit: the ones still not received (a past date
+// leaves out cars shipped after it), coloured for that date when it is ahead (green = at the
+// terminal by then). Received: on that date, or later having shipped by it.
+function rcCarsOn(facId, pid, date){
+  const today=_rcToday(), ref=date>today?date:today;
+  return rcCars().filter(c=>c.dest_facility_id===facId&&(!pid||c.product_id===pid)&&(
+      c.state==='transit'?(date>=today||!c.ship_date||c.ship_date<=date)
+     :c.state==='received'?(!!c.recv_date&&c.recv_date>=date&&(c.recv_date===date||!c.ship_date||c.ship_date<=date)):false))
+    .map(c=>c.state==='transit'?{...c, colour:c.eta&&ref>=c.eta?'green':'yellow'}:c);
+}
+function _rcDlgDay(n){
+  const ctx=window._rcDlg; if(!ctx) return;
+  ctx.date=n?_rcAddDays(ctx.date||_rcToday(),n):''; ctx.sel.clear(); _rcDlgRender();
 }
 function _rcDlgRender(){
   const ctx=window._rcDlg; if(!ctx) return;
   const fac=(DB.facilities||[]).find(f=>f.id===ctx.facId);
   const pn=id=>(DB.products||[]).find(p=>p.id===id)?.name||id||'—';
-  const cars=rcCarsAt(ctx.facId, ctx.pid, !!ctx.recv), nRecv=rcCarsAt(ctx.facId, ctx.pid, true).length-rcCarsAt(ctx.facId, ctx.pid).length, review=rcReviewAt(ctx.facId).filter(c=>!ctx.pid||c.product_id===ctx.pid);
+  const all=rcCarsAt(ctx.facId, ctx.pid, true), base=ctx.date?rcCarsOn(ctx.facId, ctx.pid, ctx.date):all.filter(c=>c.state==='transit');
+  const cars=ctx.recv?base.concat(all.filter(c=>!base.some(b=>b.id===c.id))):base, nRecv=all.filter(c=>c.state==='received').length, review=rcReviewAt(ctx.facId).filter(c=>!ctx.pid||c.product_id===ctx.pid);
   const can=rcCanUnload(ctx.facId), m=DB.railcars_meta||{};
   [...ctx.sel].forEach(id=>{ if(!cars.some(c=>c.id===id)) ctx.sel.delete(id); });
+  const nTr=cars.filter(c=>c.state==='transit').length, nGr=cars.filter(c=>c.state==='transit'&&c.colour==='green').length,
+    nRc=ctx.date?cars.filter(c=>c.state==='received'&&c.recv_date===ctx.date).length:0;
+  // What the simulation shows in the cell that was clicked, to compare with the car list.
+  let simLine='';
+  if(ctx.date&&ctx.pid&&S.simResults&&S.simCfg?.start_date){
+    const pl=railTerminalPulls(ctx.facId), d=Math.round((new Date(ctx.date+'T12:00:00')-new Date(S.simCfg.start_date+'T12:00:00'))/864e5)+1;
+    if(pl.hasSim&&d>=1){ const k=x=>Math.round((x||0)/pl.carCap);
+      simLine=`<div style="color:var(--text-dim);margin-top:2px">The Roll's cells on this date: ${k(pl.availT(ctx.pid,d))} available · ${k(pl.transitT(ctx.pid,d))} still rolling · ${k(pl.unloadedT(ctx.pid,d))} received</div>`; }
+  }
   // one line per departure × origin × product × expected arrival
   const groups=new Map();
   cars.forEach(c=>{ const k=(c.state==='received'?['~',c.recv_date||'',c.unloaded?'u':'s']:['',c.eta||'',c.dep||'']).concat([c.origin_name,c.product_id]).join('|');
@@ -31786,19 +31770,20 @@ function _rcDlgRender(){
   const rows=[...groups.values()].sort((a,b)=>(a.c.state==='received')-(b.c.state==='received')||(a.c.state==='received'?String(b.c.recv_date).localeCompare(String(a.c.recv_date)):0)||String(a.c.eta).localeCompare(String(b.c.eta))||String(a.c.dep).localeCompare(String(b.c.dep)))
     .map(g=>`<tr>${td(_rcFmt(g.c.dep),'white-space:nowrap')}${td(esc(g.c.origin_name||g.c.send_plant))}${td(esc(fac?.name||g.c.dest_name))}${td(esc(pn(g.c.product_id)))}`
       +`${td(g.c.state==='received'?'<span style="color:var(--text-dim)">'+(g.c.unloaded?'unloaded ':'received ')+_rcFmt(g.c.recv_date)+'</span>':_rcFmt(g.c.eta),'white-space:nowrap')}${td(String(g.list.length),'text-align:center')}${td(g.list.map(pill).join(''))}</tr>`).join('');
-  const legend=[['yellow','In transit, before its expected switch day'],['green','In transit, available to unload']].concat(ctx.recv?[['black','Received / unloaded']]:[])
+  const legend=[['yellow','In transit, before its expected switch day'],['green','In transit, available to unload']].concat(cars.some(c=>c.state==='received')?[['black','Received / unloaded']]:[])
     .map(([k,t])=>`<span><span style="${_rcPillSty({colour:k})}cursor:default;padding:1px 7px">&nbsp;</span>${t}</span>`).join('');
   let h=`<div style="font-family:var(--mono);font-size:9px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:8px">
-      <div><div style="font-size:11px;font-weight:700">🚃 In Transit to ${esc(fac?.name||ctx.facId)}</div>
-        <div style="color:var(--text-dim);margin-top:2px">${ctx.pid?esc(pn(ctx.pid))+' · ':''}${cars.filter(c=>c.state==='transit').length} car(s) in transit · SAP file of ${esc(m.file_written||'—')}</div></div>
+      <div><div style="font-size:11px;font-weight:700">🚃 Railcars to ${esc(fac?.name||ctx.facId)}${ctx.date?' on '+esc(_rcFmt(ctx.date)):' — in transit'}
+          <span style="font-weight:400;margin-left:10px;white-space:nowrap">${ctx.date?`<a href="#" onclick="_rcDlgDay(-1);return false" title="Day before" style="color:var(--teal);text-decoration:none">◀</a> <a href="#" onclick="_rcDlgDay(1);return false" title="Day after" style="color:var(--teal);text-decoration:none">▶</a> · <a href="#" onclick="_rcDlgDay(0);return false" title="Every car in transit now, whatever the date" style="color:var(--teal)">all dates</a>`:''}</span></div>
+        <div style="color:var(--text-dim);margin-top:2px">${ctx.pid?esc(pn(ctx.pid))+' · ':''}${nTr} car(s) in transit (${nGr} available · ${nTr-nGr} not at the terminal yet)${ctx.date?` · ${nRc} received on this date`:''} · SAP file of ${esc(m.file_written||'—')}</div>${simLine}</div>
       <button onclick="closeCampaignPopup()" title="Close (Esc)" style="background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:16px;line-height:1">✕</button>
     </div>
     <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;color:var(--text-dim);margin-bottom:8px">${legend}<span style="opacity:.7">Colours are a guide — any car in transit can be unloaded.</span>
-      <label style="margin-left:auto;cursor:pointer;white-space:nowrap" title="Also list the cars already received: unloaded here, or received in SAP"><input type="checkbox" ${ctx.recv?'checked':''} onchange="window._rcDlg.recv=this.checked;_rcDlgRender()" style="vertical-align:-2px"> Show received (${nRecv})</label></div>
+      <label style="margin-left:auto;cursor:pointer;white-space:nowrap" title="Also list the cars already received: unloaded here, or received in SAP"><input type="checkbox" ${ctx.recv?'checked':''} onchange="window._rcDlg.recv=this.checked;_rcDlgRender()" style="vertical-align:-2px"> ${ctx.date?'Show every received car':'Show received'} (${nRecv})</label></div>
     <div style="display:flex;gap:16px;align-items:flex-start"><div style="flex:1;min-width:0">
     <table style="width:100%;border-collapse:collapse"><thead><tr>${th('Departure')}${th('Origin')}${th('Destination')}${th('Product')}${th('Est. arrival')}${th('Cars')}${th('Railcars')}</tr></thead>
-      <tbody>${rows||`<tr><td colspan="7" style="padding:14px;color:var(--text-dim)">${(DB.railcars||[]).length?'No cars in transit to this terminal.':'No transfers detail file read yet — bind Avila_Transfers_Detail.xlsx under Data Sources › Real Transfers.'}</td></tr>`}</tbody></table>`;
+      <tbody>${rows||`<tr><td colspan="7" style="padding:14px;color:var(--text-dim)">${(DB.railcars||[]).length?(ctx.date?'No railcars in transit or received at this terminal on this date.':'No cars in transit to this terminal.'):'No transfers detail file read yet — bind Avila_Transfers_Detail.xlsx under Data Sources › Real Transfers.'}</td></tr>`}</tbody></table>`;
   if(review.length){
     h+=`<div style="margin-top:12px;border-left:2px solid var(--amber);padding-left:8px">
       <div style="font-weight:700;margin-bottom:3px">Shipped before the cut-over (${esc(DB.railcar_settings.cutover||'')}) and still In Transit in SAP — ${review.length} car(s)</div>
@@ -31864,7 +31849,7 @@ function _rcPanelRender(){
       <div><div class="fl">Product</div><div style="padding:4px 0">${esc(pn)}</div></div>
       <div><div class="fl">Tonnes${single?'':' (SAP, per car)'}</div>${single?`<input class="fi" id="rc-t1" type="number" min="0" step="0.01" value="${c0.qty_t!=null?c0.qty_t:''}" style="width:80px">`:`<div style="padding:4px 0">${_fmtInt(Math.round(tot))} t in ${cars.length} cars</div>`}</div>
       <div style="grid-column:1/3"><div class="fl">Silo</div>${sel('rc-s1')}</div>
-      <div><div class="fl">Unload date</div><input class="fi" id="rc-date" type="date" value="${_rcToday()}" max="${_rcToday()}"></div>
+      <div><div class="fl">Unload date</div><input class="fi" id="rc-date" type="date" value="${ctx.date&&ctx.date<_rcToday()?ctx.date:_rcToday()}" max="${_rcToday()}"></div>
       ${single?`<div><div class="fl">Expected arrival</div><input class="fi" id="rc-eta" type="date" value="${c0.eta||''}" onchange="_rcDlgEta('${esc(c0.id)}',this.value)" title="Calculated: ${esc(c0.eta_calc||'—')}. Change it when the car is early or late."></div>`:''}
     </div>
     ${single?`<div id="rc-split" style="display:none;gap:8px 10px;flex-wrap:wrap;align-items:flex-end;margin-top:8px">
