@@ -34663,12 +34663,14 @@ function _rdFacilityModel(facId){
 // pills (tap = undo). State: window._rdRc {key: fac|date, assign:{carId:'inv|silo'}, sel:Set}.
 function _rdRcState(facId, dateStr){
   const k=facId+'|'+dateStr;
-  if(!window._rdRc||window._rdRc.key!==k) window._rdRc={key:k,assign:{},sel:new Set()};
+  if(!window._rdRc||window._rdRc.key!==k) window._rdRc={key:k,assign:{},sel:new Set(),tons:{}};
   return window._rdRc;
 }
 function _rdRcPending(){ return Object.keys(window._rdRc?.assign||{}).length; }
 // A pending car is assigned to one silo ('inv|silo') or split over two ({parts:[{v,t},{v,t}]}).
-function _rdRcParts(st, c){ const a=st.assign[c.id]; return !a?[]:typeof a==='string'?[{v:a,t:c.qty_t||0}]:a.parts; }
+function _rdRcParts(st, c){ const a=st.assign[c.id]; return !a?[]:typeof a==='string'?[{v:a,t:_rdRcT(st,c)}]:a.parts; }
+// Tonnes of a car on the form: what the user typed for it, else SAP's quantity.
+function _rdRcT(st, c){ const t=st.tons&&st.tons[c.id]; return t!=null?t:(c.qty_t||0); }
 function _rdRcSectionHTML(facId, dateStr, pid, pName){
   const open=rcCarsAt(facId,pid).some(c=>c.colour==='green');
   return `<div class="rd-section-header${open?'':' collapsed'}" onclick="toggleRdSection(this)">
@@ -34687,11 +34689,11 @@ function _rdRcDraw(box){
   const pool=transit.filter(c=>!st.assign[c.id]);
   const saved=all.filter(c=>c.unloaded&&c.unloads.some(u=>u.date===dateStr));
   const opts=_railUnloadSiloOptions(facId,pid);
-  const pill=(c,kind,partT)=>{ const noT=c.qty_t==null;
+  const pill=(c,kind,partT)=>{ const ed=kind!=='saved'&&st.tons[c.id]!=null, noT=c.qty_t==null&&!ed;
     const sty=kind==='saved'?_rcPillSty({colour:'black'}):_rcPillSty(c,kind==='pool'&&st.sel.has(c.id))+(kind==='pending'?'border-style:dashed;':'');
-    const tip=`${c.car||c.delivery_no} · ${noT?'no tonnes in the file — unload it from the In Transit cars':c.qty_t+' t'} · delivery ${c.delivery_no}`
+    const tip=`${c.car||c.delivery_no} · ${noT?'no tonnes in the file — tap it and type them':ed?st.tons[c.id]+' t (typed; SAP '+(c.qty_t!=null?c.qty_t+' t':'none')+')':c.qty_t+' t'} · delivery ${c.delivery_no}`
       +(kind==='saved'?'\nUnloaded — tap to undo':kind==='pending'?'\nWill be unloaded on Save — tap to take it back':`\nExpected ${c.eta||'—'}`);
-    return `<span title="${esc(tip)}" style="${sty}font-size:10px;padding:4px 9px;${noT&&kind==='pool'?'opacity:.45;':''}" onclick="event.stopPropagation();_rdRcPick(this,'${esc(c.id)}','${kind}')">${esc(c.car||c.delivery_no)}${partT!=null?' · '+partT+' t':''}</span>`; };
+    return `<span title="${esc(tip)}" style="${sty}font-size:10px;padding:4px 9px;${noT&&kind==='pool'?'opacity:.45;':''}" onclick="event.stopPropagation();_rdRcPick(this,'${esc(c.id)}','${kind}')">${esc(c.car||c.delivery_no)}${partT!=null?' · '+partT+' t':ed&&kind==='pending'?' · '+st.tons[c.id]+' t':''}</span>`; };
   const lbl=t=>`<div style="color:var(--text-dim);margin:8px 0 3px">${t}</div>`;
   let h='';
   const green=pool.filter(c=>c.colour==='green'), yellow=pool.filter(c=>c.colour!=='green');
@@ -34699,13 +34701,15 @@ function _rdRcDraw(box){
   if(green.length) h+=lbl(`At the terminal · ${green.length} car${green.length===1?'':'s'}${can?' · tap the ones you emptied':''}`)+`<div>${green.map(c=>pill(c,'pool')).join('')}</div>`;
   const byEta={}; yellow.forEach(c=>(byEta[c.eta||'']=byEta[c.eta||'']||[]).push(c));
   Object.keys(byEta).sort().forEach(e=>{ h+=lbl(`Due ${_rcFmt(e)} · ${byEta[e].length} car${byEta[e].length===1?'':'s'} · can be unloaded early`)+`<div>${byEta[e].map(c=>pill(c,'pool')).join('')}</div>`; });
-  const selCars=pool.filter(c=>st.sel.has(c.id)), selT=selCars.reduce((a,c)=>a+(c.qty_t||0),0);
+  const selCars=pool.filter(c=>st.sel.has(c.id)), selT=selCars.reduce((a,c)=>a+_rdRcT(st,c),0);
   const lnk='color:var(--text-dim);font-weight:400;margin-left:6px';
   const armed=selCars.length>0||!!spCar;
   h+=`<div style="margin:10px 0 2px;line-height:1.9;${armed?'color:var(--sky);font-weight:700':'color:var(--text-dim)'}">${spCar
-      ?`Split ${esc(spCar.car||spCar.delivery_no)} · ${spCar.qty_t} t: <input type="text" inputmode="decimal" value="${sp.t1}" onclick="event.stopPropagation()" onchange="_rdRcSplitT(this)" ${sp.first?'disabled':''} style="width:58px;padding:2px 4px;font-family:var(--mono);font-size:10px;background:var(--surface);color:var(--text);border:1px solid var(--border2);text-align:right"> t to the first silo — ${sp.first?`now tap the second silo, it gets ${Math.round((spCar.qty_t-sp.t1)*100)/100} t`:'tap the first silo'} <a href="#" onclick="event.stopPropagation();_rdRcClear(this);return false" style="${lnk}">cancel</a>`
+      ?`Split ${esc(spCar.car||spCar.delivery_no)} · ${_rdRcT(st,spCar)} t: <input type="text" inputmode="decimal" value="${sp.t1}" onclick="event.stopPropagation()" onchange="_rdRcSplitT(this)" ${sp.first?'disabled':''} style="width:58px;padding:2px 4px;font-family:var(--mono);font-size:10px;background:var(--surface);color:var(--text);border:1px solid var(--border2);text-align:right"> t to the first silo — ${sp.first?`now tap the second silo, it gets ${Math.round((_rdRcT(st,spCar)-sp.t1)*100)/100} t`:'tap the first silo'} <a href="#" onclick="event.stopPropagation();_rdRcClear(this);return false" style="${lnk}">cancel</a>`
       :selCars.length
-      ?`${selCars.length} car${selCars.length===1?'':'s'} selected · ${_fmtInt(Math.round(selT))} t — now tap the silo${selCars.length===1&&opts.length>1?` <a href="#" onclick="event.stopPropagation();_rdRcSplit(this);return false" style="color:var(--teal);font-weight:400;margin-left:6px">split between two silos</a>`:''} <a href="#" onclick="event.stopPropagation();_rdRcClear(this);return false" style="${lnk}">clear</a>`
+      ?(selCars.length===1
+        ?`${esc(selCars[0].car||selCars[0].delivery_no)} · <input type="text" inputmode="decimal" value="${_rdRcT(st,selCars[0])||''}" placeholder="tonnes" title="Tonnes unloaded from this car — SAP: ${selCars[0].qty_t!=null?selCars[0].qty_t+' t':'none'}" onclick="event.stopPropagation()" onchange="_rdRcTonsEdit(this,'${esc(selCars[0].id)}')" style="width:62px;padding:2px 4px;font-family:var(--mono);font-size:10px;background:var(--surface);color:var(--text);border:1px solid var(--border2);text-align:right"> t`
+        :`${selCars.length} cars selected · ${_fmtInt(Math.round(selT))} t`)+` — now tap the silo${selCars.length===1&&opts.length>1?` <a href="#" onclick="event.stopPropagation();_rdRcSplit(this);return false" style="color:var(--teal);font-weight:400;margin-left:6px">split between two silos</a>`:''} <a href="#" onclick="event.stopPropagation();_rdRcClear(this);return false" style="${lnk}">clear</a>`
       :(opts.length?'Silos':'No silo downstream of the rail berth takes this product (Topology).')}</div>`;
   let nPend=0, tPend=0;
   opts.forEach(o=>{
@@ -34715,7 +34719,7 @@ function _rdRcDraw(box){
     try{ if(o.cap>0){ const el=getEl(o.inv), ss=invSilos(el);
       if(o.silo){ const i=ss.findIndex(x=>x.id===o.silo), lv=inventorySilosAt(o.inv,dateStr,pid)[i]; if(lv&&lv.real) free=o.cap-lv.t; }   // only from a real silo reading
       else { const rec=(DB.real_inventory_daily||[]).find(r=>r.date===dateStr&&r.silo_id===o.inv&&r.product_id===pid); if(rec) free=o.cap-(parseFloat(rec.eod_volume_t)||0); } } }catch(e){}
-    const over=free!=null&&(addT+(spCar&&!isFirst?(sp.first?spCar.qty_t-sp.t1:sp.t1):selCars.length?selT:0))>free;
+    const over=free!=null&&(addT+(spCar&&!isFirst?(sp.first?_rdRcT(st,spCar)-sp.t1:sp.t1):selCars.length?selT:0))>free;
     h+=`<div onclick="_rdRcDrop(this,'${esc(o.v)}')" style="display:grid;grid-template-columns:118px minmax(0,1fr) 56px;gap:8px;align-items:center;padding:6px 8px;margin-top:5px;border-radius:3px;cursor:${armed&&!isFirst?'pointer':'default'};border:1px ${armed&&!isFirst?'dashed var(--sky)':'solid var(--border2)'};${armed&&!isFirst?'background:rgba(var(--sky-rgb),.07);':''}">
       <div style="min-width:0"><div style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(o.lbl)}">${esc(o.silo?(o.lbl.split(' · ').pop()):o.lbl)}</div>
         <div style="color:${over?'var(--red)':'var(--text-dim)'}">${over?'would overfill':free!=null?'≈ '+_fmtInt(Math.round(free-addT))+' t free':o.cap>0?'cap '+_fmtInt(Math.round(o.cap))+' t':''}</div></div>
@@ -34740,24 +34744,35 @@ function _rdRcPick(el, id, kind){
     const err=rcUndoUnload(id); if(err){ alert(err); return; }
     _rcChanged(`Unload of ${c?.car||id} undone — running simulation…`, true);
   } else {
-    const c=rcCars().find(x=>x.id===id); if(!c||c.qty_t==null){ statMsg('No tonnes in the file for this car — unload it from the In Transit cars'); return; }
+    const c=rcCars().find(x=>x.id===id); if(!c) return;
     st.split=null;
     st.sel.has(id)?st.sel.delete(id):st.sel.add(id);
   }
+  _rdRcDraw(box);
+}
+// Tonnes typed for the one selected car (blank or SAP's own figure = back to SAP).
+function _rdRcTonsEdit(inp, id){
+  const box=inp.closest('.rd-rc'); if(!box) return;
+  const st=_rdRcState(box.dataset.fac,box.dataset.date), c=rcCars().find(x=>x.id===id); if(!c) return;
+  const raw=inp.value.trim(), v=Math.round(_rdNum(raw)*100)/100;
+  if(raw===''||v===c.qty_t) delete st.tons[id];
+  else if(!(v>0)){ statMsg('Tonnes must be a number above 0'); }
+  else { st.tons[id]=v; if(c.qty_t>0&&Math.abs(v-c.qty_t)/c.qty_t>0.25) statMsg(`${c.car||id}: ${v} t is far from SAP's ${c.qty_t} t — check it`); }
   _rdRcDraw(box);
 }
 function _rdRcClear(el){ const box=el.closest('.rd-rc'); if(!box) return; const st=_rdRcState(box.dataset.fac,box.dataset.date); st.sel.clear(); st.split=null; _rdRcDraw(box); }
 // Split the one selected car over two silos: tonnes to the first, the rest to the second.
 function _rdRcSplit(el){
   const box=el.closest('.rd-rc'); if(!box) return;
-  const st=_rdRcState(box.dataset.fac,box.dataset.date), id=[...st.sel][0], c=rcCars().find(x=>x.id===id); if(!c||!(c.qty_t>0)) return;
-  st.split={id, t1:Math.round(c.qty_t/2*100)/100, first:null}; st.sel.clear(); _rdRcDraw(box);
+  const st=_rdRcState(box.dataset.fac,box.dataset.date), id=[...st.sel][0], c=rcCars().find(x=>x.id===id); if(!c) return;
+  if(!(_rdRcT(st,c)>0)){ statMsg('Type the tonnes of this car first'); return; }
+  st.split={id, t1:Math.round(_rdRcT(st,c)/2*100)/100, first:null}; st.sel.clear(); _rdRcDraw(box);
 }
 function _rdRcSplitT(inp){
   const box=inp.closest('.rd-rc'); if(!box) return;
   const st=_rdRcState(box.dataset.fac,box.dataset.date), sp=st.split; if(!sp) return;
   const c=rcCars().find(x=>x.id===sp.id), v=Math.round(_rdNum(inp.value)*100)/100;
-  if(!c||!(v>0)||!(v<c.qty_t)){ statMsg(`Enter tonnes between 0 and ${c?c.qty_t:''}`); inp.value=sp.t1; return; }
+  if(!c||!(v>0)||!(v<_rdRcT(st,c))){ statMsg(`Enter tonnes between 0 and ${c?_rdRcT(st,c):''}`); inp.value=sp.t1; return; }
   sp.t1=v; _rdRcDraw(box);
 }
 function _rdRcDrop(el, v){
@@ -34769,11 +34784,13 @@ function _rdRcDrop(el, v){
       if(c.colour==='yellow'&&!confirm(`Car ${c.car||c.delivery_no} is not expected at the terminal yet.\nUnload anyway?`)) return;
       sp.first=v;
     } else if(v!==sp.first){
-      st.assign[c.id]={parts:[{v:sp.first,t:sp.t1},{v,t:Math.round((c.qty_t-sp.t1)*100)/100}]}; st.split=null;
+      st.assign[c.id]={parts:[{v:sp.first,t:sp.t1},{v,t:Math.round((_rdRcT(st,c)-sp.t1)*100)/100}]}; st.split=null;
     }
     _rdRcDraw(box); return;
   }
   if(!st.sel.size) return;
+  { const noT=rcCars().filter(c=>st.sel.has(c.id)&&!(_rdRcT(st,c)>0));
+    if(noT.length){ statMsg(`${noT[0].car||noT[0].delivery_no} has no tonnes — select it alone and type them`); return; } }
   const cars=rcCars().filter(c=>st.sel.has(c.id)), early=cars.filter(c=>c.colour==='yellow');
   if(early.length&&!confirm(`${early.length===1?'Car '+(early[0].car||early[0].delivery_no)+' is':early.length+' of these cars are'} not expected at the terminal yet.\nUnload anyway?`)) return;
   cars.forEach(c=>{ st.assign[c.id]=v; }); st.sel.clear();
@@ -34788,7 +34805,7 @@ function _rdRcApply(facId, dateStr){
     const err=rcUnload(id,_rdRcParts(st,c).map(p=>{ const [inv,silo]=p.v.split('|'); return {inv,silo:silo||'',t:p.t}; }),dateStr);
     if(err) errs.push(`${c.car||id}: ${err}`); else n++;
   });
-  st.assign={}; st.sel.clear(); st.split=null; _rcCache=null;
+  st.assign={}; st.sel.clear(); st.split=null; st.tons={}; _rcCache=null;
   if(n&&typeof _rcXlKick==='function') _rcXlKick();
   if(errs.length) alert('Some cars were not unloaded:\n'+errs.join('\n'));
   return n;
