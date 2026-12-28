@@ -4897,6 +4897,8 @@ function _alBlock(els,edges,links,flow){
   return down?{pos,w:h,h:len}:{pos,w:len,h};
 }
 // The whole proposal for the elements on screen: {els: id → {x,y}, labels: id → {x,y}} or null.
+// Space an element takes around its centre, drawing and name included (for keeping labels off it).
+const AL_ELBOX={side:44, up:36, down:52};
 function _alCompute(){
   const flow=_alFlow();
   const els=_topoShownEls().filter(e=>ET[e.type]); if(!els.length) return null;
@@ -4937,12 +4939,28 @@ function _alCompute(){
     return b; };
   fids.forEach(f=>box.set(f,{o:frame(f,e=>e), n:frame(f,e=>out.get(e.id))}));
   const move=(v,o0,o1,n0,n1)=>v<o0?n0-(o0-v):v>o1?n1+(v-o1):o1>o0?n0+(v-o0)/(o1-o0)*(n1-n0):n0;
-  const labels=new Map();
+  const labels=new Map(), taken=[];
+  const elBox=[...out.values()].map(p=>({x0:p.x-AL_ELBOX.side,x1:p.x+AL_ELBOX.side,y0:p.y-AL_ELBOX.up,y1:p.y+AL_ELBOX.down}));
   (DB.topo_labels||[]).filter(_tlShown).forEach(l=>{
     let f=l.facility_id&&box.has(l.facility_id)?l.facility_id:null;
     if(!f){ let best=Infinity; els.forEach(e=>{ const d=(e.x-l.x)**2+(e.y-l.y)**2; if(d<best){ best=d; f=facOf(e); } }); }
     const b=box.get(f); if(!b) return;
-    labels.set(l.id,{x:snap(move(l.x,b.o.x0,b.o.x1,b.n.x0,b.n.x1)), y:snap(move(l.y,b.o.y0,b.o.y1,b.n.y0,b.n.y1))});
+    const m={x:snap(move(l.x,b.o.x0,b.o.x1,b.n.x0,b.n.x1)), y:snap(move(l.y,b.o.y0,b.o.y1,b.n.y0,b.n.y1))};
+    // 6. a label never lands on an element or on another label: first choice is where it followed to,
+    //    then just outside its facility (above, left, right, below), then the nearest free spot
+    const fs=TL_SIZES[l.size]||TL_SIZES.m, lines=String(l.text||'').split('\n');
+    const w=Math.max(...lines.map(t=>t.length),1)*fs*0.62+12, h=lines.length*fs*1.25+12;
+    const rect=q=>({x0:q.x-w/2,x1:q.x+w/2,y0:q.y-h/2,y1:q.y+h/2});
+    const free=q=>{ const r=rect(q), hit=o=>r.x0<o.x1&&r.x1>o.x0&&r.y0<o.y1&&r.y1>o.y0; return !elBox.some(hit)&&!taken.some(hit); };
+    const cl=(v,a,z)=>Math.max(a,Math.min(z,v)), n=b.n, cx=cl(m.x,n.x0,n.x1), cy=cl(m.y,n.y0,n.y1);
+    const cands=[m];
+    [0,32,64].forEach(k=>cands.push({x:cx,y:n.y0-AL_ELBOX.up-h/2-k}, {x:n.x0-AL_ELBOX.side-w/2-k,y:cy},
+      {x:n.x1+AL_ELBOX.side+w/2+k,y:cy}, {x:cx,y:n.y1+AL_ELBOX.down+h/2+k}));
+    for(let r=32;r<=960;r+=32) [[0,-1],[-1,0],[1,0],[0,1],[-1,-1],[1,-1],[-1,1],[1,1]].forEach(([dx,dy])=>cands.push({x:m.x+dx*r,y:m.y+dy*r}));
+    // snapping goes away from the facility, so a spot that is clear stays clear
+    const grid=q=>({x:(q.x<n.x0?Math.floor:q.x>n.x1?Math.ceil:Math.round)(q.x/GRID)*GRID, y:(q.y<n.y0?Math.floor:q.y>n.y1?Math.ceil:Math.round)(q.y/GRID)*GRID});
+    const q=cands.map(grid).find(free)||m;
+    taken.push(rect(q)); labels.set(l.id,q);
   });
   return {els:out, labels};
 }
