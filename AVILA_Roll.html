@@ -31043,6 +31043,9 @@ function _rcIngestDetail(raw, fileName){
     if(!pid&&parts.length>=4&&parts[1]==='TRF'){ const nm=parts.slice(2,-1).join('/').toUpperCase(); pid=prodByName[nm]||prodByName[nm.replace(/\/(BLK|PAK)$/,'')]||null; }
     const uom=str(r['UOM']).toUpperCase(), isT=!uom||uom==='TON'||uom==='TO'||uom==='T';
     const zq=num(r['ZPC3 Qty']), sq=num(r['Shipped Qty']);
+    // Bags: tonnes = bags × the bag weight in the material description ("…80LB") ÷ 2,000.
+    const bagLb=uom==='BAG'?parseFloat((str(r['Material Description']).match(/(\d+(?:\.\d+)?)\s*LB\b/i)||[])[1])||0:0;
+    const bagT=bagLb>0&&(zq!=null||sq!=null)?Math.round(Math.abs(zq!=null?zq:sq)*bagLb/2000*100)/100:null;
     const shipDate=_rcYmd(r['Shipped Date'])||_rcYmd(r['Delivery Date']);
     const car=str(r['Vehicle']).toUpperCase();
     const dtype=str(r['Delivery Type']).toUpperCase()==='R'?'R':'';
@@ -31053,7 +31056,7 @@ function _rcIngestDetail(raw, fileName){
       origin_facility_id:oFac?.id||null, dest_facility_id:dFac?.id||null,
       material, material_desc:str(r['Material Description']), roll_name:rollName, product_id:pid,
       car, carrier:str(r['Carrier']), ship_date:shipDate, delivery_date:_rcYmd(r['Delivery Date']),
-      qty_t:isT?(zq!=null?zq:sq):null, qty_sap:zq, qty_shipped:sq, qty_src:zq!=null?'zpc3':(sq!=null?'zdal2':''), uom,
+      qty_t:isT?(zq!=null?zq:sq):bagT, qty_sap:zq, qty_shipped:sq, qty_src:!isT&&bagT!=null?'bags × '+bagLb+' lb':zq!=null?'zpc3':(sq!=null?'zdal2':''), uom,
       gr_date:_rcYmd(r['GR Date']), gr_doc:str(r['GR Document']), sap_status:str(r['Status']).toUpperCase(),
       delivery_type:dtype, match:str(r['Match']), mode});
     if(shipDate){ if(shipDate<dmin) dmin=shipDate; if(shipDate>dmax) dmax=shipDate; }
@@ -31076,7 +31079,9 @@ function _rcIngestDetail(raw, fileName){
     date_min:dmin,date_max:dmax,lanes:[...lanes].sort(),from_detail:true};
   _rcCache=null;
   rcSyncDispatches();
+  const trk=rcSyncTrucks();
   const warnings=[];
+  if(trk.unlinked.length) warnings.push('Truck transfers with no silo link in the Topology (not in the simulation): '+trk.unlinked.join(', '));
   if(skipped) warnings.push(`${skipped} row(s) skipped (no delivery number, or repeated)`);
   const rail=cars.filter(c=>c.mode==='rail');
   const noFac=[...new Set(cars.filter(c=>!c.origin_facility_id||!c.dest_facility_id).flatMap(c=>[!c.origin_facility_id?c.send_plant:null,!c.dest_facility_id?c.recv_plant:null]).filter(Boolean))].sort();
@@ -31267,6 +31272,62 @@ function rcSyncDispatches(){
     if(rr.typed_cars!=null){ rr.cars=rr.typed_cars; delete rr.typed_cars; rr.source='actual'; rr.updated_at=now; return true; }
     return false;
   });
+}
+// ── Truck transfers (slag, bags) ────────────────────────────────────────────
+// A truck delivery between two facilities is a silo transfer: the Roll moves material between
+// facilities by truck along silo links (Topology), and tonnes recorded on a link win over the
+// plan. Through rcTruthThrough() the file is the record: for every link direction the file has
+// trucks on, each day from its first truck gets the tonnes SAP shipped that day (0 when none)
+// as a real silo transfer with source 'sap'. The move is dated by the shipping date. A number
+// typed for that day is kept as typed_t. Deliveries with no link stay in the record only.
+function _rcTruckDir(c){
+  for(const lk of (DB.silo_links||[])){
+    if(lk.product_id!==c.product_id||!_slValid(lk)) continue;
+    for(const dir of _slDirs(lk)) if(_elFac(getEl(dir.from))===c.origin_facility_id&&_elFac(getEl(dir.to))===c.dest_facility_id) return {lk,dir};
+  }
+  return null;
+}
+function rcTruckLanes(){
+  const m=new Map();
+  rcCars().forEach(c=>{ if(c.mode!=='truck'||c.delivery_type==='R') return;
+    const k=[c.send_plant,c.recv_plant,c.product_id||c.material].join('|');
+    let o=m.get(k); if(!o){ const d=c.product_id&&c.origin_facility_id&&c.dest_facility_id?_rcTruckDir(c):null;
+      o={send_plant:c.send_plant,recv_plant:c.recv_plant,origin:c.origin_name||c.send_plant,dest:c.dest_name||c.recv_plant,product_id:c.product_id,
+        product:(DB.products||[]).find(p=>p.id===c.product_id)?.name||c.material_desc||c.material,loads:0,t:0,first:c.ship_date,last:c.ship_date,
+        link:d?d.lk.id:null, why:d?'':(!c.origin_facility_id||!c.dest_facility_id?'plant number on no facility':!c.product_id?'material on no product':'no silo link')};
+      m.set(k,o); }
+    o.loads++; o.t+=(c.qty_t||0); if(c.ship_date&&c.ship_date<o.first) o.first=c.ship_date; if(c.ship_date&&c.ship_date>o.last) o.last=c.ship_date; });
+  return [...m.values()].sort((a,b)=>b.loads-a.loads);
+}
+function rcSyncTrucks(){
+  rcEnsure();
+  if(!DB.real_silo_transfers_daily) DB.real_silo_transfers_daily=[];
+  const through=rcTruthThrough(), now=new Date().toISOString(), keep=new Set(), sums={}, first={}, dirs={};
+  if(through) rcCars().forEach(c=>{
+    if(c.mode!=='truck'||c.delivery_type==='R'||!(c.qty_t>0)||!c.ship_date||c.ship_date>through||!c.product_id||!c.origin_facility_id||!c.dest_facility_id) return;
+    const d=_rcTruckDir(c); if(!d) return;
+    const dk=d.lk.id+'|'+d.dir.from+'|'+d.dir.to; dirs[dk]=d;
+    sums[c.ship_date+'|'+dk]=(sums[c.ship_date+'|'+dk]||0)+c.qty_t;
+    if(!first[dk]||c.ship_date<first[dk]) first[dk]=c.ship_date;
+  });
+  const find=(ds,d)=>DB.real_silo_transfers_daily.find(x=>x.date===ds&&x.link_id===d.lk.id&&x.from_silo_id===d.dir.from&&x.to_silo_id===d.dir.to);
+  Object.keys(dirs).forEach(dk=>{ const d=dirs[dk];
+    for(let ds=first[dk], i=0; ds<=through&&i<800; ds=_rcAddDays(ds,1), i++){
+      const k=ds+'|'+dk, v=Math.round((sums[k]||0)*100)/100; keep.add(k);
+      let row=find(ds,d);
+      if(!row) DB.real_silo_transfers_daily.push({date:ds,link_id:d.lk.id,from_silo_id:d.dir.from,to_silo_id:d.dir.to,product_id:d.lk.product_id,volume_t:v,source:'sap',created_at:now,updated_at:now});
+      else { if(row.source!=='sap'){ row.typed_t=parseFloat(row.volume_t)||0; row.source='sap'; }
+        if((parseFloat(row.volume_t)||0)!==v){ row.volume_t=v; row.updated_at=now; } }
+    }
+  });
+  DB.real_silo_transfers_daily=DB.real_silo_transfers_daily.filter(x=>{
+    if(x.source!=='sap') return true;
+    if(keep.has(x.date+'|'+x.link_id+'|'+x.from_silo_id+'|'+x.to_silo_id)) return true;
+    if(x.typed_t!=null){ x.volume_t=x.typed_t; delete x.typed_t; x.source='actual'; x.updated_at=now; return true; }
+    return false;
+  });
+  const lanes=rcTruckLanes();
+  return {linked:lanes.filter(l=>l.link), unlinked:lanes.filter(l=>!l.link).map(l=>`${l.origin} → ${l.dest} ${l.product} (${l.loads} loads, ${l.why})`)};
 }
 // Cars SAP shows leaving a dispatch point on a day, by product (from the rows above).
 function rcSapOutByProduct(dp, ds){
@@ -34723,7 +34784,8 @@ function _rdRcDraw(box){
     h+=`<div onclick="_rdRcDrop(this,'${esc(o.v)}')" style="display:grid;grid-template-columns:118px minmax(0,1fr) 56px;gap:8px;align-items:center;padding:6px 8px;margin-top:5px;border-radius:3px;cursor:${armed&&!isFirst?'pointer':'default'};border:1px ${armed&&!isFirst?'dashed var(--sky)':'solid var(--border2)'};${armed&&!isFirst?'background:rgba(var(--sky-rgb),.07);':''}">
       <div style="min-width:0"><div style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(o.lbl)}">${esc(o.silo?(o.lbl.split(' · ').pop()):o.lbl)}</div>
         <div style="color:${over?'var(--red)':'var(--text-dim)'}">${over?'would overfill':free!=null?'≈ '+_fmtInt(Math.round(free-addT))+' t free':o.cap>0?'cap '+_fmtInt(Math.round(o.cap))+' t':''}</div></div>
-      <div>${done.map(c=>pill(c,'saved',c.unloads.length>1?Math.round(c.unloads.filter(u=>u.date===dateStr&&u.inv===o.inv&&(u.silo||'')===(o.silo||'')).reduce((x,u)=>x+(+u.t||0),0)*100)/100:null)).join('')}${pend.map(c=>pill(c,'pending',typeof st.assign[c.id]==='string'?null:Math.round(partOf(c)*100)/100)).join('')}${isFirst?`<span style="color:var(--sky)">first part · ${sp.t1} t</span>`:!done.length&&!pend.length?`<span style="color:var(--text-dim)">${spCar?(sp.first?'second part here':'first part here'):selCars.length?'put '+selCars.length+' here':'no cars'}</span>`:''}</div>
+      <div>${done.map(c=>pill(c,'saved',c.unloads.length>1?Math.round(c.unloads.filter(u=>u.date===dateStr&&u.inv===o.inv&&(u.silo||'')===(o.silo||'')).reduce((x,u)=>x+(+u.t||0),0)*100)/100:null)).join('')}${pend.map(c=>typeof st.assign[c.id]==='string'?pill(c,'pending',null)
+        :`<span style="white-space:nowrap">${pill(c,'pending',null)}<input type="text" inputmode="decimal" value="${Math.round(partOf(c)*100)/100}" title="Tonnes of ${esc(c.car||c.delivery_no)} into this silo — the other silo takes the rest" onclick="event.stopPropagation()" onchange="_rdRcPartEdit(this,'${esc(c.id)}','${esc(o.v)}')" style="width:50px;padding:2px 4px;margin:0 6px 0 -1px;font-family:var(--mono);font-size:10px;background:var(--surface);color:var(--text);border:1px solid var(--border2);text-align:right"></span>`).join('')}${isFirst?`<span style="color:var(--sky)">first part · ${sp.t1} t</span>`:!done.length&&!pend.length?`<span style="color:var(--text-dim)">${spCar?(sp.first?'second part here':'first part here'):selCars.length?'put '+selCars.length+' here':'no cars'}</span>`:''}</div>
       <div style="text-align:right;font-weight:700">${addT||doneT?'+'+_fmtInt(Math.round(addT+doneT))+' t':''}</div></div>`;
   });
   transit.forEach(c=>{ const ps=_rdRcParts(st,c); if(ps.length){ nPend++; tPend+=ps.reduce((a,p)=>a+(+p.t||0),0); } });
@@ -34758,6 +34820,15 @@ function _rdRcTonsEdit(inp, id){
   if(raw===''||v===c.qty_t) delete st.tons[id];
   else if(!(v>0)){ statMsg('Tonnes must be a number above 0'); }
   else { st.tons[id]=v; if(c.qty_t>0&&Math.abs(v-c.qty_t)/c.qty_t>0.25) statMsg(`${c.car||id}: ${v} t is far from SAP's ${c.qty_t} t — check it`); }
+  _rdRcDraw(box);
+}
+// A split car: typing the tonnes of one silo gives the other silo the rest of the car.
+function _rdRcPartEdit(inp, id, v){
+  const box=inp.closest('.rd-rc'); if(!box) return;
+  const st=_rdRcState(box.dataset.fac,box.dataset.date), a=st.assign[id]; if(!a||typeof a==='string') return;
+  const tot=Math.round(a.parts.reduce((x,p)=>x+(+p.t||0),0)*100)/100, x=Math.round(_rdNum(inp.value)*100)/100;
+  if(!(x>0)||!(x<tot)) statMsg(`Enter tonnes between 0 and ${tot} — the two silos add up to the car`);
+  else a.parts.forEach(p=>{ p.t=p.v===v?x:Math.round((tot-x)*100)/100; });
   _rdRcDraw(box);
 }
 function _rdRcClear(el){ const box=el.closest('.rd-rc'); if(!box) return; const st=_rdRcState(box.dataset.fac,box.dataset.date); st.sel.clear(); st.split=null; _rdRcDraw(box); }
