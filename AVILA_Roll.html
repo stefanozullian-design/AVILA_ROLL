@@ -3278,7 +3278,7 @@ const DB = {
   railcars: [],          // one row per internal delivery, from Avila_Transfers_Detail.xlsx (Data Sources › Real Transfers) — see RAILCARS
   railcar_actions: [],   // { id (delivery), facility_id (destination), unloads:[{date,inv,silo,t,berth}], eta, keep, dismissed, by, at }
   railcars_meta: {},     // { file, file_written, file_date, loaded_at, rows, date_min, date_max }
-  railcar_settings: {},  // { cutover:'YYYY-MM-DD' }
+  railcar_settings: {},  // { cutover:'YYYY-MM-DD', cutover_days:N (the date follows today, N days behind; 0 = fixed) }
   real_internal_daily:   [], // { date, origin, product, customer_type:'INT', sold_to, sold_to_name, volume } — internal plants' shipments by Sold-To, from Avila_Shipments_Detail.xlsx (Data Sources › Real Sales by plant); last 180 days
   real_internal_meta:    {}, // { loaded_at, file, rows, agg_count, plants, date_min, date_max, ship_tos:{soldTo:{shipTo:name}} }
   real_county_ship:      [], // { b: 'YYYY-MM' or 'YYYY-MM-DD', f: county FIPS | 'ST:GA' | '?', p: product (e.g. BRS_IL(12)/BLK), c: 'EXT'|'INT', t } — every cement shipment of the Detail file by ship-to county (Weekly report › Florida)
@@ -31335,7 +31335,7 @@ function _rcIngestDetail(raw, fileName){
   const mod=window._dsCurrentFileMod?new Date(window._dsCurrentFileMod):null;
   DB.railcars_meta={file:fileName, loaded_at:_localStamp(), file_written:mod?_localStamp(mod):'', file_date:mod?mod._ymd():'',
     rows:cars.length, date_min:dmin, date_max:dmax};
-  if(!DB.railcar_settings.cutover) DB.railcar_settings.cutover=_rcToday();   // first read = go-live
+  rcRollCutover();
   const rows=Object.values(agg).map(x=>({...x,volume_t:Math.round(x.volume_t*100)/100})).filter(x=>x.volume_t>0);
   DB.real_transfers_file_daily=rows;
   DB.real_transfers_file_meta={loaded_at:_localStamp(),file:fileName,row_count:raw.length,agg_count:rows.length,
@@ -31513,7 +31513,8 @@ function rcUndoUnload(id){
 // (action.auto, by 'SAP'): into the silo when the terminal has only one for the product, with
 // no silo otherwise (flag 'assign'; the manager picks it in the In Transit dialog). It follows
 // the file: a changed quantity or date is rewritten, a receipt SAP takes back is removed. A car
-// the file no longer lists keeps its record. Receipts dated before the cut-over stay history.
+// the file no longer lists keeps its record. Receipts dated before the cut-over stay history;
+// a car registered while it was after the cut-over stays registered once the date rolls past it.
 function rcSyncReceived(){
   rcEnsure();
   const cut=DB.railcar_settings.cutover||'', res={added:0,removed:0,nosilo:0}; if(!cut) return res;
@@ -31523,7 +31524,7 @@ function rcSyncReceived(){
     const a=acts.get(c.id), has=!!(a&&(a.unloads||[]).length);
     if(has&&!a.auto) return;                                    // the manager's unload stands
     const d0=c.gr_date||c.ship_date||'', date=d0>today?today:d0;
-    const want=c.sap_status==='RECEIVED'&&c.delivery_type!=='R'&&!!date&&(date>=cut||!!(a&&a.hist))&&!!c.dest_facility_id&&!!c.product_id&&c.qty_t>0&&!(a&&a.dismissed);
+    const want=c.sap_status==='RECEIVED'&&c.delivery_type!=='R'&&!!date&&(date>=cut||has||!!(a&&a.hist))&&!!c.dest_facility_id&&!!c.product_id&&c.qty_t>0&&!(a&&a.dismissed);
     let keep=null;
     if(has){
       const u=a.unloads, tot=u.reduce((x,y)=>x+(+y.t||0),0);
@@ -32025,7 +32026,7 @@ function _rcRecRender(keepFocus){
   const h=`<div style="font-family:var(--mono);font-size:9px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:8px">
       <div><div style="font-size:11px;font-weight:700">🚃 Railcar record</div>
-        <div style="color:var(--text-dim);margin-top:2px">${esc(m.file||'no file read')} · written ${esc(m.file_written||'—')} · read ${esc(m.loaded_at||'—')} · ${all.length} deliveries · cut-over ${rcCanAdmin()?`<input type="date" class="fi" value="${esc(DB.railcar_settings?.cutover||'')}" onchange="rcSetCutover(this.value)" style="font-size:9px;padding:1px 4px" title="Cars shipped before this date are history only (admin)">`:esc(DB.railcar_settings?.cutover||'—')}</div></div>
+        <div style="color:var(--text-dim);margin-top:2px">${esc(m.file||'no file read')} · written ${esc(m.file_written||'—')} · read ${esc(m.loaded_at||'—')} · ${all.length} deliveries · cut-over ${rcCanAdmin()?`<input type="date" class="fi" value="${esc(DB.railcar_settings?.cutover||'')}" onchange="rcSetCutover(this.value)" style="font-size:9px;padding:1px 4px" title="SAP receipts from this date on are registered by themselves; earlier cars are history. Typing a date here fixes it (admin)"> · follows today, <input type="number" min="0" step="1" class="fi" value="${DB.railcar_settings?.cutover_days??RC_CUTOVER_ROLL}" onchange="rcSetCutoverDays(this.value)" style="font-size:9px;padding:1px 4px;width:44px" title="The cut-over is always this many days before today, moved each time the file is read. 0 = keep the date fixed (admin)"> days behind`:esc(DB.railcar_settings?.cutover||'—')+(DB.railcar_settings?.cutover_days>0?` (follows today, ${DB.railcar_settings.cutover_days} days behind)`:'')}</div></div>
       <button onclick="closeCampaignPopup()" style="background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:16px;line-height:1">✕</button>
     </div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
@@ -32045,9 +32046,27 @@ function _rcRecRender(keepFocus){
   _rcOverlay(h,'var(--border2)','1280px');
   if(keepFocus){ const i=document.getElementById('rc-rec-q'); if(i){ i.focus(); try{ i.setSelectionRange(i.value.length,i.value.length); }catch(e){} } }
 }
+// The cut-over ROLLS (user, 2026-12-28): it is always `cutover_days` days before today
+// (RC_CUTOVER_ROLL when never set), moved on every read of the file — so a receipt SAP posts
+// late still lands after it. A car already registered stays registered when the date passes it
+// (rcSyncReceived). cutover_days 0 = a fixed date, typed by an admin.
+const RC_CUTOVER_ROLL=20;
+function rcRollCutover(){
+  rcEnsure(); const s=DB.railcar_settings;
+  if(s.cutover_days==null) s.cutover_days=RC_CUTOVER_ROLL;
+  if(s.cutover_days>0){ const want=_rcAddDays(_rcToday(),-s.cutover_days); if(s.cutover!==want){ s.cutover=want; _rcCache=null; } }
+  else if(!s.cutover){ s.cutover=_rcToday(); _rcCache=null; }
+}
 function rcSetCutover(v){
   if(!rcCanAdmin()){ statMsg('Only an admin sets the cut-over date'); return; }
-  rcEnsure(); DB.railcar_settings.cutover=v||''; _rcChanged('Cut-over date set — running simulation…', true); _rcRecRender();
+  rcEnsure(); DB.railcar_settings.cutover=v||''; DB.railcar_settings.cutover_days=0; _rcCache=null; rcSyncReceived();
+  _rcChanged('Cut-over fixed on that date — running simulation…', true); _rcRecRender();
+}
+function rcSetCutoverDays(v){
+  if(!rcCanAdmin()){ statMsg('Only an admin sets the cut-over'); return; }
+  const n=Math.max(0,parseInt(v)||0);
+  rcEnsure(); DB.railcar_settings.cutover_days=n; rcRollCutover(); rcSyncReceived();
+  _rcChanged(n?`Cut-over follows today, ${n} days behind — running simulation…`:'Cut-over fixed on its date — running simulation…', true); _rcRecRender();
 }
 async function _rcRecordBook(){
   await loadLib('xlsx');
