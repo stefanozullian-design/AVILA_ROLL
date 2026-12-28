@@ -16524,9 +16524,11 @@ function _railCampClearReal(dpId, dateStr){
 // reality wins — and are what lets you seed cars that predate the system (never dispatched
 // through the plan). Stored in real_rail_daily as 'railyard_count' / 'localyard_count'.
 // The optional "spotted" field still records a rail-yard→local-yard move ('placed').
-function showRailPlacementPopup(facId, pid, ds){
-  // Where the transfers detail file knows the cars, the car list is the yard: open it instead.
-  if(rcCovers(facId,pid)&&ds>=(DB.railcar_settings.cutover||'')){ rcShowInTransit(facId,pid,ds); return; }
+function showRailPlacementPopup(facId, pid, ds, counts){
+  // Where the transfers detail file knows the cars, the car list is the yard: open it instead
+  // (any date — before the cut-over it shows SAP's cars of that day). `counts` = the car
+  // list's own link back to this pop-up, for the typed yard counts.
+  if(!counts&&rcCovers(facId,pid)){ rcShowInTransit(facId,pid,ds); return; }
   const fac=DB.facilities.find(f=>f.id===facId);
   const prod=DB.products.find(p=>p.id===pid);
   const railBerths=(DB.elements||[]).filter(e=>e.type==='berth'&&(e.props?.berth_type||'')==='Rail Receiving'
@@ -31401,7 +31403,7 @@ function rcCars(){
     if(state==='transit'&&eta&&today>_rcAddDays(eta,RC_OVERDUE_DAYS)) flags.push('overdue');
     if(c.mode==='rail'&&!c.product_id) flags.push('no_product');
     if(c.mode==='rail'&&c.qty_t==null) flags.push('no_tonnes');
-    return {...c, dep, transit, eta, eta_calc:etaCalc, eta_edited:!!a.eta, unloads, unloaded, unload_date:unloadDate, recv_date:unloadDate||(state==='received'?(c.gr_date||c.delivery_date||''):''),
+    return {...c, dep, transit, eta, eta_calc:etaCalc, eta_edited:!!a.eta, unloads, unloaded, unload_date:unloadDate, recv_date:unloadDate||(state==='received'||(state==='history'&&c.sap_status==='RECEIVED')?(c.gr_date||c.delivery_date||''):''),
       unload_t:unloaded?unloads.reduce((s,u)=>s+(+u.t||0),0):null, auto:!!a.auto, by:a.by||'', at:a.at||'', state, colour, flags, lane_dp:lane?.dp?.id||null};
   });
   _rcCache={sig,list};
@@ -31463,13 +31465,20 @@ function _rcWriteUnload(c, parts, date, noSilo){
     if(!row){ row={date,facility_id:c.dest_facility_id,berth_id:berth,product_id:c.product_id,mode:'rail',value:0,unit:'t',cars:0,railcars:[],source:'actual',created_at:now,updated_at:now}; DB.real_unloading_daily.push(row); }
     if(row.unit==='cars'){ const cc=parseFloat(getEl(berth)?.props?.car_capacity_t)||RAIL_CAR_T_DEFAULT; row.cars=parseFloat(row.value)||0; row.value=row.cars*cc; row.unit='t'; }
     if(!Array.isArray(row.railcars)) row.railcars=[];
+    // A total someone typed for the day (before the car list was the record) is the same
+    // cars: the listed cars stand for it and only raise it once they add up to more.
+    if(row.typed_t==null){ const ls=_rcRowCarSum(row); row.typed_t=Math.max(0,Math.round(((parseFloat(row.value)||0)-ls.t)*100)/100); row.typed_cars=Math.max(0,(parseInt(row.cars)||0)-ls.n); }
     row.railcars.push({car:c.car,t,inv:o?o.inv:'',silo:o?(o.silo||''):'',delivery:c.id});
-    row.value=Math.round(((parseFloat(row.value)||0)+t)*100)/100;
-    if(!done.length) row.cars=(parseInt(row.cars)||0)+1;
+    { const ls=_rcRowCarSum(row); row.value=Math.round(Math.max(row.typed_t,ls.t)*100)/100; row.cars=Math.max(row.typed_cars||0,ls.n); }
     row.updated_at=now;
     done.push({date,inv:o?o.inv:'',silo:o?(o.silo||''):'',t,berth});
   });
   return done;
+}
+// Tonnes and number of the file's cars (lines with a delivery) on a real-unloading row.
+function _rcRowCarSum(row){
+  const ls=(Array.isArray(row.railcars)?row.railcars:[]).filter(rc=>rc&&rc.delivery);
+  return {t:ls.reduce((s,rc)=>s+(+rc.t||0),0), n:new Set(ls.map(rc=>rc.delivery)).size};
 }
 // Takes a car's lines back off real_unloading_daily.
 function _rcRemoveUnload(id){
@@ -31478,8 +31487,11 @@ function _rcRemoveUnload(id){
     if(!Array.isArray(u.railcars)) return;
     const mine=u.railcars.filter(rc=>rc.delivery===id); if(!mine.length) return;
     u.railcars=u.railcars.filter(rc=>rc.delivery!==id);
-    u.value=Math.max(0,Math.round(((parseFloat(u.value)||0)-mine.reduce((s,rc)=>s+(+rc.t||0),0))*100)/100);
-    if(first){ u.cars=Math.max(0,(parseInt(u.cars)||0)-1); first=false; }
+    if(u.typed_t!=null){ const ls=_rcRowCarSum(u); u.value=Math.round(Math.max(u.typed_t,ls.t)*100)/100; u.cars=Math.max(u.typed_cars||0,ls.n); }
+    else {
+      u.value=Math.max(0,Math.round(((parseFloat(u.value)||0)-mine.reduce((s,rc)=>s+(+rc.t||0),0))*100)/100);
+      if(first){ u.cars=Math.max(0,(parseInt(u.cars)||0)-1); first=false; }
+    }
     u.updated_at=now;
   });
   DB.real_unloading_daily=(DB.real_unloading_daily||[]).filter(u=>!(Array.isArray(u.railcars)&&!u.railcars.length&&!((parseFloat(u.value)||0)>0)&&(u.mode||'')==='rail'));
@@ -31511,7 +31523,7 @@ function rcSyncReceived(){
     const a=acts.get(c.id), has=!!(a&&(a.unloads||[]).length);
     if(has&&!a.auto) return;                                    // the manager's unload stands
     const d0=c.gr_date||c.ship_date||'', date=d0>today?today:d0;
-    const want=c.sap_status==='RECEIVED'&&c.delivery_type!=='R'&&!!date&&date>=cut&&!!c.dest_facility_id&&!!c.product_id&&c.qty_t>0&&!(a&&a.dismissed);
+    const want=c.sap_status==='RECEIVED'&&c.delivery_type!=='R'&&!!date&&(date>=cut||!!(a&&a.hist))&&!!c.dest_facility_id&&!!c.product_id&&c.qty_t>0&&!(a&&a.dismissed);
     let keep=null;
     if(has){
       const u=a.unloads, tot=u.reduce((x,y)=>x+(+y.t||0),0);
@@ -31541,6 +31553,21 @@ function rcAssignSilo(id, inv, silo){
   let done=_rcWriteUnload(c,[{inv,silo:silo||'',t}],date);
   if(!done.length){ a.unloads=_rcWriteUnload(c,prev.map(u=>({inv:u.inv,silo:u.silo,t:u.t})),date,true); return 'No silo at this terminal takes that product'; }
   a.unloads=done; a.silo_by=_rcWho(); a.at=_rcStamp();
+  return '';
+}
+
+// A car SAP received BEFORE the cut-over is history: shown on its date, not registered. Once the
+// user says which silo it went into it is registered like the later ones (SAP's date and
+// tonnes, action.hist keeps it through the next reads of the file).
+function rcRegisterHistory(id, inv, silo){
+  const c=rcCars().find(x=>x.id===id);
+  if(!c||c.state!=='history'||c.sap_status!=='RECEIVED'||c.delivery_type==='R') return 'Car not found';
+  if(!rcCanUnload(c.dest_facility_id)) return 'You can only choose silos at your own terminal';
+  if(!c.product_id||!(c.qty_t>0)) return 'This car has no product or tonnes in the file';
+  const d0=c.gr_date||c.ship_date||'', today=_rcToday(), date=d0>today?today:d0; if(!date) return 'This car has no receipt date in the file';
+  const done=_rcWriteUnload(c,[{inv,silo:silo||'',t:c.qty_t}],date);
+  if(!done.length) return 'No silo at this terminal takes that product';
+  const a=rcAction(id,true); a.unloads=done; a.auto=true; a.hist=true; delete a.dismissed; a.by='SAP'; a.silo_by=_rcWho(); a.at=_rcStamp();
   return '';
 }
 
@@ -31706,7 +31733,7 @@ function _rcPillSty(c, sel){
   const k=c.colour==='black'?'background:var(--text);color:var(--surface);'
          :c.colour==='green'?'background:rgba(var(--green-rgb),.22);color:var(--text);border-color:var(--green);'
          :'background:rgba(var(--yellow-rgb),.25);color:var(--text);border-color:var(--yellow);';
-  return base+k+(sel?'outline:2px solid var(--sky);outline-offset:1px;':'');
+  return base+k+(c.later?'opacity:.6;border-style:dashed;':'')+(sel?'outline:2px solid var(--sky);outline-offset:1px;':'');
 }
 function _rcOverlay(html, border, maxW){
   let ov=document.getElementById('camp-overlay');
@@ -31726,15 +31753,21 @@ function rcShowInTransit(facId, pid, date){
 function rcCellOpen(facId, pid, ds, rolling){
   if(rolling) showRailTransitPopup(facId,pid,ds); else showRailPlacementPopup(facId,pid,ds);
 }
-// The cars of a terminal as of a date. In transit: the ones still not received (a past date
-// leaves out cars shipped after it), coloured for that date when it is ahead (green = at the
-// terminal by then). Received: on that date, or later having shipped by it.
+// The cars of a terminal as of a date, from the file — history included. `view` says what the
+// car was on that date: 'transit' (not received yet: still in transit now, or received later
+// = `later`, shown faded) or 'received' (received that very day). Colours are for that date
+// (green = at the terminal by then); a car still in transit takes today's when the date is past.
 function rcCarsOn(facId, pid, date){
   const today=_rcToday(), ref=date>today?date:today;
-  return rcCars().filter(c=>c.dest_facility_id===facId&&(!pid||c.product_id===pid)&&(
-      c.state==='transit'?(date>=today||!c.ship_date||c.ship_date<=date)
-     :c.state==='received'?(!!c.recv_date&&c.recv_date>=date&&(c.recv_date===date||!c.ship_date||c.ship_date<=date)):false))
-    .map(c=>c.state==='transit'?{...c, colour:c.eta&&ref>=c.eta?'green':'yellow'}:c);
+  return rcCars().map(c=>{
+    if(c.mode!=='rail'||c.dest_facility_id!==facId||(pid&&c.product_id!==pid)) return null;
+    if(c.state==='transit') return (date>=today||!c.ship_date||c.ship_date<=date)?{...c, view:'transit', colour:c.eta&&ref>=c.eta?'green':'yellow'}:null;
+    if(c.state!=='received'&&c.state!=='history') return null;
+    const rd=c.recv_date||''; if(!rd) return null;
+    if(rd===date) return {...c, view:'received', colour:'black'};
+    if(c.ship_date&&c.ship_date<=date&&date<rd) return {...c, view:'transit', later:true, colour:c.eta&&date>=c.eta?'green':'yellow'};
+    return null;
+  }).filter(Boolean);
 }
 function _rcDlgDay(n){
   const ctx=window._rcDlg; if(!ctx) return;
@@ -31747,9 +31780,11 @@ function _rcDlgRender(){
   const all=rcCarsAt(ctx.facId, ctx.pid, true), base=ctx.date?rcCarsOn(ctx.facId, ctx.pid, ctx.date):all.filter(c=>c.state==='transit');
   const cars=ctx.recv?base.concat(all.filter(c=>!base.some(b=>b.id===c.id))):base, nRecv=all.filter(c=>c.state==='received').length, review=rcReviewAt(ctx.facId).filter(c=>!ctx.pid||c.product_id===ctx.pid);
   const can=rcCanUnload(ctx.facId), m=DB.railcars_meta||{};
+  ctx.list=cars;
   [...ctx.sel].forEach(id=>{ if(!cars.some(c=>c.id===id)) ctx.sel.delete(id); });
-  const nTr=cars.filter(c=>c.state==='transit').length, nGr=cars.filter(c=>c.state==='transit'&&c.colour==='green').length,
-    nRc=ctx.date?cars.filter(c=>c.state==='received'&&c.recv_date===ctx.date).length:0;
+  const isR=c=>(c.view||c.state)!=='transit';   // received as the dialog shows it (a past date: on that date)
+  const nTr=cars.filter(c=>!isR(c)).length, nGr=cars.filter(c=>!isR(c)&&c.colour==='green').length,
+    nRc=ctx.date?cars.filter(c=>isR(c)&&c.recv_date===ctx.date).length:0, tRc=ctx.date?cars.filter(c=>isR(c)&&c.recv_date===ctx.date).reduce((s,c)=>s+(c.unload_t!=null?c.unload_t:(c.qty_t||0)),0):0;
   // What the simulation shows in the cell that was clicked, to compare with the car list.
   let simLine='';
   if(ctx.date&&ctx.pid&&S.simResults&&S.simCfg?.start_date){
@@ -31759,24 +31794,25 @@ function _rcDlgRender(){
   }
   // one line per departure × origin × product × expected arrival
   const groups=new Map();
-  cars.forEach(c=>{ const k=(c.state==='received'?['~',c.recv_date||'',c.unloaded?'u':'s']:['',c.eta||'',c.dep||'']).concat([c.origin_name,c.product_id]).join('|');
+  cars.forEach(c=>{ const k=(isR(c)?['~',c.recv_date||'',c.unloaded?'u':'s']:['',c.eta||'',c.dep||'',c.later?c.recv_date:'']).concat([c.origin_name,c.product_id]).join('|');
     if(!groups.has(k)) groups.set(k,{c,list:[]}); groups.get(k).list.push(c); });
   const th=s=>`<th style="text-align:left;padding:4px 8px;font-size:8px;letter-spacing:.5px;text-transform:uppercase;color:var(--text-dim);border-bottom:1px solid var(--border2);white-space:nowrap">${s}</th>`;
   const td=(s,x)=>`<td style="padding:5px 8px;border-bottom:1px solid var(--border);vertical-align:top;${x||''}">${s}</td>`;
   const pill=c=>{ const fl=c.flags.filter(f=>RC_FLAG_TXT[f]);
     const tip=[`${c.car||'(no car number)'} · delivery ${c.delivery_no}`, `${c.qty_t!=null?c.qty_t+' t':'no tonnes'} · SAP: ${c.sap_status||'—'}${c.gr_date?' · received in SAP '+c.gr_date:''}`,
-      c.state==='received'?(c.unloaded?`Unloaded ${c.unload_date} · ${c.unload_t} t${c.by?' · by '+c.by:''}`:`Received in SAP ${c.recv_date||'—'}`):`Expected ${c.eta||'—'}${c.eta_edited?' (edited)':''}`].concat(fl.map(f=>'⚠ '+RC_FLAG_TXT[f])).join('\n');
+      c.state!=='transit'?(c.unloaded?`Unloaded ${c.unload_date} · ${c.unload_t} t${c.by?' · by '+c.by:''}`:`Received in SAP ${c.recv_date||'—'} · silo not recorded`):`Expected ${c.eta||'—'}${c.eta_edited?' (edited)':''}`].concat(fl.map(f=>'⚠ '+RC_FLAG_TXT[f])).join('\n');
     return `<span title="${esc(tip)}" style="${_rcPillSty(c,ctx.sel.has(c.id))}" onclick="_rcDlgPick('${esc(c.id)}',event)">${fl.length?'⚠ ':''}${esc(c.car||c.delivery_no)}</span>`; };
-  const rows=[...groups.values()].sort((a,b)=>(a.c.state==='received')-(b.c.state==='received')||(a.c.state==='received'?String(b.c.recv_date).localeCompare(String(a.c.recv_date)):0)||String(a.c.eta).localeCompare(String(b.c.eta))||String(a.c.dep).localeCompare(String(b.c.dep)))
+  const rows=[...groups.values()].sort((a,b)=>isR(a.c)-isR(b.c)||(isR(a.c)?String(b.c.recv_date).localeCompare(String(a.c.recv_date)):0)||String(a.c.eta).localeCompare(String(b.c.eta))||String(a.c.dep).localeCompare(String(b.c.dep)))
     .map(g=>`<tr>${td(_rcFmt(g.c.dep),'white-space:nowrap')}${td(esc(g.c.origin_name||g.c.send_plant))}${td(esc(fac?.name||g.c.dest_name))}${td(esc(pn(g.c.product_id)))}`
-      +`${td(g.c.state==='received'?'<span style="color:var(--text-dim)">'+(g.c.unloaded?'unloaded ':'received ')+_rcFmt(g.c.recv_date)+'</span>':_rcFmt(g.c.eta),'white-space:nowrap')}${td(String(g.list.length),'text-align:center')}${td(g.list.map(pill).join(''))}</tr>`).join('');
-  const legend=[['yellow','In transit, before its expected switch day'],['green','In transit, available to unload']].concat(cars.some(c=>c.state==='received')?[['black','Received / unloaded']]:[])
-    .map(([k,t])=>`<span><span style="${_rcPillSty({colour:k})}cursor:default;padding:1px 7px">&nbsp;</span>${t}</span>`).join('');
+      +`${td(isR(g.c)?'<span style="color:var(--text-dim)">'+(g.c.unloaded?'unloaded ':'received ')+_rcFmt(g.c.recv_date)+'</span>':_rcFmt(g.c.eta)+(g.c.later?'<br><span style="color:var(--text-dim)">received '+_rcFmt(g.c.recv_date)+'</span>':''),'white-space:nowrap')}${td(String(g.list.length),'text-align:center')}${td(g.list.map(pill).join(''))}</tr>`).join('');
+  const legend=[['yellow','In transit, before its expected switch day'],['green','In transit, available to unload']].concat(cars.some(isR)?[['black','Received / unloaded']]:[])
+    .map(([k,t])=>`<span><span style="${_rcPillSty({colour:k})}cursor:default;padding:1px 7px">&nbsp;</span>${t}</span>`).join('')
+    +(cars.some(c=>c.later)?`<span><span style="${_rcPillSty({colour:'yellow',later:true})}cursor:default;padding:1px 7px">&nbsp;</span>In transit on this date, received since</span>`:'');
   let h=`<div style="font-family:var(--mono);font-size:9px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:8px">
       <div><div style="font-size:11px;font-weight:700">🚃 Railcars to ${esc(fac?.name||ctx.facId)}${ctx.date?' on '+esc(_rcFmt(ctx.date)):' — in transit'}
-          <span style="font-weight:400;margin-left:10px;white-space:nowrap">${ctx.date?`<a href="#" onclick="_rcDlgDay(-1);return false" title="Day before" style="color:var(--teal);text-decoration:none">◀</a> <a href="#" onclick="_rcDlgDay(1);return false" title="Day after" style="color:var(--teal);text-decoration:none">▶</a> · <a href="#" onclick="_rcDlgDay(0);return false" title="Every car in transit now, whatever the date" style="color:var(--teal)">all dates</a>`:''}</span></div>
-        <div style="color:var(--text-dim);margin-top:2px">${ctx.pid?esc(pn(ctx.pid))+' · ':''}${nTr} car(s) in transit (${nGr} available · ${nTr-nGr} not at the terminal yet)${ctx.date?` · ${nRc} received on this date`:''} · SAP file of ${esc(m.file_written||'—')}</div>${simLine}</div>
+          <span style="font-weight:400;margin-left:10px;white-space:nowrap">${ctx.date?`<a href="#" onclick="_rcDlgDay(-1);return false" title="Day before" style="color:var(--teal);text-decoration:none">◀</a> <a href="#" onclick="_rcDlgDay(1);return false" title="Day after" style="color:var(--teal);text-decoration:none">▶</a> · <a href="#" onclick="_rcDlgDay(0);return false" title="Every car in transit now, whatever the date" style="color:var(--teal)">all dates</a>${ctx.pid?` · <a href="#" onclick="showRailPlacementPopup('${esc(ctx.facId)}','${esc(ctx.pid)}','${esc(ctx.date)}',true);return false" title="The typed yard counts of this date (the pop-up used before the car list)" style="color:var(--text-dim)">yard counts</a>`:''}`:''}</span></div>
+        <div style="color:var(--text-dim);margin-top:2px">${ctx.pid?esc(pn(ctx.pid))+' · ':''}${nTr} car(s) in transit (${nGr} available · ${nTr-nGr} not at the terminal yet)${ctx.date?` · ${nRc} received on this date${nRc?' ('+_fmtInt(Math.round(tRc))+' t)':''}`:''} · SAP file of ${esc(m.file_written||'—')}</div>${simLine}</div>
       <button onclick="closeCampaignPopup()" title="Close (Esc)" style="background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:16px;line-height:1">✕</button>
     </div>
     <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;color:var(--text-dim);margin-bottom:8px">${legend}<span style="opacity:.7">Colours are a guide — any car in transit can be unloaded.</span>
@@ -31799,12 +31835,12 @@ function _rcDlgRender(){
 }
 function _rcDlgPick(id, ev){
   const ctx=window._rcDlg; if(!ctx) return;
-  const cars=rcCarsAt(ctx.facId,ctx.pid,true), c=cars.find(x=>x.id===id); if(!c) return;
+  const cars=ctx.list||[], c=cars.find(x=>x.id===id); if(!c) return;
   if(ctx.sel.has(id)) ctx.sel.delete(id);
   else {
     // cars in transit of one product add up (unload several at once); anything else is looked at alone
     const first=cars.find(x=>ctx.sel.has(x.id));
-    const grp=x=>x.state==='transit'?'t':(x.auto?'a':x.id);
+    const grp=x=>x.state==='transit'?'t':x.state==='history'?'h':(x.auto?'a':x.id);
     if(!first||grp(c)!==grp(first)||first.product_id!==c.product_id) ctx.sel.clear();
     ctx.sel.add(id);
   }
@@ -31812,7 +31848,7 @@ function _rcDlgPick(id, ev){
 }
 function _rcPanelRender(){
   const ctx=window._rcDlg, box=document.getElementById('rc-dlg-panel'); if(!ctx||!box) return;
-  const cars=rcCarsAt(ctx.facId,ctx.pid,true).filter(c=>ctx.sel.has(c.id));
+  const cars=(ctx.list||[]).filter(c=>ctx.sel.has(c.id));
   if(!cars.length){ box.innerHTML=`<div style="color:var(--text-dim)">Click a railcar to unload it or see its details. Click more cars of the same product to unload them together.</div>`; return; }
   const can=rcCanUnload(ctx.facId), c0=cars[0];
   const pn=(DB.products||[]).find(p=>p.id===c0.product_id)?.name||c0.product_id||'—';
@@ -31826,7 +31862,18 @@ function _rcPanelRender(){
     <tbody>${cars.map(info).join('')}</tbody>
     ${cars.length>1?`<tfoot><tr><td colspan="4" style="padding:4px 6px;font-weight:700">${cars.length} cars</td><td style="padding:4px 6px;text-align:right;font-weight:700">${totT.toFixed(2)}</td></tr></tfoot>`:''}</table></div>
     ${flagSet.map(f=>`<div style="color:var(--amber);margin-top:4px">⚠ ${esc(RC_FLAG_TXT[f])}</div>`).join('')}`;
-  if(c0.state==='received'&&!c0.unloaded){
+  if(c0.state==='history'){
+    // Received in SAP before the cut-over: SAP has the car and its tonnes, the silo is the user's.
+    const opts=_railUnloadSiloOptions(ctx.facId,c0.product_id), one=opts.length===1?opts[0].v:'', n=cars.length;
+    h+=`<div style="margin:6px 0">Received in SAP${c0.recv_date?' on '+esc(c0.recv_date):''}${c0.gr_doc?' · document '+esc(c0.gr_doc):''}.<br><span style="color:var(--text-dim)">The silo ${n>1?'these cars':'this car'} went into is not recorded in the Roll.</span></div>`;
+    if(c0.sap_status!=='RECEIVED') h+='';
+    else if(!c0.product_id) h+=`<div style="color:var(--red)">Material ${esc(c0.material)} is on no product.</div>`;
+    else if(can&&opts.length) h+=`<div style="display:flex;gap:8px;align-items:flex-end;margin-top:8px;border-top:1px solid var(--border2);padding-top:8px">
+        <div style="flex:1;min-width:0"><div class="fl">Silo it went into</div><select class="fi" id="rc-as" style="width:100%">${one?'':'<option value="">— silo —</option>'}${opts.map(o=>`<option value="${o.v}"${o.v===one?' selected':''}>${esc(o.lbl)}</option>`).join('')}</select></div>
+        <button onclick="_rcDlgAssign()" style="${btn}background:var(--teal);border:none;color:var(--on-lime);font-weight:700">Set silo${n>1?' · '+n+' cars':''}</button></div>
+      <div style="color:var(--text-dim);margin-top:6px">The car is then registered as unloaded on SAP's date with SAP's tonnes. A total typed for that day stands unless the cars add up to more.</div>`;
+    else if(!can) h+=`<div style="color:var(--text-dim)">Only the terminal's manager can record the silo.</div>`;
+  } else if(c0.state==='received'&&!c0.unloaded){
     h+=`<div style="margin:6px 0">Received in SAP${c0.recv_date?' on '+esc(c0.recv_date):''}${c0.gr_doc?' · document '+esc(c0.gr_doc):''}.<br><span style="color:var(--text-dim)">No silo was recorded for this car in the Roll.</span></div>`;
   } else if(c0.state==='received'){
     const sn=u=>{ if(!u.inv) return 'silo not chosen'; const el=getEl(u.inv), s=invSilos(el).find(x=>x.id===u.silo); return (el?.name||u.inv)+(s?' · '+(s.name||'Silo'):''); };
@@ -31890,8 +31937,8 @@ function _rcDlgUnload(){
 function _rcDlgAssign(){
   const ctx=window._rcDlg; if(!ctx) return;
   const v=document.getElementById('rc-as')?.value||''; if(!v){ statMsg('Pick the silo the product went into'); return; }
-  const [inv,silo]=v.split('|'), cars=rcCarsAt(ctx.facId,ctx.pid,true).filter(c=>ctx.sel.has(c.id)&&c.auto), errs=[];
-  cars.forEach(c=>{ const e=rcAssignSilo(c.id,inv,silo||''); if(e) errs.push((c.car||c.delivery_no)+': '+e); });
+  const [inv,silo]=v.split('|'), cars=(ctx.list||[]).filter(c=>ctx.sel.has(c.id)&&(c.auto||c.state==='history')), errs=[];
+  cars.forEach(c=>{ const e=c.state==='history'?rcRegisterHistory(c.id,inv,silo||''):rcAssignSilo(c.id,inv,silo||''); if(e) errs.push((c.car||c.delivery_no)+': '+e); });
   _rcChanged(errs.length?('⚠ '+errs.join(' · ')):`Silo set for ${cars.length} car${cars.length===1?'':'s'} — running simulation…`, true);
   _rcDlgRender();
 }
