@@ -3278,7 +3278,7 @@ const DB = {
   railcars: [],          // one row per internal delivery, from Avila_Transfers_Detail.xlsx (Data Sources › Real Transfers) — see RAILCARS
   railcar_actions: [],   // { id (delivery), facility_id (destination), unloads:[{date,inv,silo,t,berth}], eta, keep, dismissed, by, at }
   railcars_meta: {},     // { file, file_written, file_date, loaded_at, rows, date_min, date_max }
-  railcar_settings: {},  // { cutover:'YYYY-MM-DD', cutover_days:N (the date follows today, N days behind; 0 = fixed) }
+  railcar_settings: {},  // { cutover:'YYYY-MM-DD', cutover_days:N (the date follows today, N days behind; 0 = fixed), truth_from:'YYYY-MM-DD' (first day SAP is the record of receipts) }
   real_internal_daily:   [], // { date, origin, product, customer_type:'INT', sold_to, sold_to_name, volume } — internal plants' shipments by Sold-To, from Avila_Shipments_Detail.xlsx (Data Sources › Real Sales by plant); last 180 days
   real_internal_meta:    {}, // { loaded_at, file, rows, agg_count, plants, date_min, date_max, ship_tos:{soldTo:{shipTo:name}} }
   real_county_ship:      [], // { b: 'YYYY-MM' or 'YYYY-MM-DD', f: county FIPS | 'ST:GA' | '?', p: product (e.g. BRS_IL(12)/BLK), c: 'EXT'|'INT', t } — every cement shipment of the Detail file by ship-to county (Weekly report › Florida)
@@ -16548,6 +16548,7 @@ function showRailPlacementPopup(facId, pid, ds, counts){
   const unlCars=_unlRows.length?Math.round(_unlRows.reduce((s,u)=>s+(u.cars!=null?(parseFloat(u.cars)||0):u.unit==='cars'?(parseFloat(u.value)||0):((parseFloat(u.value)||0)/carCap)),0)):null;
   const unlSimCars=Math.round(sumAt('railUnloadedHistory')/carCap);
   const anyReal=!!(ryRec||lyRec);
+  const carsRule=_railUnloadIsCars(facId,pid,ds);   // the railcar list is the record of that day's unloading
   const _inp=(id,val)=>`<input class="fi" id="${id}" type="number" min="0" step="1" value="${val!=null?(parseInt(val.cars)||0):''}" placeholder="—" style="width:70px">`;
   const html=`
   <div style="font-family:var(--mono);font-size:9px;min-width:320px">
@@ -16582,10 +16583,10 @@ function showRailPlacementPopup(facId, pid, ds, counts){
         <div class="fl" style="flex:1">↳ spotted rail→local today <span style="opacity:.5">(optional flow)</span></div>
         ${_inp('railpl-spot',spotRec)}<span style="opacity:.5;margin-left:4px">cars</span>
       </div>
-      <div class="fr s2" style="display:flex;align-items:center">
+${carsRule?`      <div style="color:var(--text-dim)">⬇ What was unloaded this day comes from the railcar list.</div>`:`      <div class="fr s2" style="display:flex;align-items:center">
         <div class="fl" style="flex:1">⬇ unloaded to silo today <span style="opacity:.5">(sim: ${unlSimCars})</span></div>
         <input class="fi" id="railpl-unl" type="number" min="0" step="1" value="${unlCars!=null?unlCars:''}" placeholder="—" style="width:70px" oninput="_railCarsRender()"><span style="opacity:.5;margin-left:4px">cars</span>
-      </div>
+      </div>`}
       <div id="railpl-cars"></div>
     </div>
     <div style="margin-top:12px;display:flex;gap:8px;justify-content:space-between;align-items:center">
@@ -16681,6 +16682,10 @@ function _railUpsertRec(type, facId, pid, ds, val){
   if(val!==''&&val!=null){ const now=new Date().toISOString();
     DB.real_rail_daily.push({date:ds,facility_id:facId,product_id:pid,type,cars:Math.max(0,parseInt(val)||0),source:'actual',created_at:now,updated_at:now}); }
 }
+// Is that day's unloading the railcar list's (a closed day, or cars already listed on it)?
+function _railUnloadIsCars(facId, pid, ds){
+  return rcDayClosed(facId,pid,ds)||(DB.real_unloading_daily||[]).some(u=>u.date===ds&&u.facility_id===facId&&u.product_id===pid&&Array.isArray(u.railcars)&&u.railcars.some(rc=>rc&&rc.delivery));
+}
 function _railSavePlacement(facId, pid, ds){
   _railUpsertRec('railyard_count',facId,pid,ds,document.getElementById('railpl-ryc')?.value);
   _railUpsertRec('localyard_count',facId,pid,ds,document.getElementById('railpl-lyc')?.value);
@@ -16724,7 +16729,7 @@ function _railSavePlacement(facId, pid, ds){
 }
 function _railClearPlacement(facId, pid, ds){
   DB.real_rail_daily=(DB.real_rail_daily||[]).filter(rr=>!(['railyard_count','localyard_count','placed'].includes(rr.type)&&rr.date===ds&&rr.facility_id===facId&&(rr.product_id||'')===pid));
-  { // the popup's real-unloading row too (mode 'rail' on this facility's rail berths)
+  if(!_railUnloadIsCars(facId,pid,ds)){ // the popup's real-unloading row too (mode 'rail' on this facility's rail berths)
     const berths=(DB.elements||[]).filter(e=>e.type==='berth'&&(e.props?.berth_type||'')==='Rail Receiving'
       &&(e.assigned_facility_id||e.facility_id)===facId);
     DB.real_unloading_daily=(DB.real_unloading_daily||[]).filter(u=>!(u.date===ds&&u.product_id===pid&&berths.some(b=>b.id===u.berth_id)));
@@ -20078,7 +20083,15 @@ function simulate(elements, connections, horizon, includeProposed=false){
   // to a terminal (applied in the day loop, before the physical yard counts).
   const _rcAsOfDay=todayDayOffset();
   const _rcAsOfYmd=new Date()._ymd();
-  const _rcPipe=rcPipelineAt(_rcAsOfYmd);
+  // Every closed day (rcDayClosed) starts from the car list too, and so does the first day after
+  // them, so the past shows the cars that were really there. {day: {ymd, pipe}}
+  const _rcResets={};
+  { const put=ds=>{ const n=_rcAsOfDay-Math.round((new Date(_rcAsOfYmd+'T12:00:00')-new Date(ds+'T12:00:00'))/864e5);
+      if(n<1||n>horizon||_rcResets[n]) return; const p=rcPipelineAt(ds); if(p) _rcResets[n]={ymd:ds,pipe:p}; };
+    const f=DB.railcar_settings?.truth_from, th=rcTruthThrough();
+    if(f&&th) for(let ds=f;ds<=th&&ds<_rcAsOfYmd;ds=_rcAddDays(ds,1)) put(ds);
+    if(f&&th&&th>=f&&_rcAddDays(th,1)<_rcAsOfYmd) put(_rcAddDays(th,1));
+    put(_rcAsOfYmd); }
   // Seed rail in-transit: pre-built cargo already on the move before day 1 counts as
   // "In Transit" at the destination rail berth until its scheduled arrival day.
   Object.keys(transitQueue).forEach(ad=>{ transitQueue[ad].forEach(arr=>{
@@ -21804,13 +21817,13 @@ function simulate(elements, connections, horizon, includeProposed=false){
     // (Terminal-switch pulls land at the local yard the SAME day they are pulled — see the
     //  SPOTTING step, which now runs just before unloading. The old overnight buffer is gone.)
 
-    // ── RAILCARS: today's pipeline is the car list ─────────────────────────────
+    // ── RAILCARS: today's pipeline (and each closed day's) is the car list ─────
     // For the products the transfers detail file knows at a terminal, whatever the
     // simulation had rolling / standing there from departures before today is replaced by
     // the cars themselves: not unloaded and due = at the terminal (they unload from today),
     // not due yet = arriving on their expected day. Departures from today on flow normally.
-    if(_rcPipe&&day===_rcAsOfDay){
-      const _seen=new Set();
+    if(_rcResets[day]){
+      const _rcPipe=_rcResets[day].pipe, _rcYmd=_rcResets[day].ymd, _seen=new Set();
       elements.filter(e=>e.type==='berth'&&(e.props?.berth_type||'')==='Rail Receiving').forEach(berth=>{
         const bs=state[berth.id]; if(!bs||!bs.railArrived) return;
         const facId=berth.assigned_facility_id||berth.facility_id, pp=_rcPipe[facId]; if(!pp) return;
@@ -21824,7 +21837,7 @@ function simulate(elements, connections, horizon, includeProposed=false){
           transitQueue[ad].forEach(arr=>{ if(arr.berthId!==berth.id||!(arr.depDay===undefined||arr.depDay<day)||!arr.byProduct) return;
             pp.pids.forEach(pid=>{ delete arr.byProduct[pid]; }); }); });
         if(first) pp.coming.forEach(c=>{
-          const ad=day+Math.max(1,Math.round((new Date(c.eta+'T12:00:00')-new Date(_rcAsOfYmd+'T12:00:00'))/864e5));
+          const ad=day+Math.max(1,Math.round((new Date(c.eta+'T12:00:00')-new Date(_rcYmd+'T12:00:00'))/864e5));
           if(ad>horizon) return;
           (transitQueue[ad]=transitQueue[ad]||[]).push({berthId:berth.id,byProduct:{[c.pid]:c.t},fromFacId:c.from,toFacId:facId,depDay:0});
           bs.railTransitT[c.pid]=(bs.railTransitT[c.pid]||0)+c.t;
@@ -21847,7 +21860,8 @@ function simulate(elements, connections, horizon, includeProposed=false){
           const bs=state[berth.id]; if(!bs||!bs.railArrived) return;
           const facId=berth.assigned_facility_id||berth.facility_id;
           const carCap=parseFloat(berth.props.car_capacity_t)||RAIL_CAR_T_DEFAULT;
-          _ycRows.filter(rr=>rr.facility_id===facId).forEach(rr=>{
+          // (a closed day's cars come from the car list, not from a typed count)
+          _ycRows.filter(rr=>rr.facility_id===facId&&!rcDayClosed(facId,rr.product_id,_ycDate)).forEach(rr=>{
             const pid=rr.product_id||''; const t=Math.max(0,parseFloat(rr.cars)||0)*carCap;
             if(rr.type==='railyard_count'){ if(pid) bs.railArrived[pid]=t; else bs.railArrived={['']:t}; }
             else { if(pid) bs.berthQueue[pid]=t; else bs.berthQueue={['']:t}; }
@@ -22080,6 +22094,11 @@ function simulate(elements, connections, horizon, includeProposed=false){
       });
     }
 
+    // Rail products on a day SAP's list closes (rcDayClosed): only its receipts unload. Their
+    // cars are set aside while the berth unloads by itself and put back after the loop.
+    const _railHeld=[];
+    const _railClosed=(berth,pid)=>(berth.props?.berth_type||'')==='Rail Receiving'
+      &&rcDayClosed(berth.assigned_facility_id||berth.facility_id,pid,new Date(simStartDate.getTime()+(day-1)*864e5)._ymd());
     elements.filter(e=>e.type==='berth').forEach(berth=>{
       const bs=state[berth.id];
       // Record arrivals for this berth today
@@ -22130,6 +22149,13 @@ function simulate(elements, connections, horizon, includeProposed=false){
           const _qSum=()=>Object.values(bs.berthQueue||{}).reduce((a,b)=>a+b,0);
           const _samePid=(a,b)=>a===b||(!!a&&!!b&&_pidCanon(a)===_pidCanon(b));
           Object.entries(_realByPid).forEach(([pid,amt])=>{
+            // SAP's receipt of a closed day: off the cars at the terminal, then the ones at the rail
+            // yard (tomorrow starts from the car list again).
+            if(bs.railArrived&&_railClosed(berth,pid)){
+              let left=amt;
+              [bs.berthQueue,bs.railArrived].forEach(o=>{ const k=Math.min(left,o[pid]||0); if(k>0){ o[pid]-=k; left-=k; } });
+              return;
+            }
             let qp=Object.keys(bs.berthQueue||{}).find(p=>_samePid(p,pid)&&(bs.berthQueue[p]||0)>=0.5);
             if(!qp){
               const wi=(bs.vesselPending||[]).findIndex(p=>_samePid(p.productId,pid)&&(p.quantity_t||0)>=0.5);
@@ -22157,6 +22183,9 @@ function simulate(elements, connections, horizon, includeProposed=false){
           return;
         }
       }
+
+      if(bs.railArrived) Object.keys(bs.berthQueue||{}).forEach(pid=>{
+        if((bs.berthQueue[pid]||0)>0&&_railClosed(berth,pid)){ _railHeld.push([bs,pid,bs.berthQueue[pid]]); delete bs.berthQueue[pid]; } });
 
       // ── CAMPAIGN: forced Anchorage — vessel vacates the berth entirely for the window ──
       // Real unloading entries (checked above) still win over this for any day they cover.
@@ -22364,6 +22393,7 @@ function simulate(elements, connections, horizon, includeProposed=false){
       if(_ranToday) bs.runDays=(bs.runDays||0)+1;
       r.berthUnloadHistory[berth.id].push(Math.round(_unloadedToday));
     });
+    _railHeld.forEach(([bs,pid,q])=>{ bs.berthQueue[pid]=(bs.berthQueue[pid]||0)+q; });
 
     // (Rail SPOTTING used to run here, after unloading, with an overnight buffer. It now
     //  runs BEFORE the unload loop — same-day pull & unload, capped by the local yard's
@@ -31371,6 +31401,13 @@ function rcAction(id, create){
 }
 // SAP is the truth through the day before the file was written (the run day itself is still open).
 function rcTruthThrough(){ const d=DB.railcars_meta?.file_date; return d?_rcAddDays(d,-1):''; }
+// A CLOSED day of a terminal × product: SAP's file (plus the cars a manager unloaded one by
+// one) is the whole record of what was received. A typed total does not count on it and the
+// simulation unloads nothing by itself — no receipt means 0.
+function rcDayClosed(facId, pid, ds){
+  const from=DB.railcar_settings?.truth_from; if(!from||!ds||ds<from) return false;
+  const th=rcTruthThrough(); return !!th&&ds<=th&&rcCovers(facId,pid);
+}
 function rcCars(){
   rcEnsure();
   const sig=[DB.railcars.length, DB.railcars_meta.loaded_at, _rcActSig(), _rcToday(), DB.railcar_settings.cutover, (DB.elements||[]).length].join('|');
@@ -31465,11 +31502,9 @@ function _rcWriteUnload(c, parts, date, noSilo){
     if(!row){ row={date,facility_id:c.dest_facility_id,berth_id:berth,product_id:c.product_id,mode:'rail',value:0,unit:'t',cars:0,railcars:[],source:'actual',created_at:now,updated_at:now}; DB.real_unloading_daily.push(row); }
     if(row.unit==='cars'){ const cc=parseFloat(getEl(berth)?.props?.car_capacity_t)||RAIL_CAR_T_DEFAULT; row.cars=parseFloat(row.value)||0; row.value=row.cars*cc; row.unit='t'; }
     if(!Array.isArray(row.railcars)) row.railcars=[];
-    // A total someone typed for the day (before the car list was the record) is the same
-    // cars: the listed cars stand for it and only raise it once they add up to more.
-    if(row.typed_t==null){ const ls=_rcRowCarSum(row); row.typed_t=Math.max(0,Math.round(((parseFloat(row.value)||0)-ls.t)*100)/100); row.typed_cars=Math.max(0,(parseInt(row.cars)||0)-ls.n); }
+    _rcRowTyped(row);
     row.railcars.push({car:c.car,t,inv:o?o.inv:'',silo:o?(o.silo||''):'',delivery:c.id});
-    { const ls=_rcRowCarSum(row); row.value=Math.round(Math.max(row.typed_t,ls.t)*100)/100; row.cars=Math.max(row.typed_cars||0,ls.n); }
+    _rcRowTotal(row);
     row.updated_at=now;
     done.push({date,inv:o?o.inv:'',silo:o?(o.silo||''):'',t,berth});
   });
@@ -31480,6 +31515,34 @@ function _rcRowCarSum(row){
   const ls=(Array.isArray(row.railcars)?row.railcars:[]).filter(rc=>rc&&rc.delivery);
   return {t:ls.reduce((s,rc)=>s+(+rc.t||0),0), n:new Set(ls.map(rc=>rc.delivery)).size};
 }
+// Sets the total someone typed for the day apart from the file's cars (once per row).
+function _rcRowTyped(row){
+  if(row.typed_t!=null) return;
+  const ls=_rcRowCarSum(row);
+  row.typed_t=Math.max(0,Math.round(((parseFloat(row.value)||0)-ls.t)*100)/100); row.typed_cars=Math.max(0,(parseInt(row.cars)||0)-ls.n);
+}
+// The row's total. Closed day: the listed cars, whatever was typed (a car typed one day and
+// received in SAP the next would count twice). Any other day: the typed total is the same
+// cars, so the listed ones only raise it once they add up to more.
+function _rcRowTotal(row){
+  const ls=_rcRowCarSum(row), closed=rcDayClosed(row.facility_id,row.product_id,row.date);
+  row.value=Math.round((closed?ls.t:Math.max(row.typed_t||0,ls.t))*100)/100; row.cars=closed?ls.n:Math.max(row.typed_cars||0,ls.n);
+}
+// Every rail row of the closed days, brought to that rule (typed car lines are set aside too).
+function _rcCloseRows(){
+  const now=new Date().toISOString(); let n=0;
+  (DB.real_unloading_daily||[]).forEach(u=>{
+    const b=getEl(u.berth_id); if((b?.props?.berth_type||'')!=='Rail Receiving'||!rcDayClosed(u.facility_id,u.product_id,u.date)) return;
+    const v0=u.value, c0=u.cars;
+    if(u.unit==='cars'){ const cc=parseFloat(b.props?.car_capacity_t)||RAIL_CAR_T_DEFAULT; u.cars=parseFloat(u.value)||0; u.value=u.cars*cc; u.unit='t'; }
+    _rcRowTyped(u);
+    const own=(Array.isArray(u.railcars)?u.railcars:[]).filter(rc=>rc&&!rc.delivery);
+    if(own.length){ u.typed_railcars=(u.typed_railcars||[]).concat(own); u.railcars=u.railcars.filter(rc=>rc&&rc.delivery); }
+    _rcRowTotal(u);
+    if(u.value!==v0||u.cars!==c0||own.length){ u.updated_at=now; n++; }
+  });
+  return n;
+}
 // Takes a car's lines back off real_unloading_daily.
 function _rcRemoveUnload(id){
   const now=new Date().toISOString(); let first=true;
@@ -31487,14 +31550,14 @@ function _rcRemoveUnload(id){
     if(!Array.isArray(u.railcars)) return;
     const mine=u.railcars.filter(rc=>rc.delivery===id); if(!mine.length) return;
     u.railcars=u.railcars.filter(rc=>rc.delivery!==id);
-    if(u.typed_t!=null){ const ls=_rcRowCarSum(u); u.value=Math.round(Math.max(u.typed_t,ls.t)*100)/100; u.cars=Math.max(u.typed_cars||0,ls.n); }
+    if(u.typed_t!=null) _rcRowTotal(u);
     else {
       u.value=Math.max(0,Math.round(((parseFloat(u.value)||0)-mine.reduce((s,rc)=>s+(+rc.t||0),0))*100)/100);
       if(first){ u.cars=Math.max(0,(parseInt(u.cars)||0)-1); first=false; }
     }
     u.updated_at=now;
   });
-  DB.real_unloading_daily=(DB.real_unloading_daily||[]).filter(u=>!(Array.isArray(u.railcars)&&!u.railcars.length&&!((parseFloat(u.value)||0)>0)&&(u.mode||'')==='rail'));
+  DB.real_unloading_daily=(DB.real_unloading_daily||[]).filter(u=>!(Array.isArray(u.railcars)&&!u.railcars.length&&!((parseFloat(u.value)||0)>0)&&!(u.typed_t>0)&&(u.mode||'')==='rail'));
 }
 function rcUndoUnload(id){
   const c=rcCars().find(x=>x.id===id), a=rcAction(id); if(!c||!a||!(a.unloads||[]).length) return 'Nothing to undo';
@@ -31542,6 +31605,7 @@ function rcSyncReceived(){
     const act=rcAction(c.id,true); act.unloads=done; act.auto=true; act.by='SAP'; act.at=_rcStamp();
     res.added++; if(!done[0].inv) res.nosilo++;
   });
+  _rcCloseRows();
   _rcCache=null;
   return res;
 }
@@ -31712,16 +31776,20 @@ function rcCovers(facId, pid){
 }
 // What is on the way to each terminal on `today` according to the car list:
 // {facId:{pids:Set, yard:{pid:t}, coming:[{eta,pid,t,from}]}} — only cars that already left.
+// A closed day gives that day's cars as the dialog lists them: still in transit now, or received
+// on it or later; the ones leaving the origin that day included.
 function rcPipelineAt(today){
-  const cut=DB.railcar_settings?.cutover; if(!cut||today<cut||!(DB.railcars||[]).length) return null;
+  const cut=DB.railcar_settings?.truth_from||DB.railcar_settings?.cutover; if(!cut||today<cut||!(DB.railcars||[]).length) return null;
+  const past=today<_rcToday(), closed=past&&today<=rcTruthThrough();
   const out={}; let any=false;
   rcCars().forEach(c=>{
     if(c.mode!=='rail'||!c.dest_facility_id||!c.product_id) return;
     const o=(out[c.dest_facility_id]=out[c.dest_facility_id]||{pids:new Set(),yard:{},coming:[]});
     o.pids.add(c.product_id); any=true;
-    if(c.state!=='transit'||!c.dep||c.dep>=today) return;   // not left yet → the origin's switch ships it
+    const on=c.state==='transit'||(past&&(c.state==='received'||c.state==='history')&&!!c.recv_date&&c.recv_date>=today);
+    if(!on||!c.dep||(closed?c.dep>today:c.dep>=today)) return;   // not left yet → the origin's switch ships it
     const t=c.qty_t!=null?c.qty_t:0; if(!(t>0)) return;
-    if(!c.eta||c.eta<=today) o.yard[c.product_id]=(o.yard[c.product_id]||0)+t;
+    if(!c.eta||c.eta<=today||(past&&c.recv_date===today)) o.yard[c.product_id]=(o.yard[c.product_id]||0)+t;
     else o.coming.push({eta:c.eta,pid:c.product_id,t,from:c.origin_facility_id});
   });
   return any?out:null;
@@ -31734,7 +31802,7 @@ function _rcPillSty(c, sel){
   const k=c.colour==='black'?'background:var(--text);color:var(--surface);'
          :c.colour==='green'?'background:rgba(var(--green-rgb),.22);color:var(--text);border-color:var(--green);'
          :'background:rgba(var(--yellow-rgb),.25);color:var(--text);border-color:var(--yellow);';
-  return base+k+(c.later?'opacity:.6;border-style:dashed;':'')+(sel?'outline:2px solid var(--sky);outline-offset:1px;':'');
+  return base+k+(sel?'outline:2px solid var(--sky);outline-offset:1px;':'');
 }
 function _rcOverlay(html, border, maxW){
   let ov=document.getElementById('camp-overlay');
@@ -31755,18 +31823,18 @@ function rcCellOpen(facId, pid, ds, rolling){
   if(rolling) showRailTransitPopup(facId,pid,ds); else showRailPlacementPopup(facId,pid,ds);
 }
 // The cars of a terminal as of a date, from the file — history included. `view` says what the
-// car was on that date: 'transit' (not received yet: still in transit now, or received later
-// = `later`, shown faded) or 'received' (received that very day). Colours are for that date
-// (green = at the terminal by then); a car still in transit takes today's when the date is past.
+// car was on that date: 'transit' (not received yet) or 'received' (received that very day).
+// Colours are for that date too (green = at the terminal by then).
 function rcCarsOn(facId, pid, date){
-  const today=_rcToday(), ref=date>today?date:today;
+  const today=_rcToday();
   return rcCars().map(c=>{
     if(c.mode!=='rail'||c.dest_facility_id!==facId||(pid&&c.product_id!==pid)) return null;
-    if(c.state==='transit') return (date>=today||!c.ship_date||c.ship_date<=date)?{...c, view:'transit', colour:c.eta&&ref>=c.eta?'green':'yellow'}:null;
+    const dep=c.dep||c.ship_date||'';
+    if(c.state==='transit') return (date>=today||!dep||dep<=date)?{...c, view:'transit', colour:c.eta&&date>=c.eta?'green':'yellow'}:null;
     if(c.state!=='received'&&c.state!=='history') return null;
     const rd=c.recv_date||''; if(!rd) return null;
     if(rd===date) return {...c, view:'received', colour:'black'};
-    if(c.ship_date&&c.ship_date<=date&&date<rd) return {...c, view:'transit', later:true, colour:c.eta&&date>=c.eta?'green':'yellow'};
+    if(dep&&dep<=date&&date<rd) return {...c, view:'transit', colour:c.eta&&date>=c.eta?'green':'yellow'};
     return null;
   }).filter(Boolean);
 }
@@ -31786,34 +31854,38 @@ function _rcDlgRender(){
   const isR=c=>(c.view||c.state)!=='transit';   // received as the dialog shows it (a past date: on that date)
   const nTr=cars.filter(c=>!isR(c)).length, nGr=cars.filter(c=>!isR(c)&&c.colour==='green').length,
     nRc=ctx.date?cars.filter(c=>isR(c)&&c.recv_date===ctx.date).length:0, tRc=ctx.date?cars.filter(c=>isR(c)&&c.recv_date===ctx.date).reduce((s,c)=>s+(c.unload_t!=null?c.unload_t:(c.qty_t||0)),0):0;
-  // What the simulation shows in the cell that was clicked, to compare with the car list.
+  // Start of the day = what the Roll's In Transit cell shows: the cars received that day still count.
+  const nAt=nGr+nRc, nRoll=nTr-nGr;
   let simLine='';
   if(ctx.date&&ctx.pid&&S.simResults&&S.simCfg?.start_date){
     const pl=railTerminalPulls(ctx.facId), d=Math.round((new Date(ctx.date+'T12:00:00')-new Date(S.simCfg.start_date+'T12:00:00'))/864e5)+1;
-    if(pl.hasSim&&d>=1){ const k=x=>Math.round((x||0)/pl.carCap);
-      simLine=`<div style="color:var(--text-dim);margin-top:2px">The Roll's cells on this date: ${k(pl.availT(ctx.pid,d))} available · ${k(pl.transitT(ctx.pid,d))} still rolling · ${k(pl.unloadedT(ctx.pid,d))} received</div>`; }
+    if(pl.hasSim&&d>=1&&!ctx.recv){ const k=x=>Math.round((x||0)/pl.carCap), v=[k(pl.availT(ctx.pid,d)),k(pl.transitT(ctx.pid,d)),k(pl.unloadedT(ctx.pid,d))];
+      if(v[0]!==nAt||v[1]!==nRoll||v[2]!==nRc) simLine=`<div style="color:var(--text-dim);margin-top:2px">The Roll's cells show ${v[0]} at the terminal · ${v[1]} still rolling · ${v[2]} received${ctx.date>=_rcToday()?' (forecast)':''}</div>`; }
+    const ty=(DB.real_unloading_daily||[]).filter(u=>u.date===ctx.date&&u.facility_id===ctx.facId&&u.product_id===ctx.pid&&u.typed_t>0);
+    if(ty.length&&rcDayClosed(ctx.facId,ctx.pid,ctx.date)){ const n=ty.reduce((s,u)=>s+(+u.typed_cars||0),0);
+      if(n!==nRc) simLine+=`<div style="color:var(--amber);margin-top:2px">⚠ ${n} car(s) had been typed for this day — SAP's ${nRc} are used</div>`; }
   }
-  // one line per departure × origin × product × expected arrival
-  const groups=new Map();
-  cars.forEach(c=>{ const k=(isR(c)?['~',c.recv_date||'',c.unloaded?'u':'s']:['',c.eta||'',c.dep||'',c.later?c.recv_date:'']).concat([c.origin_name,c.product_id]).join('|');
+  // one line per departure × expected arrival (× origin × product), whatever became of each car
+  const groups=new Map(), pillOrd={green:0,yellow:1,black:2};
+  cars.forEach(c=>{ const k=[c.eta||'',c.dep||'',c.origin_name,c.product_id].join('|');
     if(!groups.has(k)) groups.set(k,{c,list:[]}); groups.get(k).list.push(c); });
+  groups.forEach(g=>g.list.sort((a,b)=>(pillOrd[a.colour]??3)-(pillOrd[b.colour]??3)||String(a.car||'').localeCompare(String(b.car||''))));
   const th=s=>`<th style="text-align:left;padding:4px 8px;font-size:8px;letter-spacing:.5px;text-transform:uppercase;color:var(--text-dim);border-bottom:1px solid var(--border2);white-space:nowrap">${s}</th>`;
   const td=(s,x)=>`<td style="padding:5px 8px;border-bottom:1px solid var(--border);vertical-align:top;${x||''}">${s}</td>`;
   const pill=c=>{ const fl=c.flags.filter(f=>RC_FLAG_TXT[f]);
     const tip=[`${c.car||'(no car number)'} · delivery ${c.delivery_no}`, `${c.qty_t!=null?c.qty_t+' t':'no tonnes'} · SAP: ${c.sap_status||'—'}${c.gr_date?' · received in SAP '+c.gr_date:''}`,
       c.state!=='transit'?(c.unloaded?`Unloaded ${c.unload_date} · ${c.unload_t} t${c.by?' · by '+c.by:''}`:`Received in SAP ${c.recv_date||'—'} · silo not recorded`):`Expected ${c.eta||'—'}${c.eta_edited?' (edited)':''}`].concat(fl.map(f=>'⚠ '+RC_FLAG_TXT[f])).join('\n');
     return `<span title="${esc(tip)}" style="${_rcPillSty(c,ctx.sel.has(c.id))}" onclick="_rcDlgPick('${esc(c.id)}',event)">${fl.length?'⚠ ':''}${esc(c.car||c.delivery_no)}</span>`; };
-  const rows=[...groups.values()].sort((a,b)=>isR(a.c)-isR(b.c)||(isR(a.c)?String(b.c.recv_date).localeCompare(String(a.c.recv_date)):0)||String(a.c.eta).localeCompare(String(b.c.eta))||String(a.c.dep).localeCompare(String(b.c.dep)))
+  const rows=[...groups.values()].sort((a,b)=>String(a.c.eta||'').localeCompare(String(b.c.eta||''))||String(a.c.dep||'').localeCompare(String(b.c.dep||'')))
     .map(g=>`<tr>${td(_rcFmt(g.c.dep),'white-space:nowrap')}${td(esc(g.c.origin_name||g.c.send_plant))}${td(esc(fac?.name||g.c.dest_name))}${td(esc(pn(g.c.product_id)))}`
-      +`${td(isR(g.c)?'<span style="color:var(--text-dim)">'+(g.c.unloaded?'unloaded ':'received ')+_rcFmt(g.c.recv_date)+'</span>':_rcFmt(g.c.eta)+(g.c.later?'<br><span style="color:var(--text-dim)">received '+_rcFmt(g.c.recv_date)+'</span>':''),'white-space:nowrap')}${td(String(g.list.length),'text-align:center')}${td(g.list.map(pill).join(''))}</tr>`).join('');
-  const legend=[['yellow','In transit, before its expected switch day'],['green','In transit, available to unload']].concat(cars.some(isR)?[['black','Received / unloaded']]:[])
-    .map(([k,t])=>`<span><span style="${_rcPillSty({colour:k})}cursor:default;padding:1px 7px">&nbsp;</span>${t}</span>`).join('')
-    +(cars.some(c=>c.later)?`<span><span style="${_rcPillSty({colour:'yellow',later:true})}cursor:default;padding:1px 7px">&nbsp;</span>In transit on this date, received since</span>`:'');
+      +`${td(_rcFmt(g.c.eta),'white-space:nowrap')}${td(String(g.list.length),'text-align:center')}${td(g.list.map(pill).join(''))}</tr>`).join('');
+  const legend=[['yellow','In transit, still rolling'],['green','In transit, at the terminal — available to unload']].concat(cars.some(isR)?[['black',ctx.date&&!ctx.recv?'Received on this date':'Received']]:[])
+    .map(([k,t])=>`<span><span style="${_rcPillSty({colour:k})}cursor:default;padding:1px 7px">&nbsp;</span>${t}</span>`).join('');
   let h=`<div style="font-family:var(--mono);font-size:9px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:8px">
       <div><div style="font-size:11px;font-weight:700">🚃 Railcars to ${esc(fac?.name||ctx.facId)}${ctx.date?' on '+esc(_rcFmt(ctx.date)):' — in transit'}
           <span style="font-weight:400;margin-left:10px;white-space:nowrap">${ctx.date?`<a href="#" onclick="_rcDlgDay(-1);return false" title="Day before" style="color:var(--teal);text-decoration:none">◀</a> <a href="#" onclick="_rcDlgDay(1);return false" title="Day after" style="color:var(--teal);text-decoration:none">▶</a> · <a href="#" onclick="_rcDlgDay(0);return false" title="Every car in transit now, whatever the date" style="color:var(--teal)">all dates</a>${ctx.pid?` · <a href="#" onclick="showRailPlacementPopup('${esc(ctx.facId)}','${esc(ctx.pid)}','${esc(ctx.date)}',true);return false" title="The typed yard counts of this date (the pop-up used before the car list)" style="color:var(--text-dim)">yard counts</a>`:''}`:''}</span></div>
-        <div style="color:var(--text-dim);margin-top:2px">${ctx.pid?esc(pn(ctx.pid))+' · ':''}${nTr} car(s) in transit (${nGr} available · ${nTr-nGr} not at the terminal yet)${ctx.date?` · ${nRc} received on this date${nRc?' ('+_fmtInt(Math.round(tRc))+' t)':''}`:''} · SAP file of ${esc(m.file_written||'—')}</div>${simLine}</div>
+        <div style="color:var(--text-dim);margin-top:2px">${ctx.pid?esc(pn(ctx.pid))+' · ':''}${ctx.date?`${nAt} at the terminal at the start of the day${nRc?` − ${nRc} received (${_fmtInt(Math.round(tRc))} t) = ${nGr} left`:' · none received'} · ${nRoll} still rolling`:`${nTr} car(s) in transit (${nGr} at the terminal · ${nRoll} still rolling)`} · SAP file of ${esc(m.file_written||'—')}</div>${simLine}</div>
       <button onclick="closeCampaignPopup()" title="Close (Esc)" style="background:transparent;border:none;color:var(--text-dim);cursor:pointer;font-size:16px;line-height:1">✕</button>
     </div>
     <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;color:var(--text-dim);margin-bottom:8px">${legend}<span style="opacity:.7">Colours are a guide — any car in transit can be unloaded.</span>
@@ -32056,10 +32128,14 @@ function rcRollCutover(){
   if(s.cutover_days==null) s.cutover_days=RC_CUTOVER_ROLL;
   if(s.cutover_days>0){ const want=_rcAddDays(_rcToday(),-s.cutover_days); if(s.cutover!==want){ s.cutover=want; _rcCache=null; } }
   else if(!s.cutover){ s.cutover=_rcToday(); _rcCache=null; }
+  _rcTruthFrom();
 }
+// First day SAP's list is the record of what was received: the earliest cut-over used. The
+// rolling cut-over moves on, but the days it already covered stay SAP's.
+function _rcTruthFrom(){ const s=DB.railcar_settings; if(s.cutover&&(!s.truth_from||s.cutover<s.truth_from)) s.truth_from=s.cutover; }
 function rcSetCutover(v){
   if(!rcCanAdmin()){ statMsg('Only an admin sets the cut-over date'); return; }
-  rcEnsure(); DB.railcar_settings.cutover=v||''; DB.railcar_settings.cutover_days=0; _rcCache=null; rcSyncReceived();
+  rcEnsure(); DB.railcar_settings.cutover=v||''; DB.railcar_settings.cutover_days=0; _rcTruthFrom(); _rcCache=null; rcSyncReceived();
   _rcChanged('Cut-over fixed on that date — running simulation…', true); _rcRecRender();
 }
 function rcSetCutoverDays(v){
