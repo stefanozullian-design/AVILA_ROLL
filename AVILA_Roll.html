@@ -4826,11 +4826,16 @@ function clearCanvas(){
 // ═══════════════════════════════════════════════════════
 // One block per facility. Inside a block the columns follow the process, left to right
 // (sources → receiving → raw mill → kiln → clinker → finish mill → cement → packing → packed →
-// dispatch → demand points); rows are ordered so that connected elements sit near each other.
+// dispatch → demand points) or top to bottom, as chosen in the preview bar; rows are ordered so that connected elements sit near each other.
 // The blocks are packed in rows; a facility is followed by the ones it feeds (rail, vessel). Nothing is written until
 // the user presses Keep: the preview only moves what is drawn, DB keeps the old positions, so a
 // save that happens meanwhile cannot store the preview. Keep stores the old positions for Undo.
-const AL_COLX=128, AL_SUBX=96, AL_ROWY=64, AL_MAXROWS=10, AL_GAPX=192, AL_GAPY=128, AL_UNDO_KEY='avila_topo_layout_undo';
+// Spacing per flow direction: stage = one process step to the next, sub = between the wrapped lines
+// of one step, cross = between neighbours of the same step. Names are written under each element,
+// so neighbours side by side (top-to-bottom flow) need more room than neighbours stacked.
+const AL_DIMS={right:{stage:128,sub:96,cross:64}, down:{stage:96,sub:64,cross:96}};
+function _alFlow(){ try{ return localStorage.getItem('avila_topo_layout_flow')==='right'?'right':'down'; }catch(e){ return 'down'; } }
+const AL_MAXROWS=10, AL_GAPX=192, AL_GAPY=128, AL_UNDO_KEY='avila_topo_layout_undo';
 function _alStage(el,feedsMill){
   switch(el.type){
     case 'supply_source': return 0;
@@ -4871,25 +4876,29 @@ function _alLevels(ids,edges,start){
   return lv;
 }
 // One facility: returns {pos: id → {x,y} relative to the block's top-left, w, h}.
-function _alBlock(els,edges,links){
+function _alBlock(els,edges,links,flow){
+  const D=AL_DIMS[flow], down=flow==='down';
   const ids=els.map(e=>e.id), byId=new Map(els.map(e=>[e.id,e]));
   const feeds=new Set(edges.filter(([a,b])=>byId.get(b).type==='finish_mill').map(([a])=>a));
   const lv=_alLevels(ids,edges,id=>_alStage(byId.get(id),feeds.has(id)));
   const nb=new Map(ids.map(id=>[id,[]]));
   edges.concat(links).forEach(([a,b])=>{ nb.get(a).push(b); nb.get(b).push(a); });
   const cols=[...new Set(ids.map(id=>lv.get(id)))].sort((a,b)=>a-b)
-    .map(s=>els.filter(e=>lv.get(e.id)===s).sort((a,b)=>(a.y-b.y)||(a.x-b.x)).map(e=>e.id));
+    .map(s=>els.filter(e=>lv.get(e.id)===s).sort((a,b)=>down?(a.x-b.x)||(a.y-b.y):(a.y-b.y)||(a.x-b.x)).map(e=>e.id));
   _alSort(cols,nb);
   const shape=cols.map(c=>{ const k=Math.ceil(c.length/AL_MAXROWS); return {k, rows:Math.ceil(c.length/k)}; });
-  const h=Math.max(...shape.map(s=>s.rows))*AL_ROWY;
-  const pos=new Map(); let x=0;
-  cols.forEach((c,ci)=>{ const {k,rows}=shape[ci], top=(h-rows*AL_ROWY)/2+AL_ROWY/2;
-    c.forEach((id,i)=>pos.set(id,{x:x+(i%k)*AL_SUBX, y:top+Math.floor(i/k)*AL_ROWY}));
-    x+=(k-1)*AL_SUBX+AL_COLX; });
-  return {pos, w:x-AL_COLX, h};
+  // a = along the flow, c = across it; a top-to-bottom flow is the same picture with the axes swapped
+  const h=Math.max(...shape.map(s=>s.rows))*D.cross;
+  const pos=new Map(); let a=0;
+  cols.forEach((col,ci)=>{ const {k,rows}=shape[ci], top=(h-rows*D.cross)/2+D.cross/2;
+    col.forEach((id,i)=>{ const pa=a+(i%k)*D.sub, pc=top+Math.floor(i/k)*D.cross; pos.set(id,down?{x:pc,y:pa}:{x:pa,y:pc}); });
+    a+=(k-1)*D.sub+D.stage; });
+  const len=a-D.stage+(down?32:0); // room for the names under the last line
+  return down?{pos,w:h,h:len}:{pos,w:len,h};
 }
 // The whole proposal for the elements on screen: {els: id → {x,y}, labels: id → {x,y}} or null.
 function _alCompute(){
+  const flow=_alFlow();
   const els=_topoShownEls().filter(e=>ET[e.type]); if(!els.length) return null;
   const byId=new Map(els.map(e=>[e.id,e])), facOf=e=>_elFac(e)||'';
   const pairs=(rows,a,b)=>(rows||[]).filter(r=>byId.has(r[a])&&byId.has(r[b])&&r[a]!==r[b]).map(r=>[r[a],r[b]]);
@@ -4900,7 +4909,7 @@ function _alCompute(){
   const fids=[...new Set(els.map(facOf))].sort((a,b)=>((order.indexOf(a)+1)||999)-((order.indexOf(b)+1)||999));
   const blocks=new Map();
   fids.forEach(f=>{ const mine=els.filter(e=>facOf(e)===f), has=([a])=>facOf(byId.get(a))===f;
-    const b=_alBlock(mine, conns.filter(p=>same(p)&&has(p)), links.filter(p=>same(p)&&has(p)));
+    const b=_alBlock(mine, conns.filter(p=>same(p)&&has(p)), links.filter(p=>same(p)&&has(p)), flow);
     b.cy=mine.reduce((s,e)=>s+e.y,0)/mine.length; blocks.set(f,b); });
   // 2. order the blocks so that a facility is followed by the ones it feeds (rail, vessel, silo link)
   const fEdges=[]; conns.concat(links).forEach(p=>{ if(same(p)) return;
@@ -4962,9 +4971,17 @@ function autoLayout(){
   });
   S.layoutPrev=p;
   const part=(S.topoFacFilter&&S.topoFacFilter.size)?'the facilities shown':'the whole network';
+  const fl=_alFlow(), on='color:var(--text);border-color:var(--text)';
   _alBar(`<b>Auto layout preview</b> — ${part}, ${p.els.size} elements. Nothing is saved yet.`+
+    `<span>Flow:</span><button onclick="autoLayoutFlow('down')" style="${fl==='down'?on:''}">Top to bottom</button>`+
+    `<button onclick="autoLayoutFlow('right')" style="${fl==='right'?on:''}">Left to right</button>`+
     `<button onclick="autoLayoutKeep()" style="color:var(--green);border-color:var(--green)">Keep this layout</button>`+
     `<button onclick="autoLayoutCancel()">Cancel</button>`);
+}
+// Switch the flow direction of the proposal (remembered for next time) and show it again.
+function autoLayoutFlow(f){
+  try{ localStorage.setItem('avila_topo_layout_flow',f==='right'?'right':'down'); }catch(e){}
+  if(S.layoutPrev){ autoLayoutCancel(); autoLayout(); }
 }
 function autoLayoutCancel(){
   const p=S.layoutPrev; if(!p) return;
