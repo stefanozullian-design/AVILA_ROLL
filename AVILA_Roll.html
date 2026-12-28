@@ -532,9 +532,9 @@ select.loc-field-input{appearance:none;cursor:pointer;background-image:url("data
 #topo-svg.sl-picking #el-layer g.sl-origin .el-shape{stroke:var(--orange);stroke-width:3;filter:url(#glow);}
 .sl-link{cursor:pointer;}
 .sl-link:hover .sl-vis{stroke-width:3;}
-#sl-pick-bar{position:absolute;bottom:14px;left:50%;transform:translateX(-50%);width:max-content;z-index:12;display:none;align-items:center;gap:8px;flex-wrap:wrap;justify-content:center;background:var(--surface2);border:1px solid var(--orange);border-radius:3px;padding:6px 10px;font-family:var(--mono);font-size:9px;color:var(--text);max-width:92%;}
+#sl-pick-bar,#al-bar{position:absolute;bottom:14px;left:50%;transform:translateX(-50%);width:max-content;z-index:12;display:none;align-items:center;gap:8px;flex-wrap:wrap;justify-content:center;background:var(--surface2);border:1px solid var(--orange);border-radius:3px;padding:6px 10px;font-family:var(--mono);font-size:9px;color:var(--text);max-width:92%;}
 #sl-pick-bar select{background:var(--surface);color:var(--text);border:1px solid var(--border2);font-family:var(--mono);font-size:9px;padding:2px 4px;max-width:260px;}
-#sl-pick-bar button{background:transparent;color:var(--text-dim);border:1px solid var(--border2);font-family:var(--mono);font-size:9px;padding:2px 8px;cursor:pointer;border-radius:2px;}
+#sl-pick-bar button,#al-bar button{background:transparent;color:var(--text-dim);border:1px solid var(--border2);font-family:var(--mono);font-size:9px;padding:2px 8px;cursor:pointer;border-radius:2px;}
 #topo-canvas-wrap{flex:1;overflow:hidden;position:relative;background:var(--bg);}
 #topo-canvas-wrap::before{content:'';position:absolute;inset:0;background-image:linear-gradient(rgba(var(--green-rgb),.025) 1px,transparent 1px),linear-gradient(90deg,rgba(var(--green-rgb),.025) 1px,transparent 1px);background-size:32px 32px;pointer-events:none;}
 #topo-svg{position:absolute;top:0;left:0;width:100%;height:100%;}
@@ -1775,11 +1775,13 @@ td.camp-drag-cut>div:first-child{opacity:.3}
           <button class="cv-tool" onclick="topoFitView()" title="Fit all visible elements in view">⤢ Fit</button>
           <button class="cv-tool" id="topo-look-btn" onclick="topoToggleLook()" title="Switch between the diagram and the picture view. The picture view draws each element as equipment and fills every inventory to its level at the close of yesterday (solid = reading, lighter = simulated). Positions, links and editing are the same in both.">Look: Diagram</button>
           <span class="cv-div"></span>
-          <button class="cv-tool" onclick="autoLayout()">Auto Layout</button>
+          <button class="cv-tool" onclick="autoLayout()" title="Proposes a layout: one block per facility, columns following the process from left to right. It only shows a preview — you keep it or cancel it, and a kept layout can be undone.">Auto Layout</button>
+          <button class="cv-tool" id="topo-undo-layout" onclick="undoAutoLayout()" style="display:none">Undo layout</button>
           <button class="cv-tool" onclick="clearCanvas()">Clear</button>
         </div>
         <div id="topo-fac-filter"></div>
         <div id="sl-pick-bar"></div>
+        <div id="al-bar"></div>
         <svg id="topo-svg" xmlns="http://www.w3.org/2000/svg">
           <defs>
             <marker id="arr" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto"><polygon points="0 0,7 2.5,0 5" fill="var(--green-dim)" opacity=".8"/></marker>
@@ -4543,7 +4545,7 @@ function snap(v){ return Math.round(v/GRID)*GRID; }
 // Mousedown on empty canvas (select tool only) starts a rubber-band selection
 // rectangle. Bails out over the floating canvas-toolbar so its buttons still work.
 function onCanvasMD(e){
-  if(e.target.closest&&(e.target.closest('#canvas-toolbar')||e.target.closest('#topo-fac-filter')||e.target.closest('#sl-pick-bar'))) return;
+  if(e.target.closest&&(e.target.closest('#canvas-toolbar')||e.target.closest('#topo-fac-filter')||e.target.closest('#sl-pick-bar')||e.target.closest('#al-bar'))) return;
   // Pan: hand tool, held Space, or middle mouse button.
   if(S.tool==='pan'||S._space||e.button===1){
     e.preventDefault();
@@ -4819,14 +4821,179 @@ function clearCanvas(){
   deselect(); updateEmpty(); updateStatusBar(); autoSave();
 }
 
-function autoLayout(){
-  const els=_topoShownEls(); if(!els.length) return;
-  const cols=Math.ceil(Math.sqrt(els.length));
-  els.forEach((el,i)=>{
-    el.x=snap(160+(i%cols)*130); el.y=snap(100+Math.floor(i/cols)*130);
-    const g=document.getElementById(`eg-${el.id}`); if(g) g.setAttribute('transform',`translate(${el.x},${el.y})`);
+// ═══════════════════════════════════════════════════════
+// AUTO LAYOUT — flow layout with a preview and an undo
+// ═══════════════════════════════════════════════════════
+// One block per facility. Inside a block the columns follow the process, left to right
+// (sources → receiving → raw mill → kiln → clinker → finish mill → cement → packing → packed →
+// dispatch → demand points); rows are ordered so that connected elements sit near each other.
+// The blocks are packed in rows; a facility is followed by the ones it feeds (rail, vessel). Nothing is written until
+// the user presses Keep: the preview only moves what is drawn, DB keeps the old positions, so a
+// save that happens meanwhile cannot store the preview. Keep stores the old positions for Undo.
+const AL_COLX=128, AL_SUBX=96, AL_ROWY=64, AL_MAXROWS=10, AL_GAPX=192, AL_GAPY=128, AL_UNDO_KEY='avila_topo_layout_undo';
+function _alStage(el,feedsMill){
+  switch(el.type){
+    case 'supply_source': return 0;
+    case 'berth': case 'raw_material_storage': case 'fuel_storage': return 1;
+    case 'raw_meal_mill': return 2;
+    case 'kiln': return 4;
+    case 'finish_mill': return 6;
+    case 'bulk_silo': return isRawMealSilo(el)?3:(isClinkerSilo(el)||feedsMill)?5:7;
+    case 'packing_plant': return 8;
+    case 'packed_silo': return 9;
+    case 'dispatch_point': return 10;
+    case 'demand_point': return 11;
+  }
+  return 7;
+}
+// Reorder each group so that every item sits near the average position of what it connects to.
+// groups = arrays of ids; nb = id → [connected ids]; start order is kept for ties.
+function _alSort(groups,nb){
+  const frac=new Map();
+  const mark=g=>g.forEach((id,i)=>frac.set(id,(i+0.5)/g.length));
+  groups.forEach(mark);
+  const pass=g=>{
+    const key=new Map();
+    g.forEach(id=>{ const ns=(nb.get(id)||[]).filter(n=>frac.has(n)&&!g.includes(n));
+      key.set(id, ns.length?ns.reduce((s,n)=>s+frac.get(n),0)/ns.length:frac.get(id)); });
+    const idx=new Map(g.map((id,i)=>[id,i]));
+    g.sort((a,b)=>(key.get(a)-key.get(b))||(idx.get(a)-idx.get(b)));
+    mark(g);
+  };
+  for(let s=0;s<3;s++){ groups.forEach(pass); groups.slice().reverse().forEach(pass); }
+}
+// Longest-path levels: every edge a→b pushes b at least one level after a (capped, so a loop ends).
+function _alLevels(ids,edges,start){
+  const lv=new Map(ids.map(id=>[id,start?start(id):0]));
+  for(let p=0;p<12;p++){ let moved=false;
+    edges.forEach(([a,b])=>{ if(lv.get(b)<=lv.get(a)&&lv.get(a)<40){ lv.set(b,lv.get(a)+1); moved=true; } });
+    if(!moved) break; }
+  return lv;
+}
+// One facility: returns {pos: id → {x,y} relative to the block's top-left, w, h}.
+function _alBlock(els,edges,links){
+  const ids=els.map(e=>e.id), byId=new Map(els.map(e=>[e.id,e]));
+  const feeds=new Set(edges.filter(([a,b])=>byId.get(b).type==='finish_mill').map(([a])=>a));
+  const lv=_alLevels(ids,edges,id=>_alStage(byId.get(id),feeds.has(id)));
+  const nb=new Map(ids.map(id=>[id,[]]));
+  edges.concat(links).forEach(([a,b])=>{ nb.get(a).push(b); nb.get(b).push(a); });
+  const cols=[...new Set(ids.map(id=>lv.get(id)))].sort((a,b)=>a-b)
+    .map(s=>els.filter(e=>lv.get(e.id)===s).sort((a,b)=>(a.y-b.y)||(a.x-b.x)).map(e=>e.id));
+  _alSort(cols,nb);
+  const shape=cols.map(c=>{ const k=Math.ceil(c.length/AL_MAXROWS); return {k, rows:Math.ceil(c.length/k)}; });
+  const h=Math.max(...shape.map(s=>s.rows))*AL_ROWY;
+  const pos=new Map(); let x=0;
+  cols.forEach((c,ci)=>{ const {k,rows}=shape[ci], top=(h-rows*AL_ROWY)/2+AL_ROWY/2;
+    c.forEach((id,i)=>pos.set(id,{x:x+(i%k)*AL_SUBX, y:top+Math.floor(i/k)*AL_ROWY}));
+    x+=(k-1)*AL_SUBX+AL_COLX; });
+  return {pos, w:x-AL_COLX, h};
+}
+// The whole proposal for the elements on screen: {els: id → {x,y}, labels: id → {x,y}} or null.
+function _alCompute(){
+  const els=_topoShownEls().filter(e=>ET[e.type]); if(!els.length) return null;
+  const byId=new Map(els.map(e=>[e.id,e])), facOf=e=>_elFac(e)||'';
+  const pairs=(rows,a,b)=>(rows||[]).filter(r=>byId.has(r[a])&&byId.has(r[b])&&r[a]!==r[b]).map(r=>[r[a],r[b]]);
+  const conns=pairs(DB.connections,'from_element_id','to_element_id'), links=pairs(DB.silo_links,'from_silo_id','to_silo_id');
+  const same=([a,b])=>facOf(byId.get(a))===facOf(byId.get(b));
+  // 1. a block per facility
+  const order=(DB.facilities||[]).map(f=>f.id);
+  const fids=[...new Set(els.map(facOf))].sort((a,b)=>((order.indexOf(a)+1)||999)-((order.indexOf(b)+1)||999));
+  const blocks=new Map();
+  fids.forEach(f=>{ const mine=els.filter(e=>facOf(e)===f), has=([a])=>facOf(byId.get(a))===f;
+    const b=_alBlock(mine, conns.filter(p=>same(p)&&has(p)), links.filter(p=>same(p)&&has(p)));
+    b.cy=mine.reduce((s,e)=>s+e.y,0)/mine.length; blocks.set(f,b); });
+  // 2. order the blocks so that a facility is followed by the ones it feeds (rail, vessel, silo link)
+  const fEdges=[]; conns.concat(links).forEach(p=>{ if(same(p)) return;
+    const a=facOf(byId.get(p[0])), b=facOf(byId.get(p[1])); if(!fEdges.some(e=>e[0]===a&&e[1]===b)) fEdges.push([a,b]); });
+  const flv=_alLevels(fids,fEdges), seq=[];
+  const visit=f=>{ if(seq.includes(f)) return; seq.push(f); fEdges.filter(e=>e[0]===f).map(e=>e[1]).sort((a,b)=>blocks.get(a).cy-blocks.get(b).cy).forEach(visit); };
+  fids.slice().sort((a,b)=>flv.get(a)-flv.get(b)).forEach(visit);
+  // 3. pack the blocks in rows, aiming at a screen-like shape
+  const area=seq.reduce((s,f)=>s+(blocks.get(f).w+AL_GAPX)*(blocks.get(f).h+AL_GAPY),0);
+  const maxW=Math.max(Math.sqrt(area*2), ...seq.map(f=>blocks.get(f).w));
+  const at=new Map(); let gx=0, gy=0, row=[];
+  const endRow=()=>{ const rh=Math.max(...row.map(f=>blocks.get(f).h)); row.forEach(f=>{ at.get(f).y=gy+(rh-blocks.get(f).h)/2; }); gy+=rh+AL_GAPY; gx=0; row=[]; };
+  seq.forEach(f=>{ const w=blocks.get(f).w; if(row.length&&gx+w>maxW) endRow(); at.set(f,{x:gx,y:0}); row.push(f); gx+=w+AL_GAPX; });
+  if(row.length) endRow();
+  const groups=[{x:0,y:0,at}];
+  // 4. absolute positions: all facilities start at the canvas corner, a filtered set stays where it was
+  const filtering=!!(S.topoFacFilter&&S.topoFacFilter.size);
+  const ox=filtering?Math.min(...els.map(e=>e.x)):160, oy=filtering?Math.min(...els.map(e=>e.y)):128;
+  const out=new Map(), box=new Map();
+  groups.forEach(g=>g.at.forEach((p,f)=>blocks.get(f).pos.forEach((q,id)=>
+    out.set(id,{x:snap(ox+g.x+p.x+q.x), y:snap(oy+g.y+p.y+q.y)}))));
+  // 5. free-text labels follow their facility: same distance outside its frame, same share inside it
+  const frame=(f,get)=>{ const b={x0:Infinity,y0:Infinity,x1:-Infinity,y1:-Infinity};
+    els.forEach(e=>{ if(facOf(e)!==f) return; const p=get(e); b.x0=Math.min(b.x0,p.x); b.y0=Math.min(b.y0,p.y); b.x1=Math.max(b.x1,p.x); b.y1=Math.max(b.y1,p.y); });
+    return b; };
+  fids.forEach(f=>box.set(f,{o:frame(f,e=>e), n:frame(f,e=>out.get(e.id))}));
+  const move=(v,o0,o1,n0,n1)=>v<o0?n0-(o0-v):v>o1?n1+(v-o1):o1>o0?n0+(v-o0)/(o1-o0)*(n1-n0):n0;
+  const labels=new Map();
+  (DB.topo_labels||[]).filter(_tlShown).forEach(l=>{
+    let f=l.facility_id&&box.has(l.facility_id)?l.facility_id:null;
+    if(!f){ let best=Infinity; els.forEach(e=>{ const d=(e.x-l.x)**2+(e.y-l.y)**2; if(d<best){ best=d; f=facOf(e); } }); }
+    const b=box.get(f); if(!b) return;
+    labels.set(l.id,{x:snap(move(l.x,b.o.x0,b.o.x1,b.n.x0,b.n.x1)), y:snap(move(l.y,b.o.y0,b.o.y1,b.n.y0,b.n.y1))});
   });
-  redrawConns(); autoSave();
+  return {els:out, labels};
+}
+// Run fn with the given positions in place, then put the stored ones back (nothing is left changed).
+function _alWith(p,fn){
+  const keep=[];
+  p.els.forEach((q,id)=>{ const e=getEl(id); if(e){ keep.push([e,e.x,e.y]); e.x=q.x; e.y=q.y; } });
+  p.labels.forEach((q,id)=>{ const l=_tlGet(id); if(l){ keep.push([l,l.x,l.y]); l.x=q.x; l.y=q.y; } });
+  try{ fn(); } finally{ keep.forEach(([o,x,y])=>{ o.x=x; o.y=y; }); }
+}
+function _alBar(html){
+  const b=document.getElementById('al-bar'); if(!b) return;
+  b.innerHTML=html||''; b.style.display=html?'flex':'none';
+  const l=document.getElementById('el-layer'); if(l) l.style.pointerEvents=html?'none':'';
+}
+function _alClose(){ S.layoutPrev=null; _alBar(''); }
+function autoLayout(){
+  if(S.layoutPrev) return;
+  const p=_alCompute(); if(!p) return;
+  deselect();
+  p.view=S.topoView?{...S.topoView}:null;
+  _alWith(p,()=>{
+    p.els.forEach((q,id)=>document.getElementById(`eg-${id}`)?.setAttribute('transform',`translate(${q.x},${q.y})`));
+    p.labels.forEach((q,id)=>{ const l=_tlGet(id); if(l) renderTopoLabel(l); });
+    redrawConns(); topoFitView();
+  });
+  S.layoutPrev=p;
+  const part=(S.topoFacFilter&&S.topoFacFilter.size)?'the facilities shown':'the whole network';
+  _alBar(`<b>Auto layout preview</b> — ${part}, ${p.els.size} elements. Nothing is saved yet.`+
+    `<button onclick="autoLayoutKeep()" style="color:var(--green);border-color:var(--green)">Keep this layout</button>`+
+    `<button onclick="autoLayoutCancel()">Cancel</button>`);
+}
+function autoLayoutCancel(){
+  const p=S.layoutPrev; if(!p) return;
+  _alClose(); if(p.view) S.topoView=p.view; renderTopoCanvas();
+}
+function autoLayoutKeep(){
+  const p=S.layoutPrev; if(!p) return;
+  const undo={at:Date.now(), els:{}, labels:{}};
+  p.els.forEach((q,id)=>{ const e=getEl(id); if(e){ undo.els[id]=[e.x,e.y]; e.x=q.x; e.y=q.y; } });
+  p.labels.forEach((q,id)=>{ const l=_tlGet(id); if(l){ undo.labels[id]=[l.x,l.y]; l.x=q.x; l.y=q.y; } });
+  try{ localStorage.setItem(AL_UNDO_KEY,JSON.stringify(undo)); }catch(e){}
+  _alClose(); renderTopoCanvas(); autoSave();
+}
+function _alUndoGet(){
+  try{ const u=JSON.parse(localStorage.getItem(AL_UNDO_KEY)||'null');
+    return u&&u.els&&Object.keys(u.els).some(id=>getEl(id))?u:null; }catch(e){ return null; }
+}
+function _alUndoBtn(){
+  const b=document.getElementById('topo-undo-layout'); if(!b) return;
+  const u=_alUndoGet(); b.style.display=u?'':'none';
+  if(u) b.title='Put every element back where it was before the auto layout kept on '+new Date(u.at).toLocaleString()+'. Elements moved by hand since then go back too.';
+}
+function undoAutoLayout(){
+  const u=_alUndoGet(); if(!u) return;
+  if(S.layoutPrev) autoLayoutCancel();
+  Object.entries(u.els).forEach(([id,[x,y]])=>{ const e=getEl(id); if(e){ e.x=x; e.y=y; } });
+  Object.entries(u.labels||{}).forEach(([id,[x,y]])=>{ const l=_tlGet(id); if(l){ l.x=x; l.y=y; } });
+  try{ localStorage.removeItem(AL_UNDO_KEY); }catch(e){}
+  deselect(); renderTopoCanvas(); topoFitView(); autoSave();
 }
 
 // ═══════════════════════════════════════════════════════
@@ -4866,6 +5033,7 @@ function _topoShownEls(){ const v=_topoVis(); return DB.elements.filter(e=>v.sho
 
 // Full canvas redraw honoring the facility filter (elements + connections + fade).
 function renderTopoCanvas(){
+  if(S.layoutPrev) _alClose(); // a full redraw shows the stored positions again: the preview is over
   const vis=_topoVis();
   const elLayer=document.getElementById('el-layer'); if(!elLayer) return;
   elLayer.innerHTML='';
@@ -4874,7 +5042,7 @@ function renderTopoCanvas(){
   redrawConns();
   _applyTopoView();
   updateEmpty();
-  _topoLookBtn();
+  _topoLookBtn(); _alUndoBtn();
   if(typeof renderTopoFacFilter==='function') renderTopoFacFilter();
   if(S.slPick) _slPickPaint(); // a re-render mid-pick keeps the orange highlighting
 }
@@ -39371,7 +39539,7 @@ const AC_GUARDS=[
   ...['saveProps','saveFacility','deleteFacility','openAddFacilityModal','saveProduct','deleteProduct','editProduct','saveRawMat','deleteRawMat','saveFuel','deleteFuel',
       'confirmDeleteElement','executeDeleteElement','deleteSelectedEls','saveNewNode','saveLocNode','deleteLocNode','startAddNode','startRenameNode','saveRenameNode',
       'addDpProduct','removeDpProduct','moveDpProduct','addProductCap','removeProductCap','addSiloProduct','removeSiloProduct','deleteSiloLink','slStartPick',
-      'autoLayout','clearCanvas','saveSimCfg','importJSON','addPlantCodeRow','removePlantCodeRow','addPackingLine','addRailDest','removeRailDest','_toggleAutoPropose',
+      'autoLayout','autoLayoutKeep','undoAutoLayout','clearCanvas','saveSimCfg','importJSON','addPlantCodeRow','removePlantCodeRow','addPackingLine','addRailDest','removeRailDest','_toggleAutoPropose',
       'addTopoLabel','addTopoLabelAtCenter','deleteTopoLabel','_tlSet']
      .map(n=>[n,'topology', ()=>undefined]),
 ];
