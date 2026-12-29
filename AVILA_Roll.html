@@ -17780,12 +17780,14 @@ function rpRender(){
             }
             const a=availAtSwitch(pid,d);
             const ry=realYard(ds);
-            const isReal=!!ry, isFile=!isReal&&fc!=null;
+            const isSap=!ry&&ds<=rcTruthThrough()&&rcSapSwitch(dp,ds,pid);
+            const isReal=!!ry||isSap, isFile=!isReal&&fc!=null;
             const cls=isReal?'rp-real':isFile?'rp-file':'rp-proposed';
-            const ttl=isReal?`REAL: ${a} cars stood in the yard at this switch — clear the cell to go back to the simulated figure`
+            const ttl=isSap?`SAP: ${a} car${a===1?'':'s'} left at this switch, so ${a} ${a===1?'was':'were'} available; the count restarts at 0 after it. If more cars stood in the yard, type the real number: the extra ones stay for the next switch`
+                      :isReal?`REAL: ${a} cars stood in the yard at this switch — clear the cell to go back to the simulated figure`
                       :isFile?`FILE: ${fc} cars (${Math.round(realTransferOutT(dp.id,ds)).toLocaleString()} t ÷ ${parseFloat(dp.props?.car_capacity_t)||RAIL_CAR_T_DEFAULT} t/car) per Avila_Transfers_Summary.xlsx — type a number to override it`
                             :'Cars accumulated in the yard, available to push. Type the number that was really there to override the simulation.';
-            return `<td class="tp-col-switch"${tSty?` style="${tSty}"`:''}><input type="number" min="0" step="1" value="${a>0?a:0}" data-dp="${dp.id}" data-fac="${_rpFacId}" data-pid="${pid}" data-ds="${ds}" data-sim="${a}" title="${ttl}" onchange="_rpAvailEdit(this)" class="rp-push-inp ${cls}"></td>`; }).join('');
+            return `<td class="tp-col-switch${isReal?' cell-real':''}"${tSty?` style="${tSty}"`:''}><input type="number" min="0" step="1" value="${a>0?a:0}" data-dp="${dp.id}" data-fac="${_rpFacId}" data-pid="${pid}" data-ds="${ds}" data-sim="${a}" title="${ttl}" onchange="_rpAvailEdit(this)" class="rp-push-inp ${cls}"></td>`; }).join('');
         }).join('');
         origRows.push(`${_tr('rp-leaf rp-o tp-row-avail'+(_prodOff(pid)?' flt-off':''),pP)}${_lbl(3,`<span class="rp-glyph">▣</span>Available at switch${_meta('cars')}`,{hue:HUE_RAIL,title:`${pName} cars in the yard at the switch. Editable — enter the real count to reconcile the simulation; blank it to undo.`})}${availCells}</tr>`);
 
@@ -21724,10 +21726,15 @@ function simulate(elements, connections, horizon, includeProposed=false){
         });
       }
 
-      // SAP cars leaving today (rcSyncDispatches): the yard held at least those — what the
-      // simulation had on top stays for the next switch.
-      { const _so=rcSapOutByProduct(el,_dateStr);
-        Object.keys(_so).forEach(pid=>{ if((s.yardByProduct[pid]||0)<_so[pid]) s.yardByProduct[pid]=_so[pid]; }); }
+      // SAP cars leaving today (rcSyncDispatches). On a past switch the file is the record: the
+      // cars it shipped are the cars that were available, so the yard restarts at 0 after it — a
+      // higher count typed for that day still wins, its extra cars stay. On a switch still open
+      // (SAP may add cars) the yard held at least those, the rest stays for the next switch.
+      { const _so=rcSapOutByProduct(el,_dateStr), _past=_dateStr<=rcTruthThrough();
+        Object.keys(_so).forEach(pid=>{
+          const _typed=_past&&(DB.real_rail_daily||[]).some(rr=>rr.type==='yard_count'&&rr.date===_dateStr&&rr.product_id===pid
+            &&rr.facility_id===(el.assigned_facility_id||el.facility_id)&&(!rr.dispatch_id||rr.dispatch_id===el.id));
+          if((_past&&!_typed)||(s.yardByProduct[pid]||0)<_so[pid]) s.yardByProduct[pid]=_so[pid]; }); }
 
       // Cars available to push = the yard AFTER loading and any real reconciliation, but
       // BEFORE the switch ships anything. Recorded so the Rail Schedule reads it straight
@@ -28564,7 +28571,7 @@ const SIM_RULEBOOK={
         {t:'The siding loads cars on its working days, up to its loading capacity (cars per shift × shifts per day), shared by all products.', set:'Dispatch point › Working days · Loading cars'},
         {t:'Cars loaded per product follow the loading plan: a dated campaign beats the base rate. Loading is limited by whole cars available in the silo feeding the siding.', set:'Rail Schedule › Loaded row · Supply › Rail Car Loading'},
         {t:'Real loaded cars replace the plan for that day.'},
-        {t:'Loaded cars wait in the origin yard until a switch takes them. A yard count you type sets the yard to that number.', set:'Rail Schedule › Available at switch'},
+        {t:'Loaded cars wait in the origin yard until a switch takes them. A yard count you type sets the yard to that number. On a past switch in the SAP file, the cars SAP shipped are the cars that were available, and the yard restarts at 0 after it.', set:'Rail Schedule › Available at switch'},
       ]},
       {title:'Switch & car split', rules:[
         {t:'The train leaves on the dispatch point\'s switch days (and on any day with real dispatches).', set:'Dispatch point › Switch days'},
