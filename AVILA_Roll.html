@@ -3473,11 +3473,9 @@ const ET = {
   berth:{label:'Berth / Unloading Point',shape:'rect',color:'var(--blue)',cat:'movement',fields:[
     {k:'berth_type',l:'Type',t:'select',opts:['Ship Berth','Truck Receiving','Rail Receiving']},
     {k:'max_unload_rate_tph',l:'Ship: Max Unloading Rate (t/h)',t:'number',show_if:{k:'berth_type',v:'Ship Berth'}},
-    // NOTE: "Max Cars Unloaded / Shift" and "Shifts per Day" used to live here. Rail
-    // unloading is no longer rate-limited — what a terminal receives is inventory the next
-    // morning — so they constrained nothing and only misled. Switch days (below, on the
-    // berth) and the downstream silo's capacity are the real limits. Stored values are
-    // left alone in case the throttle is ever reinstated.
+    // Rail unloading limit: "Unload Rate (cars / day)" in the Terminal Rail Switch panel. The old
+    // "Max Cars Unloaded / Shift" × "Shifts per Day" stand in for it until the berth is saved
+    // there (railBerthCarsPerDay).
     {k:'car_capacity_t',l:'Rail: Car Capacity (t/car)',t:'number',show_if:{k:'berth_type',v:'Rail Receiving'}},
     {k:'max_trucks_day',l:'Truck: Max Trucks Received / Day',t:'number',show_if:{k:'berth_type',v:'Truck Receiving'}},
     {k:'truck_capacity_t',l:'Truck: Capacity per Truck (t)',t:'number',show_if:{k:'berth_type',v:'Truck Receiving'}},
@@ -5966,8 +5964,8 @@ function renderProps(id){
           <div class="fhint">Local-yard track room: a pull never brings in more than this minus the cars still at the local yard. Blank = unlimited.</div>
         </div>
         <div class="pf"><div class="pl">Unload Rate (cars / day)</div>
-          <input class="pi" type="number" min="0" step="1" id="bu-unload-rate" value="${el.props.unload_cars_day??''}" placeholder="whole yard in a day">
-          <div class="fhint">Cars emptied into the silo per day, total across products. Blank = the whole local yard in one day. Silo space still caps it.</div>
+          <input class="pi" type="number" min="0" step="1" id="bu-unload-rate" value="${railBerthCarsPerDay(el.props)??''}" placeholder="no limit">
+          <div class="fhint">Most cars this terminal can empty into its silos per day, all products together. From today on the forecast never unloads more; recorded unloads are not limited. Blank = no limit. Silo space still caps it.</div>
         </div>
       </div>
     </div>`;
@@ -6382,7 +6380,10 @@ function saveProps(id){
     // Pull capacity (local-yard room) and unload rate (cars/day). Blank = unset (old behaviour).
     const _pcIn=document.getElementById('bu-pull-cap'), _urIn=document.getElementById('bu-unload-rate');
     if(_pcIn) el.props.max_cars_per_pull=String(_pcIn.value).trim()===''?null:Math.max(0,parseInt(_pcIn.value)||0);
-    if(_urIn) el.props.unload_cars_day=String(_urIn.value).trim()===''?null:Math.max(0,parseFloat(_urIn.value)||0);
+    if(_urIn){
+      el.props.unload_cars_day=String(_urIn.value).trim()===''?null:Math.max(0,parseFloat(_urIn.value)||0);
+      delete el.props.max_unload_cars_shift; delete el.props.max_unload_cars_day; delete el.props.shifts_per_day; // the older limit, now in this field
+    }
   }
   // Save dispatch_point configuration
   if(el.type==='dispatch_point'){
@@ -15982,6 +15983,14 @@ function _railArrivalSourceText(ents, carCap){
 // Quantities come from the simulation (railPulledHistory), so physical yard counts and real
 // 'placed' records count and nothing the simulation doesn't ship appears. Shared by the Rail
 // Schedule destination rows, the Supply page's RAIL ARRIVALS and the backward planner.
+// Cars a rail berth can empty per day, all products together; null = no limit. A berth never saved
+// with the cars/day field still carries the older cars per shift × shifts per day.
+function railBerthCarsPerDay(props){
+  const p=props||{}, v=p.unload_cars_day;
+  if(v!=null&&String(v).trim()!=='') return parseFloat(v)>0?parseFloat(v):null;
+  const s=parseFloat(p.max_unload_cars_shift);
+  return s>0?s*(parseFloat(p.shifts_per_day)||1):null;
+}
 function railTerminalPulls(destFacId){
   const berths=getFacElements().filter(e=>e.type==='berth'&&(e.props?.berth_type||'')==='Rail Receiving'
     &&(e.assigned_facility_id||e.facility_id)===destFacId);
@@ -15997,7 +16006,7 @@ function railTerminalPulls(destFacId){
   return {
     berths, carCap, swDays, isPullDay,
     pullCap:parseFloat(berths[0]?.props?.max_cars_per_pull)>0?parseFloat(berths[0]?.props?.max_cars_per_pull):null,
-    unloadRate:parseFloat(berths[0]?.props?.unload_cars_day)>0?parseFloat(berths[0]?.props?.unload_cars_day):null,
+    unloadRate:railBerthCarsPerDay(berths[0]?.props),
     hasSim:berths.some(b=>Array.isArray(r?.railPulledHistory?.[b.id])),
     // The pull day before d (0 when none within a week) — arrivals after it and up to d are
     // pulled on d.
@@ -22273,6 +22282,35 @@ function simulate(elements, connections, horizon, includeProposed=false){
       // first-day rule as an arrival-day docking. So the unload runs as a small loop:
       // at most the finishing vessel's discharge, then the newcomer's half day.
       let _unloadedToday=0,_ranToday=false,_guard=0;
+      // RAIL, from today on (past days keep the figures they always had: no limit, the loop below):
+      // at most railBerthCarsPerDay cars a day, all products together; each product goes to
+      // its own silo, up to its free space. The silo with the fewest days of cover goes first.
+      if(berthType==='Rail Receiving'&&day>=_rcAsOfDay){
+        const _rate=railBerthCarsPerDay(berth.props);
+        let capT=_rate>0?_rate*(parseFloat(berth.props.car_capacity_t)||RAIL_CAR_T_DEFAULT):Infinity;
+        const _sils=(dn[berth.id]||[]).map(id=>elMap[id]).filter(e=>e&&e.type==='bulk_silo');
+        const _siloOf=pid=>_sils.find(s=>getSiloProducts(s).includes(pid))
+          ||_sils.find(s=>(state[s.id]?.inventory||0)<(state[s.id]?.maxCap||Infinity)*0.99)||_sils[0];
+        const _cover=s=>{ const d=todayDemandPull[s?.id]||0; return d>0?(state[s.id]?.inventory||0)/d:Infinity; };
+        const list=Object.keys(bs.berthQueue).filter(pid=>(bs.berthQueue[pid]||0)>0.001).map(pid=>({pid,silo:_siloOf(pid)}))
+          .sort((a,b)=>(_cover(a.silo)-_cover(b.silo))||String(a.pid).localeCompare(String(b.pid)));
+        const _uh=r.railUnloadedHistory?.[berth.id], _ue=_uh&&_uh.length?_uh[_uh.length-1]:null;
+        list.forEach(({pid,silo})=>{
+          if(!silo||capT<=0.001) return;
+          const st=state[silo.id], space=Math.max(0,(st?.maxCap||Infinity)-(st?.inventory||0)-(siloInflow[silo.id]||0)+(todayDemandPull[silo.id]||0));
+          const take=Math.min(capT,bs.berthQueue[pid],space);
+          if(!(take>0.001)) return;
+          bs.berthQueue[pid]-=take; capT-=take;
+          siloInflow[silo.id]=(siloInflow[silo.id]||0)+take;
+          st.composition[pid]=(st.composition[pid]||0)+take;
+          if(_ue) _ue[pid]=(_ue[pid]||0)+take;
+          const h=r.siloUnloadHistory[silo.id]; if(h&&h.length) h[h.length-1]=(h[h.length-1]||0)+Math.round(take);
+          _unloadedToday+=take; _ranToday=true;
+        });
+        bs.status=_ranToday?'running':(_sils.length?'blocked':'idle');
+        if(Object.values(bs.berthQueue).reduce((a,b)=>a+b,0)<0.1) bs.berthQueue={};
+        _guard=9; // skip the loop below
+      }
       while(_guard++<3){
       const queued=Object.values(bs.berthQueue||{}).reduce((a,b)=>a+b,0);
       if(queued<=0) break;
@@ -22280,13 +22318,7 @@ function simulate(elements, connections, horizon, includeProposed=false){
       // Daily unload capacity — based on berth type
       let dailyCap;
       if(berthType==='Rail Receiving'){
-        // RAIL: unload_cars_day cars/day, total across products (the restored throttle the
-        // user asked for). Blank/0 = the previous planning assumption: the whole local yard
-        // discharges in one day. Switch days + pull capacity (SPOTTING above) and the
-        // downstream silo's free space (canUnload is min'd with siloSpace) still apply.
-        const _rRate=parseFloat(berth.props.unload_cars_day);
-        const _rCarCap=parseFloat(berth.props.car_capacity_t)||RAIL_CAR_T_DEFAULT;
-        dailyCap=_rRate>0?_rRate*_rCarCap:Infinity;
+        dailyCap=Infinity; // a past day
       } else if(berthType==='Truck Receiving'){
         const trucksDay=parseFloat(berth.props.max_trucks_day)||99999;
         const truckCap=parseFloat(berth.props.truck_capacity_t)||25;
@@ -28536,14 +28568,13 @@ const SIM_RULEBOOK={
       {title:'Transit & terminal', rules:[
         {t:'Cars arrive at the terminal\'s rail yard after the transit days for that lane.', set:'Dispatch point › Destinations › transit days'},
         {t:'The terminal pulls everything in the rail yard on its switch days; pulled cars reach the local yard the next morning. A terminal without switch days moves cars the day they arrive.', set:'Rail berth › Switch days'},
-        {t:'Unloading has no rate limit: everything in the local yard unloads that day, up to the silo\'s free space.'},
+        {t:'A terminal unloads at most its cars per day, all products together, each into its own silo up to its free space; the silo with the fewest days of cover goes first. It applies from today on; recorded unloads and past days are not limited.', set:'Rail berth › Unload Rate (cars / day)'},
         {t:'Real yard counts, placed cars and real unloading replace the simulated figures.', set:'Rail Schedule › Reconcile Rail Yard'},
       ]},
     ],
     issues:[
       'A dispatch point with no car capacity set loads at 50 t per car, while the rest of the app uses 112 t.',
       'The origin loading calendar ignores non-working days that the Rail Schedule honours, so the two can disagree on holidays.',
-      'Mixed-product cars at a terminal all unload into the silo of the first product.',
       'The suggested split uses demand before demand swaps.',
     ],
   },
