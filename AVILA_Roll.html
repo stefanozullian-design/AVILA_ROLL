@@ -883,6 +883,8 @@ td.sx-dm.sx-nwd>input.dem-cell{border:1px dashed rgba(var(--red-rgb),.5);}
 .rp-push-inp.rp-committed{background:rgba(var(--sky-rgb),.12);border-color:rgba(var(--sky-rgb),.6);color:var(--sky);}
 .rp-push-inp.rp-dirty{background:rgba(var(--amber-rgb),.16);border-color:rgba(var(--amber-rgb),.65);color:var(--amber);}
 .rp-push-inp.rp-real{background:rgba(var(--teal-rgb),.14);border-color:rgba(var(--teal-rgb),.6);color:var(--teal);font-weight:700;}
+.tp-table td.cell-real>.rp-push-inp.rp-real{background:transparent;border-color:transparent;}
+.rp-was{font-family:var(--mono);font-size:7px;line-height:8px;color:var(--text-dim);font-weight:400;font-style:italic;text-align:center;}
 .rp-push-inp.rp-file{background:rgba(var(--green-rgb),.14);border-color:rgba(var(--green-rgb),.7);border-style:dotted;color:var(--green);font-weight:700;}
 .rp-push-inp.rp-over{border-color:var(--red) !important;background:rgba(var(--red-rgb),.18) !important;color:var(--red) !important;}
 .rp-sw-icon{cursor:pointer;font-size:11px;padding:0 3px;opacity:.7;user-select:none;}
@@ -13741,9 +13743,9 @@ function _renderSupplyViewInner(wrap){
                   if(_pulls.isPullDay(d)&&d>=_todayD){
                     const carsOn=_cars(_pulls.onHandT(pid,d));
                     const info=_railPullInfo(_pulls,_railArrAll,pid,d), carry=Math.max(0,carsOn-info.cars);
-                    const ttl=`${pname} · ${carsOn} cars available at the terminal on the ${ds} switch${info.cars>0?` (${carry} already there + ${info.cars} arriving)`:''}${trCars>0?` · ${trCars} more still rolling`:''} · planned`
+                    const ttl=`${pname} · ${carsOn} cars available at the terminal on the ${ds} switch${info.cars>0?` (${carry} already there + ${info.cars} arriving)`:''}${trCars>0?` · ${trCars} more still rolling`:''}${info.fromList?' · SAP car list':' · planned'}`
                       +_railPullTipLines(info,_pulls.carCap,true)+'\nDbl-click to see the railcars on this date';
-                    h+=`<td class="sup-day-${mon.ym}" ondblclick="${open}" title="${esc(ttl)}" style="cursor:cell;padding:1px 2px;border-bottom:1px solid var(--border);${tdSty(ds)};${_railTransitCellSty(carsOn,trCars)}${info.short>0?'box-shadow:inset 0 -2px 0 var(--red);':''}"><input class="rail-pull-cell" data-dest="${fac.id}" data-pid="${pid}" data-day="${d}" data-base="${carsOn}" data-carry="${carry}" value="${carsOn}" onchange="_rpPullTarget(this)" style="width:34px;background:transparent;border:none;color:${info.short>0?'var(--red)':'var(--text)'};font-family:var(--mono);font-size:9px;text-align:center;padding:3px 2px;outline:none;font-weight:400"></td>`;
+                    h+=`<td class="sup-day-${mon.ym}${info.fromList&&carsOn>0?' cell-real':''}" ondblclick="${open}" title="${esc(ttl)}" style="cursor:cell;padding:1px 2px;border-bottom:1px solid var(--border);${tdSty(ds)};${_railTransitCellSty(carsOn,trCars)}${info.short>0?'box-shadow:inset 0 -2px 0 var(--red);':''}"><input class="rail-pull-cell" data-dest="${fac.id}" data-pid="${pid}" data-day="${d}" data-base="${carsOn}" data-carry="${carry}" value="${carsOn}" onchange="_rpPullTarget(this)" style="width:34px;background:transparent;border:none;color:${info.short>0?'var(--red)':'var(--text)'};font-family:var(--mono);font-size:9px;text-align:center;padding:3px 2px;outline:none;font-weight:400"></td>`;
                     return;
                   }
                   const aCars=_cars(_pulls.availT(pid,d));
@@ -15824,14 +15826,6 @@ function railSuggestSplit(dp, pid, d, avail, destIds){
     const a=Math.max(0,tw>0?(i===dests.length-1?avail-assigned:Math.floor(avail*(w[fid]||0)/tw)):(i===0?avail:0));
     out[fid]=a; assigned+=a;
   });
-  // Cars SAP already assigned to a terminal for this switch (loaded, not switched out yet) are
-  // a floor: each terminal gets at least its own, taken from the ones above theirs.
-  const fl=rcSwitchFloor(dp,pid,d);
-  if(fl) dests.forEach(fid=>{
-    let need=(fl[fid]||0)-(out[fid]||0); if(need<=0) return;
-    dests.filter(f=>f!==fid).sort((x,y)=>((out[y]||0)-(fl[y]||0))-((out[x]||0)-(fl[x]||0))).forEach(f=>{
-      if(need<=0) return; const b=Math.min(Math.max(0,(out[f]||0)-(fl[f]||0)),need); out[f]-=b; out[fid]+=b; need-=b; });
-  });
   return out;
 }
 // Demand-page value for an element on a date — aggregates DB.demand_values EXACTLY like the
@@ -16051,6 +16045,10 @@ function _railPullInfo(pulls, arrivals, pid, d){
   }
   const cars=carsOf(tP);
   const planT=ents.reduce((s,e)=>s+e.tonnes,0)+(tP-simArrT);
+  // Today, for a product SAP's file covers, the cars at the terminal ARE the car list (the
+  // simulation starts from it): real, nothing pulled or short to explain.
+  const b0=pulls.berths[0], fromList=d===todayDayOffset()&&!!b0&&rcCovers(b0.assigned_facility_id||b0.facility_id,pid);
+  if(fromList) return {tP, cars, ents, ignored, adj:0, short:0, allReal:true, fromList};
   return {tP, cars, ents, ignored, adj:carsOf(tP-simArrT), short:Math.max(0,carsOf(planT)-cars),
     allReal:ents.length>0&&ents.every(e=>e.status==='Real')};
 }
@@ -17043,7 +17041,8 @@ function _rpBackwardWindows(destFacId,pid,pullDay){
     const transit=parseInt(o.destCfg?.transit_days)||1, sw=o.dp.props?.switch_days||[];
     const all=[];
     for(let D=pullDay-transit;D>=P+1-transit;D--) if(D>=1&&rpIsSwitch(D,sw)) all.push(D);
-    return {o,transit,all,cand:all.filter(D=>D>=today)};
+    // a switch SAP already decided can't be re-planned
+    return {o,transit,all,cand:all.filter(D=>D>=today&&!rcSapSwitch(o.dp,rpDayDate(D)))};
   });
 }
 // Plan `want` cars of `pid` pulled at `destFacId` on `pullDay`.
@@ -17061,7 +17060,7 @@ function _rpBackwardPlan(destFacId,pid,pullDay,want){
   const usable=wins.filter(w=>w.cand.length);
   if(!usable.length){
     const why=wins.map(w=>w.all.length
-      ?`${oNm(w.o)} would have to leave ${w.all.map(dayLbl).join(' or ')}, already past`
+      ?`${oNm(w.o)} would have to leave ${w.all.map(dayLbl).join(' or ')}, already past or already shipped in SAP`
       :`no ${oNm(w.o)} switch day lands it in that window (${w.transit} d transit)`).join('; ');
     const horizon=S.simResults?.simHorizon||S.simCfg.horizon||365;
     let near=null;
@@ -17084,7 +17083,7 @@ function _rpBackwardPlan(destFacId,pid,pullDay,want){
   // This origin's pushes to this terminal still ahead — the part of the plan we re-shape.
   const mine=DB.rail_movements.filter(rm=>rm.from_dispatch_id===dp.id&&rm.to_facility_id===destFacId&&(rm.product_id||'')===pid)
     .map(rm=>{ const dep=depOf(rm); return {rm,dep,arr:dep+(parseInt(rm.transit_days)||1)}; })
-    .filter(x=>x.dep>=today);
+    .filter(x=>x.dep>=today&&!rcSapSwitch(dp,rpDayDate(x.dep)));
   const editable=mine.filter(x=>inWin(x.arr)||cand.includes(x.dep));
   const editInWinT=editable.filter(x=>inWin(x.arr)).reduce((s,x)=>s+(parseFloat(x.rm.total_capacity_t)||0),0);
 
@@ -17240,6 +17239,7 @@ function _rpConfirmSwitch(dpId, sw){
     return;
   }
   inps.forEach(inp=>{
+    if(inp.readOnly) return;   // SAP's number — nothing to confirm
     if(isPast) _rpSetReal(dpId, inp.dataset.dest, inp.dataset.pid, inp.dataset.ds, inp.value, true);
     else _rpSetPush(dpId, inp.dataset.dest, inp.dataset.pid, parseInt(sw,10), inp.dataset.ds, inp.value, true);
     delete window._rpDrafts[_rpDraftKey(inp)];
@@ -17515,14 +17515,14 @@ function rpRender(){
           +(cars>0?` (${carry} already there + ${cars} arriving, ${Math.round(tP).toLocaleString()} t)`:'')
           +(trCars>0?` · ${trCars} more still rolling`:'')
           +_railPullTipLines(info,pulls.carCap,true)+'\nDbl-click to see the railcars on this date';
-        return `<td class="tp-col-switch" ondblclick="${open}" style="cursor:cell;${tSty||''};${_railTransitCellSty(carsOn,trCars)}"><input type="number" min="0" step="1" value="${carsOn}" data-dest="${destFacId}" data-pid="${pid}" data-day="${d}" data-base="${carsOn}" data-carry="${carry}" title="${esc(ttl)}" onchange="_rpPullTarget(this)" class="rp-push-inp rp-pull-inp ${cls}"></td>`;
+        return `<td class="tp-col-switch${info.fromList&&carsOn>0?' cell-real':carsOn>0||trCars>0?' cell-fc':''}" ondblclick="${open}" style="cursor:cell;${tSty||''};${_railTransitCellSty(carsOn,trCars)}"><input type="number" min="0" step="1" value="${carsOn}" data-dest="${destFacId}" data-pid="${pid}" data-day="${d}" data-base="${carsOn}" data-carry="${carry}" title="${esc(ttl)}" onchange="_rpPullTarget(this)" class="rp-push-inp rp-pull-inp ${cls}"></td>`;
       }
       const aCars=_carsOf(pulls.availT(pid,d));
       if(!(aCars>0)&&!(trCars>0))
         return `<td onclick="${open}" title="No cars in transit — click to see the railcars on this date" style="cursor:pointer;${tSty||''}"></td>`;
       const ttl=`${pNm} — ${_dowNm(d)} ${ds.slice(5)}: ${aCars} car${aCars===1?'':'s'} available at the terminal · ${trCars} still rolling`
         +'\nClick to see the railcars on this date';
-      return `<td onclick="${open}" title="${esc(ttl)}" style="cursor:pointer;color:var(--text);${tSty||''};${_railTransitCellSty(aCars,trCars)}">${aCars>0?aCars:trCars}</td>`;
+      return `<td class="${d>_todayD||(d===_todayD&&!rcCovers(destFacId,pid))?'cell-fc':''}" onclick="${open}" title="${esc(ttl)}" style="cursor:pointer;color:var(--text);${tSty||''};${_railTransitCellSty(aCars,trCars)}">${aCars>0?aCars:trCars}</td>`;
     };
     const _aplyCellsFor=pid=>months.map(mon=>{const isCol=window._rpColapsed.has(mon.ym);
       const lastA=_carsOf(pulls.inTransitT(pid,mon.days[mon.days.length-1]));
@@ -17807,7 +17807,8 @@ function rpRender(){
             const mc=mon.days.reduce((s,d)=>{ if(!rpIsSwitch(d,switchDays))return s;
               const rl=realPush(pid,fid,rpDayDate(d)); if(rl) return s+(parseInt(rl.cars)||0);
               const ex=existingPush(pid,fid,d); return s+(ex?(parseInt(ex.wagon_count)||0):(suggest[d]?.[fid]||0)); },0);
-            const mTd=`<td class="logi-mcol" style="${_mTdSty}">${mc>0?mc+' cars':'—'}</td>`;
+            const mr=mon.days.reduce((s,d)=>s+(rpIsSwitch(d,switchDays)?(parseInt(realPush(pid,fid,rpDayDate(d))?.cars)||0):0),0);
+            const mTd=`<td class="logi-mcol" style="${_mTdSty}" title="${mr} real · ${mc-mr} planned or proposed">${mc>0?mc+' cars':'—'}</td>`;
             return mTd+(isCol?[]:mon.days).map(d=>{ const tSty=_tpTdSty(d); const sw=rpIsSwitch(d,switchDays);
               if(!sw) return `<td${tSty?` style="${tSty}"`:''}></td>`;
               const ds=rpDayDate(d);
@@ -17819,14 +17820,19 @@ function rpRender(){
               const isPast=ds<_rpToday;
               // Natural (saved) state of the cell + its base value
               let base, cls, ttl;
-              if(realVal!==null){ base=realVal; cls='rp-real'; ttl=(rl.source==='sap'?`SAP: ${realVal} cars shipped (transfers detail file — not editable)`+(rl.typed_cars!=null?` · typed before ${rl.typed_cars}`:''):`REAL: ${realVal} cars dispatched`)+(ex?` · planned ${committed}`:'')+(sg?` · suggested ${sg}`:''); }
+              if(realVal!==null){ base=realVal; cls='rp-real';
+                ttl=(rl.source==='sap'?`SAP: ${realVal} car${realVal===1?'':'s'} shipped to ${destFac?.name||fid} (transfers detail file, not editable)`+(ds>rcTruthThrough()?'. SAP can still add cars to this switch; the next file updates it':'')
+                    +(rl.typed_cars!=null?`\nTyped before: ${rl.typed_cars}`:''):`REAL: ${realVal} cars dispatched`)
+                  +(ex?`\nPlanned (confirmed): ${committed}`:'')+`\nProposal, calculated with today's data: ${sg}`; }
               else if(ex){ base=committed; cls='rp-committed'; ttl='Planned (confirmed) — edit & ✓ to update'+(isPast?'. Past switch: ✓ records the number as REAL':''); }
               else { base=sg; cls='rp-proposed'; ttl='Proposed by the simulation — adjust, then ✓ under this switch to '+(isPast?'record as REAL':'confirm as the plan'); }
               const draft=window._rpDrafts[`${dp.id}|${d}|${fid}|${pid}`];
               const val=draft!==undefined?draft:base;
               const shown=draft!==undefined&&draft!==base?'rp-dirty':cls;
               const avail=availAtSwitch(pid,d);
-              return `<td class="tp-col-switch"${tSty?` style="${tSty}"`:''}><input type="number" min="0" step="1" value="${val}" data-dp="${dp.id}" data-sw="${d}" data-dest="${fid}" data-pid="${pid}" data-ds="${ds}" data-committed="${committed}" data-suggest="${sg}" data-real="${realVal!==null?realVal:''}" data-base="${base}" data-cls="${cls}" data-avail="${avail}" title="${ttl}" onchange="_rpPushEdit(this)" class="rp-push-inp ${shown}"${rl&&rl.source==='sap'?' readonly':''}></td>`; }).join('');
+              // What the real number replaced, under it when it was different.
+              const was=ex?committed:sg, wasH=realVal!==null&&shown===cls&&was!==realVal?`<div class="rp-was">${ex?'plan':'prop'} ${was}</div>`:'';
+              return `<td class="tp-col-switch${realVal!==null&&shown===cls?' cell-real':''}"${tSty?` style="${tSty}"`:''}><input type="number" min="0" step="1" value="${val}" data-dp="${dp.id}" data-sw="${d}" data-dest="${fid}" data-pid="${pid}" data-ds="${ds}" data-committed="${committed}" data-suggest="${sg}" data-real="${realVal!==null?realVal:''}" data-base="${base}" data-cls="${cls}" data-avail="${avail}" title="${ttl}" onchange="_rpPushEdit(this)" class="rp-push-inp ${shown}"${rl&&rl.source==='sap'?' readonly':''}>${wasH}</td>`; }).join('');
           }).join('');
           origRows.push(`${_tr('rp-leaf rp-o tp-row-push'+(_prodOff(pid)||_destOff(fid)?' flt-off':''),pP)}${_lbl(3,`<span class="rp-glyph">→</span>Push to ${esc(destFac?.name||fid)}${_meta(transitOf(fid)+'d transit')}`,{hue:HUE_PUSH,title:`${pName} cars sent from ${_oName} to ${destFac?.name||fid} at each switch — ${transitOf(fid)} day(s) in transit`})}${pushCells}</tr>`);
         });
@@ -17840,6 +17846,8 @@ function rpRender(){
         return mTd+(isCol?[]:mon.days).map(d=>{ const tSty=_tpTdSty(d); const sw=rpIsSwitch(d,switchDays);
           if(!sw) return `<td${tSty?` style="${tSty}"`:''}></td>`;
           const _cPast=rpDayDate(d)<_rpToday;
+          if(dpProducts.length&&dpProducts.every(pid=>rcSapSwitch(dp,rpDayDate(d),pid)))
+            return `<td class="tp-col-switch cell-real" style="text-align:center;font-size:8px;font-weight:700;${tSty||''}" title="SAP already shows the cars of this switch — nothing to confirm">SAP</td>`;
           return `<td class="tp-col-switch" style="text-align:center;${tSty||''}"><span class="rp-sw-icon" style="color:var(--teal)" title="${_cPast?'Record this switch\'s numbers as REAL dispatches':'Confirm all pushes for this switch as the plan'}" onclick="_rpConfirmSwitch('${dp.id}',${d})">✓</span><span class="rp-sw-icon" style="color:var(--text-dim)" title="${_cPast?'Reset this switch to the planned values':'Reset this switch to the suggested distribution'}" onclick="_rpResetSwitch('${dp.id}',${d})">⟳</span></td>`; }).join('');
       }).join('');
       // A sibling of the product groups, not inside one: ✓ commits every product's pushes.
@@ -17880,7 +17888,7 @@ function rpRender(){
     <span><span class="rp-lg" style="background:rgba(var(--purple-rgb),.15);border:1px dashed rgba(var(--purple-rgb),.6)"></span> Proposed (simulation)</span>
     <span><span class="rp-lg" style="background:rgba(var(--amber-rgb),.25);border:1px solid rgba(var(--amber-rgb),.7)"></span> Edited (unsaved — click ✓)</span>
     <span><span class="rp-lg" style="background:rgba(var(--sky-rgb),.2);border:1px solid rgba(var(--sky-rgb),.7)"></span> Planned (confirmed)</span>
-    <span><span class="rp-lg" style="background:rgba(var(--teal-rgb),.22);border:1px solid rgba(var(--teal-rgb),.7)"></span> Real (actual dispatch)</span>
+    <span><span class="rp-lg" style="background:rgba(var(--teal-rgb),.22);border:1px solid rgba(var(--teal-rgb),.7)"></span> Real: shipped, from SAP or typed (small number = the plan or proposal it replaced)</span>
     <span><span class="rp-lg" style="background:rgba(var(--red-rgb),.25);border:1px solid var(--red)"></span> Exceeds available cars</span>
     <span style="opacity:.35">|</span>
     <span style="opacity:.7">↑ LOADED:</span>
@@ -21757,7 +21765,6 @@ function simulate(elements, connections, horizon, includeProposed=false){
         pushes.forEach(p=>{
           const dpProds=Object.keys(railProdSilo[el.id]||{});
           const pid=p.productId||(dpProds.length===1?dpProds[0]:null);
-          if(pid&&!p._real){ const _fl=rcSwitchFloor(el,pid,day); if(_fl&&(_fl[p.toFacId]||0)>(p.cars||0)) p={...p,cars:_fl[p.toFacId],status:'Suggested'}; }
           const avail=pid?(s.yardByProduct[pid]||0):0;
           const cars=Math.max(0,Math.min(p.cars||0,avail));
           if(cars>0&&p.berthId){
@@ -28564,6 +28571,7 @@ const SIM_RULEBOOK={
         {t:'What leaves: real dispatches first (they replace the plan for the day), then pushes you confirmed, then — for every terminal and product with no push — the suggested split.'},
         {t:'The suggested split sends all cars in the yard, shared by each terminal\'s demand for that product over the 7 days after the cars arrive. With no demand that week it looks 14 days ahead, then 30 days ahead, then at the 30 days before arrival; with no demand at all the cars go to the first terminal.'},
         {t:'A confirmed 0-car push means "send none" to that terminal.'},
+        {t:'As soon as SAP has cars of a product for a switch, SAP\'s distribution replaces the plan and the proposal for it: a terminal with no car gets 0, and cars SAP left out stay in the origin yard.', set:'Data Sources › Transfers detail file'},
       ]},
       {title:'Transit & terminal', rules:[
         {t:'Cars arrive at the terminal\'s rail yard after the transit days for that lane.', set:'Dispatch point › Destinations › transit days'},
@@ -31673,8 +31681,9 @@ function rcRegisterHistory(id, inv, silo){
 //     are written as real 'dispatched' rows (source 'sap') — the rows the Rail Schedule and
 //     the simulation already treat as reality. A number someone typed for that switch is kept
 //     as typed_cars and shown as "planned". Switches the file covers with no car = 0 cars.
-// (2) Loaded, not yet switched out. Cars SAP already assigned to a terminal whose switch is
-//     after that day are a floor for that switch's split (rcSwitchFloor → railSuggestSplit).
+// (2) Later switches (today's, the next one). As soon as SAP has cars of a product for one, its
+//     distribution replaces the plan and the proposal there too, terminals with no car = 0; the
+//     cars it leaves out stay in the origin's yard. The next read of the file updates it.
 // (3) Destination. On today's date the cars SAP shows and nobody unloaded ARE what is on the
 //     way: green ones stand at the terminal, yellow ones arrive on their expected day
 //     (rcPipelineAt → simulate()).
@@ -31694,16 +31703,20 @@ function rcSyncDispatches(){
     const dp=getEl(dpId); if(!dp) return;
     const facId=_railDpFacId(dp), sw=dp.props?.switch_days||[];
     const cnt={}, tr={};
-    o.cars.forEach(c=>{ if(c.dep>through||!c.dest_facility_id||!c.product_id) return;
+    const ahead=new Set();   // 'date|product' of later switches SAP already gave cars to
+    o.cars.forEach(c=>{ if(!c.dest_facility_id||!c.product_id) return;
+      if(c.dep>through) ahead.add(c.dep+'|'+c.product_id);
       const k=keyOf(c.dep,facId,c.dest_facility_id,c.product_id); cnt[k]=(cnt[k]||0)+1;
       const t=c.eta?Math.round((new Date(c.eta+'T12:00:00')-new Date(c.dep+'T12:00:00'))/864e5):0;
       (tr[k]=tr[k]||{})[t]=((tr[k]||{})[t]||0)+1; });
     const pairs=[];
     (dp.props?.destinations||[]).forEach(x=>{ const acc=(x.accepted_products&&x.accepted_products.length)?x.accepted_products:railDpProducts(dp);
       acc.forEach(pid=>{ if(o.cars.some(c=>c.dest_facility_id===x.facility_id&&c.product_id===pid)) pairs.push([x.facility_id,pid,parseInt(x.transit_days)||0]); }); });
-    for(let ds=o.first, i=0; ds<=through&&i<800; ds=_rcAddDays(ds,1), i++){
+    const last=[...ahead].reduce((m,x)=>x.slice(0,10)>m?x.slice(0,10):m,through);
+    for(let ds=o.first, i=0; ds<=last&&i<800; ds=_rcAddDays(ds,1), i++){
       if(sw.length&&!sw.includes(_rcDowMon(ds))) continue;
       pairs.forEach(([dest,pid,laneT])=>{
+        if(ds>through&&!ahead.has(ds+'|'+pid)) return;
         const k=keyOf(ds,facId,dest,pid), cars=cnt[k]||0; keep.add(k);
         let best=null; Object.entries(tr[k]||{}).forEach(([t,n])=>{ if(!best||n>best[1]) best=[+t,n]; });
         let row=DB.real_rail_daily.find(rr=>rr.type==='dispatched'&&rr.date===ds&&rr.facility_id===facId&&rr.dest_facility_id===dest&&(rr.product_id||'')===pid);
@@ -31787,18 +31800,10 @@ function rcSapOutByProduct(dp, ds){
     out[rr.product_id]=(out[rr.product_id]||0)+(parseInt(rr.cars)||0); });
   return out;
 }
-// {destFacId: cars} SAP already assigned at a switch that is after the day the file is the record through.
-let _rcFloorCache=null;
-function rcSwitchFloor(dp, pid, d){
-  if(!(DB.railcars||[]).length) return null;
-  const cars=rcCars();
-  if(!_rcFloorCache||_rcFloorCache.src!==cars){
-    const through=rcTruthThrough(), m={};
-    cars.forEach(c=>{ if(c.mode!=='rail'||!c.lane_dp||!c.dep||c.dep<=through||c.unloaded||c.delivery_type==='R'||!c.product_id||!c.dest_facility_id) return;
-      const k=c.lane_dp+'|'+c.product_id+'|'+c.dep; (m[k]=m[k]||{})[c.dest_facility_id]=((m[k]||{})[c.dest_facility_id]||0)+1; });
-    _rcFloorCache={src:cars,m};
-  }
-  return _rcFloorCache.m[dp.id+'|'+pid+'|'+rpDayDate(d)]||null;
+// Did SAP decide this switch (its cars replace the plan and the proposal)? For one product, or any.
+function rcSapSwitch(dp, ds, pid){
+  const facId=_railDpFacId(dp);
+  return (DB.real_rail_daily||[]).some(rr=>rr.type==='dispatched'&&rr.source==='sap'&&rr.date===ds&&rr.facility_id===facId&&(!pid||rr.product_id===pid));
 }
 // Does the file know this terminal × product (so the car list, not a yard count, is the record)?
 function rcCovers(facId, pid){
@@ -32210,7 +32215,7 @@ function rcBarHTML(){
   const btn='padding:2px 9px;font-family:var(--mono);font-size:8px;cursor:pointer;border-radius:2px;background:transparent;border:1px solid var(--border2);color:var(--text);';
   if(!(DB.railcars||[]).length) return '';
   const cars=rcCars(), tr=cars.filter(c=>c.state==='transit').length, fl=rcFlagCount();
-  return `<span title="The transfers detail file was written by the SAP pipeline on ${esc(m.file_written||'—')}. Through ${esc(rcTruthThrough()||'—')} it is the record of what shipped; after that day the plan and the proposal stand.">🚃 SAP transfers through <b style="color:var(--text)">${esc(rcTruthThrough()||'—')}</b> · pipeline run ${esc(m.file_written||'—')}</span>
+  return `<span title="The transfers detail file was written by the SAP pipeline on ${esc(m.file_written||'—')}. Through ${esc(rcTruthThrough()||'—')} it is the record of what shipped. After that day, a switch SAP already has cars for shows SAP's cars; the other switches show the plan or the proposal.">🚃 SAP transfers through <b style="color:var(--text)">${esc(rcTruthThrough()||'—')}</b> · pipeline run ${esc(m.file_written||'—')}</span>
     <span>${tr} car${tr===1?'':'s'} in transit${fl?` · <span style="color:var(--amber)">⚠ ${fl} to check</span>`:''}</span>
     <button onclick="rcShowRecord()" style="${btn}">Railcar record</button>`;
 }
