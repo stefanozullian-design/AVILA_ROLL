@@ -5099,6 +5099,28 @@ function _assertFileHasData(buf, fileName){
   if(!b.length) throw new Error(name+' is 0 bytes on this computer: OneDrive has not downloaded it');
   if(b.every(x=>x===0)) throw new Error(name+' is damaged on this computer: it has its normal size but no content (OneDrive sync). Restart OneDrive, then load it again; the copy in SharePoint may be fine');
 }
+// Whole tonnes per row whose sum is the rounded net total of each day × demand point (largest remainder):
+// rounding every row on its own drifted the total by over 1,000 t. Returns are negative and net in full
+// (user 12/30); a group whose shipments and returns cancel exactly is dropped.
+function _roundShipRows(rows){
+  const by=new Map(), out=rows.filter(r=>Math.abs(r.volume)>=0.005).map(r=>({...r}));
+  out.forEach(r=>{ const k=r.date+'|'+r.product; let g=by.get(k); if(!g) by.set(k,g=[]); g.push(r); });
+  by.forEach(g=>{
+    let left=Math.round(g.reduce((s,r)=>s+r.volume,0));
+    g.forEach(r=>{ r._f=r.volume-Math.floor(r.volume); r.volume=Math.floor(r.volume); left-=r.volume; });
+    g.sort((a,b)=>b._f-a._f).forEach((r,i)=>{ if(i<left) r.volume++; delete r._f; });
+  });
+  return out;
+}
+// The sheet is read as displayed text, and its quantity column is formatted without decimals: 24.7 t came in
+// as 25 and the file's total drifted by over 1,000 t. Put the cells' exact numbers back (user 12/30).
+function _exactQty(ws, raw, col){
+  const g=XLSX.utils.decode_range(ws['!ref']); let c=-1;
+  for(let i=g.s.c;i<=g.e.c&&c<0;i++){ const h=ws[XLSX.utils.encode_cell({r:g.s.r,c:i})]; if(h&&String(h.w??h.v)===col) c=i; }
+  if(c<0) return;
+  const L=XLSX.utils.encode_col(c);
+  raw.forEach(r=>{ const x=ws[L+(r.__rowNum__+1)]; if(x&&x.t==='n') r[col]=x.v; });
+}
 async function spIngestFile(buf, fileName){
   _assertFileHasData(buf, fileName);
   if(typeof XLSX === 'undefined'){
@@ -5136,6 +5158,8 @@ async function spIngestFile(buf, fileName){
   const hasLoads    = cols.includes('Loads');
   const perDelivery = !hasLoads && cols.includes('Ship-To');
 
+  if(isCEMEX) _exactQty(ws, raw, 'Report Qty');
+
   function normDate(v){
     if(!v && v!==0) return null;
     const n = typeof v==='number'?v:parseFloat(v);
@@ -5160,7 +5184,7 @@ async function spIngestFile(buf, fileName){
     if(isCEMEX){
       // SAP export: INV_ROLL_NAME = "BRS/DEM/BRS_IL(12)/BLK/INT"
       // origin = first segment, custType = last segment (INT|EXT)
-      // A return is a negative quantity: it nets into its day below instead of being dropped.
+      // A return is a negative quantity: it nets into the totals instead of being dropped.
       vol = parseFloat(r['Report Qty']) || 0;
       if(!vol){ skipped++; return; }
       loads = hasLoads ? (parseInt(r['Loads'])||0) : (perDelivery && vol>0 ? 1 : 0);
@@ -5217,8 +5241,7 @@ async function spIngestFile(buf, fileName){
     origins.add(origin); products.add(product);
   });
 
-  // A day whose returns cancel (or exceed) its shipments is not a shipment day.
-  DB.real_shipments_daily = Object.values(aggMap).filter(r=>r.volume>0).map(r=>({...r,volume:Math.round(r.volume)}));
+  DB.real_shipments_daily = _roundShipRows(Object.values(aggMap));
   DB.real_shipments_meta  = {
     loaded_at: _localStamp(),
     row_count: raw.length, agg_count: DB.real_shipments_daily.length,
