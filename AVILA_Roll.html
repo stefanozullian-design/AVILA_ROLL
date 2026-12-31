@@ -35584,7 +35584,7 @@ function _tdProblems(M,r){
 function renderToday(){
   const v=document.getElementById('today-view'); if(!v) return;
   _tdStop();
-  if(TD.back){ if((window._flt.facIds||[]).join()===TD.back.set){ window._flt.facIds=TD.back.was; fltSave(); } TD.back=null; }   // back from a card's link: its site filter was only for that visit
+  if(TD.back){ if(_tdFltPicks()===TD.back.set){ Object.assign(window._flt,JSON.parse(TD.back.was)); fltSave(); } TD.back=null; }   // back from a card's link: its filter was only for that visit
   fltNormalize(); PN.src=null; const M=_pnM()||PN.m;
   if(!M||M.stale){
     v.innerHTML=`<div class="td-in"><div class="td-empty"><h2>${M?'The last simulation does not reach today':'No simulation yet'}</h2><p>This page reads the simulation. ${M?'Extend the end date in Settings, then run it again.':'Run it to see every silo and what needs a decision.'}</p><button class="td-btn" onclick="runSimulation()">Run simulation</button></div></div>`;
@@ -35697,8 +35697,8 @@ function _tdDemand(g){
   return `<table class="td-dem"><tr><th>Forecast demand, t</th><th>Weekday</th><th>${TD.m.N} days</th></tr>${row('Internal',g.intW,g.intT)}${row('External',g.extW,g.extT)}${g.rail?row('Rail to terminals',null,g.rail):''}${g.miss>=1?row('Not served',null,g.miss,'red'):''}</table>`;
 }
 function _tdCard(c,cls){
-  const tab=c.supply?'':c.tab||((DB.vessel_calls||[]).some(v=>v.facility_id===c.g.f.id&&_pidCanon(v.product_id)===c.g.pid)?'vessels':c.g.f.type==='plant'?'':'rail');
-  return `<article class="td-card ${cls||''}"><h3>${esc(c.title)}</h3><p>${esc(c.text)}</p>${_tdChart(c)}${_tdDemand(c.g)}<button class="td-go" onclick="_tdGo('${tab}','${esc(c.g.f.id)}')">${tab==='vessels'?'Open the vessel schedule':tab==='rail'?'Open the rail schedule':`Open ${esc(c.g.site)} in Supply`}</button></article>`;
+  const tab=c.supply?'':c.tab||(_tdByTruck(c.g)?'silo':(DB.vessel_calls||[]).some(v=>v.facility_id===c.g.f.id&&_pidCanon(v.product_id)===c.g.pid)?'vessels':c.g.f.type==='plant'?'':'rail');
+  return `<article class="td-card ${cls||''}"><h3>${esc(c.title)}</h3><p>${esc(c.text)}</p>${_tdChart(c)}${_tdDemand(c.g)}<button class="td-go" onclick="_tdGo('${tab}','${esc(c.g.f.id)}','${esc(c.g.pid)}')">${tab==='vessels'?'Open the vessel schedule':tab==='rail'?'Open the rail schedule':tab==='silo'?'Open the truck transfers':`Open ${esc(c.g.site)} in Supply`}</button></article>`;
 }
 // Inventory forecast: one item per site + product that holds or needs material, whatever the filters keep.
 // Clinker is one item per silo (each feeds its own mill). Items with a problem come first, worst first.
@@ -35729,11 +35729,31 @@ function _tdCards(){
     :'<div class="td-empty"><h2>No inventory matches these filters</h2><p>Pick another product or site, or show everything.</p><button class="td-btn" onclick="fltClearAll(\'top\')">Clear the filters</button></div>';
   _tdMark(); _tdSetDay(TD.day);
 }
-function _tdGo(tab,facId){
-  if(S.view==='today') TD.back={set:facId,was:(window._flt.facIds||[]).slice()};
-  if(window._flt) window._flt.facIds=[facId];   // one filter for every page: always this card's site, never the last card's
-  if(tab){ _pnLogi(tab); return; }
-  switchTopSection('production');
+// A silo filled by truck: a transfer link brings its product from another site, and no ship or train does
+function _tdByTruck(g){
+  const ids=new Set(g.silos.map(x=>x.e.id));
+  return (DB.silo_links||[]).some(l=>_slDirs(l).some(d=>ids.has(d.to)&&_elFac(getEl(d.from))!==g.f.id))
+    &&!(DB.vessel_calls||[]).some(v=>v.facility_id===g.f.id&&_pidCanon(v.product_id)===g.pid)
+    &&!rpGetOriginsForDest(g.f.id).some(o=>railDpProducts(o.dp).includes(g.pid));
+}
+const _tdFltPicks=()=>JSON.stringify(Object.fromEntries(['subIds','facIds','fams','cats','prodIds'].map(k=>[k,window._flt[k]||[]])));
+// A card's link. The logistics pages open on the card's product and its lane: the filter holds the
+// receiving site, and each page adds the origins that send that product there.
+function _tdGo(tab,facId,pid){
+  const v=window._flt, was=_tdFltPicks();
+  v.facIds=[facId];   // one filter for every page: always this card's site, never the last card's
+  if(tab&&pid) Object.assign(v,{subIds:[],fams:[],cats:[],prodIds:[pid]});
+  if(S.view==='today') TD.back={set:_tdFltPicks(),was};
+  fltSave();
+  if(!tab){ switchTopSection('production'); return; }
+  _pnLogi(tab);
+  const t={rail:'rp',vessels:'vp'}[tab]; if(!t||!pid) return;
+  // open the lines folded on an earlier visit; the detail under Demand and Silo inventory stays as it was
+  document.querySelectorAll(`#${LOGI_TREES[t].body} tr[data-rpk]:not(.flt-off)`).forEach(r=>{ if(!/:(dem|inv)$/.test(r.dataset.rpk)) _ltCollapsed(t).delete(r.dataset.rpk); });
+  _ltSave(t); _ltApply(t);
+  // past the charts, straight to the lane, below the filter bar that stays on top
+  const box=document.getElementById(LOGI_TREES[t].body).closest('table').parentElement;
+  box.style.scrollMarginTop=(document.getElementById('logi-filter-bar')?.offsetHeight||0)+12+'px'; box.scrollIntoView({block:'start'});
 }
 let _tdRz; window.addEventListener('resize',()=>{ if(S.view!=='today') return; clearTimeout(_tdRz); _tdRz=setTimeout(_tdSites,120); });
 
