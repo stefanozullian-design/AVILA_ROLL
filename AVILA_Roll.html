@@ -3579,7 +3579,7 @@ const DB = {
   real_internal_daily:   [], // { date, origin, product, customer_type:'INT', sold_to, sold_to_name, volume } — internal plants' shipments by Sold-To, from Avila_Shipments_Detail.xlsx (Data Sources › Real Sales by plant); last 180 days
   real_internal_meta:    {}, // { loaded_at, file, rows, agg_count, plants, date_min, date_max, ship_tos:{soldTo:{shipTo:name}} }
   real_county_ship:      [], // { b: 'YYYY-MM' or 'YYYY-MM-DD', f: county FIPS | 'ST:GA' | '?', p: product (e.g. BRS_IL(12)/BLK), c: 'EXT'|'INT', t } — every cement shipment of the Detail file by ship-to county (Weekly report › Florida)
-  real_county_meta:      {}, // { file, loaded_at, date_min, date_max, matched_t, unmatched_t, unmatched:[[code,t]] }
+  real_county_meta:      {}, // { file, loaded_at, date_min, date_max, matched_t, unmatched_t, unmatched:[[code,t]], by:{b,f,p,o,r} the same tonnes by site that shipped, see _countyBySite }
   real_freight_lanes:    [], // { src, ship_to, product, base, fsc, acc, tons, loads, date } — Avila-freight.xlsx tab trucking, the latest rates of each lane
   real_transfer_lanes:   [], // { from, to, product, mode, base, fsc, tons, date } — tab transfers, plant → terminal lanes
   real_freight_meta:     {}, // { file, loaded_at, lanes, transfers, basis, basis_why, date_min, date_max, sheets, cols, unknown_src }
@@ -31604,7 +31604,7 @@ async function dsIngestInternalDetail(buf, fileName){
     const full=_plStr(r[cN]);
     const seg=full.trim().toUpperCase().split('/');
     if(seg.length>=4){ const q=_plNum(r[cQ]), ds=q&&_dsSalesYmd(r[cD]);   // every shipment, any channel: county maps of the Weekly report
-      if(ds){ cty.push([ds,seg[2]+'/'+seg[3],/^(INT|LKHT)$/.test(seg[seg.length-1])?'INT':'EXT',cSh>=0?_plCode(r[cSh]):'',code,q]); if(ds>cmax) cmax=ds; } }
+      if(ds){ cty.push([ds,seg[2]+'/'+seg[3],/^(INT|LKHT)$/.test(seg[seg.length-1])?'INT':'EXT',cSh>=0?_plCode(r[cSh]):'',code,q,seg[0]]); if(ds>cmax) cmax=ds; } }
     if(!/\/(INT|LKHT)$/i.test(full)&&!isInt(code)) continue;
     const q=_plNum(r[cQ]); if(!q) continue;                       // returns (negative) are kept: tonnes are net
     const ds=_dsSalesYmd(r[cD]), origin=full.split('/')[0];
@@ -31640,22 +31640,48 @@ async function dsIngestInternalDetail(buf, fileName){
 // Days are kept one by one near the file's last date and near the same dates a year earlier (where
 // MTD / Roll 12 / YTD and their last-year twins start and end); every other day is summed by month.
 // Two years and a month are kept.
-function dsCountyShip(rows,dmax,fileName){
-  if(!rows.length||!dmax) return;
+// The split by SITE that shipped goes in real_county_meta.by, not in the rows: a new row key would make
+// an older copy of this page merge the rows of two sites into one, and a new field in all 14,000 rows
+// would push the edit history out of the change log. Packed: lists of values + one flat list of
+// [bucket, county, product, 0 EXT / 1 INT, site, tonnes].
+// WAITS for Locations: at start-up the file can be read before the scenario file has brought the ship-tos
+// (the browser's own copy leaves them out). On 12/31 that left 1.3 Mt without a county in the shared file.
+// More than 10% unmatched (normal: 0.3%) = not loaded yet: what is stored stays, and it tries again for 10 minutes.
+let _ctyWait=null;
+function dsCountyShip(rows,dmax,fileName,tries){
+  if(!rows.length||!dmax) return false;
+  clearTimeout(_ctyWait);
   const idx=geoShipToIndex(), since=_addDays(dmax,-760), d1=_addDays(dmax,-45), l0=_addDays(dmax,-410), l1=_addDays(dmax,-320);
-  const agg=new Map(), miss=new Map(); let mt=0, ut=0, dmin='';
-  rows.forEach(([ds,p,c,sh,so,q])=>{
+  const agg=new Map(), miss=new Map(), site=new Map(); let mt=0, ut=0, dmin='';
+  rows.forEach(([ds,p,c,sh,so,q,o])=>{
     if(ds<since) return;
     const g=(sh&&idx.get(sh))||idx.get(so);
     const f=g?(g.fips&&g.fips.startsWith('12')?g.fips:g.state?'ST:'+g.state:'?'):'?';
     if(f==='?'){ ut+=q; const k=sh||so; miss.set(k,(miss.get(k)||0)+q); } else mt+=q;
     const b=(ds>=d1||(ds>=l0&&ds<=l1))?ds:ds.slice(0,7), k=b+'|'+f+'|'+p+'|'+c;
     const a=agg.get(k); if(a) a.t+=q; else agg.set(k,{b,f,p,c,t:q});
+    const ko=k+'|'+o, x=site.get(ko); if(x) x.t+=q; else site.set(ko,{b,f,p,c,o,t:q});
     if(!dmin||ds<dmin) dmin=ds;
   });
+  if(ut>0.1*(mt+ut)){
+    const n=(tries||0)+1; console.info('county maps: Locations not complete yet, '+Math.round(ut)+' t without a county — try '+n);
+    if(n<=30) _ctyWait=setTimeout(()=>{ if(!scIsPlanning()&&dsCountyShip(rows,dmax,fileName,n)){ autoSave(); if(_wrpOn()) renderWrPage(); } },20000);
+    return false;
+  }
   DB.real_county_ship=[...agg.values()].map(a=>({...a,t:Math.round(a.t*100)/100})).filter(a=>a.t);
-  DB.real_county_meta={file:fileName,loaded_at:_localStamp(),date_min:dmin,date_max:dmax,
+  const by={b:[],f:[],p:[],o:[],r:[]}, ix={b:new Map(),f:new Map(),p:new Map(),o:new Map()};
+  const at=(l,v)=>{ let i=ix[l].get(v); if(i===undefined){ i=by[l].push(v)-1; ix[l].set(v,i); } return i; };
+  site.forEach(a=>{ const t=Math.round(a.t*100)/100; if(t) by.r.push(at('b',a.b),at('f',a.f),at('p',a.p),a.c==='INT'?1:0,at('o',a.o),t); });
+  DB.real_county_meta={file:fileName,loaded_at:_localStamp(),date_min:dmin,date_max:dmax,by,
     matched_t:Math.round(mt),unmatched_t:Math.round(ut),unmatched:[...miss].sort((a,b)=>b[1]-a[1]).slice(0,25).map(([k,t])=>[k,Math.round(t)])};
+  return true;
+}
+
+// The county tonnes with the site that shipped them (o), or null when the file was last read before that was kept.
+function _countyBySite(){
+  const y=(DB.real_county_meta||{}).by; if(!y||!Array.isArray(y.r)) return null;
+  const out=[]; for(let i=0;i+5<y.r.length;i+=6) out.push({b:y.b[y.r[i]],f:y.f[y.r[i+1]],p:y.p[y.r[i+2]],c:y.r[i+3]?'INT':'EXT',o:y.o[y.r[i+4]],t:y.r[i+5]});
+  return out;
 }
 
 // A transfer lane (INV_ROLL_NAME) belongs to the dispatch point whose NAME is exactly that
@@ -38994,7 +39020,7 @@ const LS_SKIP_ALWAYS = new Set(['real_shipments_daily']);
 // mill_policies and demand_substitutions — and every table added later inherited the
 // bug. Structural/config tables are now kept by default; only volume data is shed.
 const LS_SKIP_COMPACT = new Set([...LS_SKIP_ALWAYS,
-  'real_shipments_meta','real_transfers_file_daily','railcars','real_internal_daily','real_county_ship','geo_shiptos','real_freight_lanes','forecast_commitments','plan_demand',
+  'real_shipments_meta','real_transfers_file_daily','railcars','real_internal_daily','real_county_ship','real_county_meta','geo_shiptos','real_freight_lanes','forecast_commitments','plan_demand',
   'real_production_daily','real_inventory_daily','real_transfers_daily','real_silo_transfers_daily',
   'real_rail_daily','real_shipping_daily','real_unloading_daily']);
 // Rolling window for the high-volume daily tables, applied to the SAVED COPY only.
@@ -45355,7 +45381,9 @@ function _wrFlorida(asofStr, regions, opt){
   const O=[]; regions.forEach(a=>['plant','terminal'].forEach(ty=>DB.facilities.filter(f=>f.type===ty&&areaOfFac(f)===a).forEach(f=>O.push({k:f.name,name:f.name+(ty==='plant'?' plant':''),area:a}))));
 
   // county shipments (Detail file): buckets are days near the file's last date, months elsewhere
-  const C=DB.real_county_ship||[], cm=DB.real_county_meta||{};
+  const cm=DB.real_county_meta||{}, bySite=_countyBySite();
+  // the split by site always comes from one read of the file; the rows can mix the reads of two browsers after a merge
+  const C=opt.facs?(bySite||[]).filter(r=>areaOfFac(FAC[r.o])):bySite||DB.real_county_ship||[];
   const share=(b,a,z)=>{ if(b.length===10) return b>=a&&b<=z?1:0;
     const y=+b.slice(0,4), m=+b.slice(5,7), s=b+'-01', e=ymd(Date.UTC(y,m,0)); if(e<a||s>z) return 0; if(s>=a&&e<=z) return 1;
     const lo=s>a?s:a, hi=e<z?e:z; return ((utc(hi)-utc(lo))/864e5+1)/((utc(e)-utc(s))/864e5+1); };
@@ -45392,7 +45420,7 @@ function _wrFlorida(asofStr, regions, opt){
   const src=(DB.geo_sources||[]).filter(s=>s.active&&_geoHasXY(s)&&FAC[s.abbr]&&areaOfFac(FAC[s.abbr])).map(s=>{ const [x,y]=_geoXY(+s.lat,+s.lon); return [s.abbr,R(x*10)/10,R(y*10)/10,FAC[s.abbr].type==='plant'?1:0]; });
   return {title,areas:regions.slice(),G,MK,O,frames,plants:makers,
     geo:{view:FL_GEO.view,c:Object.fromEntries(Object.entries(FL_GEO.c).map(([k,c])=>[k,[c[0],c[1],AREA[k]||'']])),ns:nsLine,coast:FL_GEO.coast,src},
-    ...(opt.facs?{noCounty:1}:{}),county:{file:cm.file||'',from:cm.date_min||'',to:cm.date_max||''}};
+    ...(opt.facs&&!bySite?{noCounty:1}:{}),county:{file:cm.file||'',from:cm.date_min||'',to:cm.date_max||''}};
 }
 // sub-regions that have at least one active plant or terminal, in the order of the org tree
 function _wrRegions(){
@@ -46084,7 +46112,7 @@ function flPage(FL,pageNo){
     <div class="kpis">${Kp.map(k=>`<div class="kpi"><div class="eyebrow">${k[0]}</div><div class="v">${k[1]}</div><div class="s">${k[2]}</div></div>`).join('')}</div>
     <section class="flsec"><div class="sh"><h3>Flow · sub-region → made at → shipped from → product → customer</h3><span>${esc(F.long)} · click a bar or a band to follow its flow</span></div>
     <div class="flsk">${F.links.length?flSankey(F,FL,736,APP?260:202):'<p class="keys">Nothing shipped in these dates.</p>'}</div></section>
-    ${FL.noCounty?`<p class="keys">The county maps are hidden while a region or facility is picked: the county file does not say which site shipped. They follow the Family and Product filters.</p>`:`<section class="flsec top"><div class="sh"><h3>Deliveries · tonnes by ship-to county</h3><span>${F.k==='mon'?'month to date · ':F.k==='sel'?'real days only · ':''}North / South = the sales area of the county</span></div>
+    ${FL.noCounty?`<p class="keys">The county maps for a picked region or facility appear once Avila_Shipments_Detail.xlsx is read again (Data Sources › Real Sales by plant): the last read did not keep the site that shipped.</p>`:`<section class="flsec top"><div class="sh"><h3>Deliveries · tonnes by ship-to county</h3><span>${F.k==='mon'?'month to date · ':F.k==='sel'?'real days only · ':''}North / South = the sales area of the county</span></div>
     <div class="flm"><div><div class="flsh"><span class="eyebrow">Main cement by county</span><span class="hint">darker = more tonnes</span></div>${bigMap}
       <div class="lg">${G.map(g=>`<span><i style="background:${g.col}"></i>${esc(g.name)}</span>`).join('')}<span><i class="sq"></i>plant</span><span><i class="ci"></i>terminal</span><span><i class="da"></i>north / south</span></div></div>
       <div class="smg">${sm}</div></div></section>`}
