@@ -1105,6 +1105,14 @@ td[class*="sup-day-"],td[class*="dem-day-"],#rp-rail-table td.tp-col-switch{text
 .col-group-hdr{padding:4px 10px;font-family:var(--mono);font-size:8px;letter-spacing:2px;text-transform:uppercase;position:sticky;top:0;z-index:3;background:var(--surface2);}
 
 /* ── VIEW WINDOW SELECTOR ── */
+#wrp-box{flex:1;min-height:0;position:relative}
+#wrp-box iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:var(--bg)}
+.wrp-msg{padding:32px 24px;font-family:var(--mono);font-size:11px;line-height:1.6;color:var(--text-dim)}
+/* these pages keep the report's fixed windows: only the overview has a Time frame */
+body[data-view^="wr-"] #res-export-btn{display:none}
+body[data-view^="wr-"]:not([data-view="wr-over"]) :is(#flt-res-btn-tf,#flt-res-btn-tf+.sup-panel,#flt-res-bar>.tb-div){display:none!important}
+html[data-ui="panorama"] body[data-view^="wr-"]:not([data-view="wr-over"]) :is(#view-window-bar,#flt-res-toks){display:none!important}
+body[data-view^="wr-"]:not([data-view="wr-over"]) #flt-res-toks .sup-tok.k-tf{display:none}
 #view-window-bar{background:var(--surface);border-bottom:1px solid var(--border);padding:6px 14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex-shrink:0;}
 .vw-label{font-family:var(--mono);font-size:8px;color:var(--text-dim);letter-spacing:1px;text-transform:uppercase;margin-right:4px;}
 .vw-btn{padding:3px 10px;font-family:var(--mono);font-size:9px;color:var(--text-dim);background:var(--surface2);border:1px solid var(--border2);cursor:pointer;transition:all .15s;white-space:nowrap;}
@@ -2676,6 +2684,9 @@ html[data-ui="panorama"] .dem-cell[data-nwd]{border:1px dashed var(--border2)!im
         </div>
       </div>
     </div>
+
+    <!-- RESULTS → the Weekly report's pages (renderWrPage) -->
+    <div id="wrp-view" class="view-panel"><div id="wrp-box"></div></div>
 
     <!-- CONFIGURATION PAGE VIEW -->
     <div id="cfgpanel-view" class="view-panel" style="overflow:hidden;">
@@ -23950,6 +23961,7 @@ function renderResults(r){ _idxRun(()=>{
   else _demandCacheInvalidate(); // what renderDtree always did here (keeps the demand caches as fresh as before)
   renderEvLog(r); renderResultsTable(); updateFacFilterBar();
   if(S.view==='dashboard') renderDashboard();
+  if(_wrpOn()) renderWrPage();
 }); }
 
 // ═══════════════════════════════════════════════════════
@@ -25351,11 +25363,13 @@ function resGroupHidden(groupId){
 }
 
 FLT_PAGES.res={
-  bounds:()=>fltSimBounds(),
+  // the overview's Time frame reaches back over all the real shipments, before the simulation starts
+  bounds:()=>{ const b=fltSimBounds(); if(S.view!=='wr-over') return b; const a=DB.real_shipments_daily||[], m=a.reduce((x,r)=>r.date&&r.date<x?r.date:x,b.from||'9999'); return {from:String(m).slice(0,10),to:b.to}; },
   // Process hides data-tree groups, so it only means something on the Data Table.
   proc:()=>S.view==='datatable'?[...new Set(RES_PROC_MAP.flatMap(m=>m.keys))]:null,
   rerender:()=>{
     fltRender('res');
+    if(_wrpOn()){ renderWrPage(); return; }
     if(S.simResults){
       renderDtree(S.simResults);
       renderDashCharts(S.simResults);
@@ -35331,6 +35345,7 @@ function switchTopSection(section){
     results:[
       {label:'Dashboard',view:'dashboard'},
       {label:'Data Table',view:'datatable'},
+      ...WRP_TABS.map(([view,label])=>({label,view})),   // the Weekly report's pages
       {label:'📤 Push to BI',view:'pushbi'}
     ],
     configuration:[
@@ -35398,7 +35413,7 @@ function switchView(view){
   S.view=view;
   document.querySelectorAll('.view-panel').forEach(p=>p.classList.remove('active'));
   // maintenance is a schedules sub-tab; cfgpanel maps to cfgpanel-view
-  const panelView=view==='maintenance'?'schedules':view;
+  const panelView=view==='maintenance'?'schedules':_wrpOn(view)?'wrp':view;
   document.getElementById(`${panelView}-view`)?.classList.add('active');
   if(view==='maintenance') setSchedTab('maintenance');
   _syncSecTab(view);
@@ -35428,11 +35443,12 @@ function switchView(view){
   const vwViews=['dashboard','datatable','analysis'];
   const vwBar=document.getElementById('view-window-bar');
   const vwTok=document.getElementById('flt-res-toks');
-  const onResults=vwViews.includes(view);
+  const onResults=vwViews.includes(view)||_wrpOn(view);
   if(vwBar) vwBar.style.display=onResults?'flex':'none';
   if(vwTok) vwTok.style.display=onResults?'flex':'none';
   if(onResults) updateFacFilterBar();
   if(view==='dashboard') renderDashboard();
+  if(_wrpOn(view)) renderWrPage();
   if(view==='datatable'&&S.simResults){ renderDtree(S.simResults); renderDashCharts(S.simResults); renderResultsTable(); }
 
   if(view==='results'){
@@ -36109,7 +36125,7 @@ function _pnShip(k){
 const PN_FP=[['sub','Region','subIds'],['fac','Facility','facIds'],['fam','Family','fams'],['prd','Product','prodIds']];
 const PN_BUY={CEM:'Cement bought',SLG:'Slag bought',ASH:'Ash bought'};
 const _pnFacN=f=>{ const m=/^LOC\/(\w+)\/BUY$/i.exec(f?.name||''); return m&&PN_BUY[m[1].toUpperCase()]||_tdSite(f); };
-const _pnFltPg=()=>({supply:'sup',demand:'dem',schedules:'logi',dashboard:'res',datatable:'res',catalog:'cat',elements:'elem',maintenance:'maint',outage:'ot'}[S.view==='schedules'&&S.activeSchedTab==='maintenance'?'maintenance':S.view]);
+const _pnFltPg=()=>({supply:'sup',demand:'dem',schedules:'logi',dashboard:'res',datatable:'res',catalog:'cat',elements:'elem',maintenance:'maint',outage:'ot',...Object.fromEntries(WRP_TABS.map(t=>[t[0],'res']))}[S.view==='schedules'&&S.activeSchedTab==='maintenance'?'maintenance':S.view]);
 FLT_PAGES.cat={rerender:()=>renderCatalogView()}; FLT_PAGES.elem={rerender:()=>renderElementsTable()}; FLT_PAGES.maint={rerender:()=>renderMaintenanceCalendar()}; FLT_PAGES.ot={rerender:()=>renderOutageView()};
 // What the other Supply pages keep under the top filters. In Classic those pages have their own filters, so all passes.
 // Products: handled at the picked sites (Sutton lists the Brooksville cement it stores), not only made there.
@@ -43959,7 +43975,8 @@ function _geoAble(from,to){
     const m=prodsAt[s.abbr]=prodsAt[s.abbr]||{}; (m[fk]=m[fk]||new Set()).add(P); }));
   return {stocks,prodsAt};
 }
-function geoSourcingCheck(dateStr,overrides){
+// keep(origin, product) — optional: only the shipments it accepts are judged (the Results page under the shared filters)
+function geoSourcingCheck(dateStr,overrides,keep){
   geoEnsure();
   const st=geoSettings(), to=_addDays(dateStr,-1), from=_addDays(dateStr,-7), stockFrom=_addDays(from,-(st.lookback_days||28));
   const ix=geoCostIndex(), costMode=ix.hasCost, fm=geoFreightMeta();
@@ -43977,6 +43994,7 @@ function geoSourcingCheck(dateStr,overrides){
     const t=parseFloat(r.volume)||0; if(t<=0) return;
     const code=geoPlantCode(r), fk=geoFamKey(r.product);
     if(srcCodes.has(code)) return;                     // to another of our sources = a transfer, not a plant
+    if(keep&&!keep(geoOriginAbbr(r.origin),r.product)) return;
     intT+=t;
     if(!sites[code]){ const u=unlocated[code]=unlocated[code]||{code,name:geoPlantName(r),t:0}; u.t+=t; return; }
     if(!srcBy[geoOriginAbbr(r.origin)]){ unknownSrc[geoOriginAbbr(r.origin)]=(unknownSrc[geoOriginAbbr(r.origin)]||0)+t; return; }
@@ -44881,9 +44899,9 @@ function _wrSrcSet(from,key,val){
   const ov=_wrSrcOverrides(from); if(val) ov[key]=val; else delete ov[key];
   try{ localStorage.setItem(WR_SRC_KEY,JSON.stringify({from,ov})); }catch(e){}
 }
-function _wrSrcCheck(asof){
+function _wrSrcCheck(asof,keep){
   const from=_addDays(asof,-7), ov=_wrSrcOverrides(from);
-  return geoSourcingCheck(asof,Object.fromEntries(Object.entries(ov).map(([k,v])=>[k,{status:v}])));
+  return geoSourcingCheck(asof,Object.fromEntries(Object.entries(ov).map(([k,v])=>[k,{status:v}])),keep);
 }
 function _wrSrcModalHTML(asof){
   if(!(DB.real_shipments_daily||[]).length) return `<div style="font-size:10px;color:var(--text-dim)">No Real Sales imported — the sourcing page is left out.</div>`;
@@ -44930,10 +44948,10 @@ function _wrSrcByPlant(rows){
 }
 // The numbers and the map for the report page (drawn by srcPage in the wr-template).
 const WR_SRC_MAXROWS=12;
-function _wrSrcData(asof){
+function _wrSrcData(asof,keep,max){
   if(!(DB.real_shipments_daily||[]).length) return {missing:'No Real Sales imported in the Roll.'};
   if(!geoHasPlantData()) return {missing:geoPlantSlotStatus()+' Real Sales comes from the Summary file, which has no Sold-To, so no internal plant could be matched this week.'};
-  const c=_wrSrcCheck(asof), all=c.mode==='cost'?_wrSrcByPlant(c.rows):c.rows, rows=all.slice(0,WR_SRC_MAXROWS);
+  const c=_wrSrcCheck(asof,keep), all=c.mode==='cost'?_wrSrcByPlant(c.rows):c.rows, rows=all.slice(0,max||WR_SRC_MAXROWS);
   const map=geoMapSVG({sources:c.sources,sites:c.sites,flows:rows,highlight:new Set(rows.map(r=>String(r.code))),
     c:{sea:'var(--surf)',land:'var(--grid)',nb:'var(--surf)',coast:'var(--axis)',muted:'var(--ink2)',closest:'var(--ilx)',ink:'var(--ink)',surf:'var(--surf)',
        opp:'var(--warn)',con:'var(--ink2)',review:'var(--axis)',oppBadge:'var(--warn)',conBadge:'var(--ink2)',reviewBadge:'var(--axis)',badgeTx:'var(--surf)'}});
@@ -44957,7 +44975,10 @@ function _wrSrcData(asof){
 // ═══════════════════════════════════════════════════════════
 const WR_REGIONS_KEY='avila_wr_regions';
 
-function _wrBuild(asofStr, regions){
+// opt (Results pages only): {facs:Set|null, pids:Set|null, part:'sum'|'plant'|'term', cols:{region:[[pid,colour]]}} — the
+// shared filters, the page wanted and the colours of the unfiltered report, so a product keeps its colour when filtered.
+function _wrBuild(asofStr, regions, opt){
+  opt=opt||{}; const okF=id=>!opt.facs||opt.facs.has(id), okP=pid=>!opt.pids||opt.pids.has(_pidCanon(pid)), want=p=>!opt.part||opt.part===p;
   const SR=S.simResults;
   const p2=n=>String(n).padStart(2,'0');
   const utc=ds=>{ const a=String(ds).slice(0,10).split('-'); return Date.UTC(+a[0],+a[1]-1,+a[2]); };
@@ -44978,7 +44999,9 @@ function _wrBuild(asofStr, regions){
   const num=v=>(v==null||v==='')?0:(parseFloat(v)||0), sum=a=>a.reduce((s,v)=>s+v,0), R=Math.round, cmp=(a,b)=>a<b?-1:(a>b?1:0);
   const props=e=>e.props||{};
   const hist=(name,eid,i)=>{ const a=(SR[name]||{})[eid]; return a&&i>=0&&i<a.length?a[i]:null; };
-  const siloProducts=e=>{ const pr=props(e), ps=(pr.products&&pr.products.length)?pr.products:(pr.product_id?[pr.product_id]:[]); return ps.map(x=>String(x).split('=')[0]); };
+  const siloProducts=e=>{ const pr=props(e), ps=(pr.products&&pr.products.length)?pr.products:(pr.product_id?[pr.product_id]:[]); const L=ps.map(x=>String(x).split('=')[0]); return L.some(okP)?L:[]; };
+  // a kiln, mill or packer stays in a product filter when it can make a picked product
+  const unitOk=e=>!opt.pids||okP(props(e).output_product_id)||(DB.element_product_capacities||[]).some(c=>c.element_id===e.id&&okP(c.product_id));
   const siloCap=s=>num(props(s).max_capacity);
   const siloFloor=s=>s.type==='packed_silo'?num(props(s).min_level):num(props(s).critical_floor_pct)/100*siloCap(s);
   const REAL={};
@@ -44993,16 +45016,16 @@ function _wrBuild(asofStr, regions){
   const DPS=[], ALLDPS=[];   // ALLDPS keeps closed channels: the summary table still shows what they shipped
   Object.keys(SR.demandFill||{}).forEach(eid=>{ const d=SR.demandFill[eid], e=EL[eid]; if(!e) return;
     // the report shows two channels: Industry (/IND) counts as External, Lockhart (/LKHT) as Internal
-    const ch0=e.name.split('/').pop(), ch=ch0==='IND'?'EXT':(ch0==='LKHT'?'INT':ch0), pid=(d.products&&d.products[0])||null, req=d.reqDaily||[], srv=d.servDaily||[];
+    const ch0=e.name.split('/').pop(), ch=ch0==='IND'?'EXT':(ch0==='LKHT'?'INT':ch0), pid=(d.products&&d.products[0])||null, req=d.reqDaily||[], srv=d.servDaily||[]; if(!okP(pid)) return;
     ALLDPS.push({fac:facof(e),pid,ch,req,name:String(e.name||'').trim().toUpperCase()}); if(active(e)) DPS.push({fac:facof(e),pid,ch,req,srv}); });
   const g=(a,i)=>i>=0&&i<a.length?num(a[i]):0;
   const wkAvg=(rows,i0,i1)=>{ let n=0,t=0; for(let i=i0;i<=i1;i++) if(!offday(i)){ n++; rows.forEach(r=>t+=g(r.req,i)); } return t/Math.max(1,n); };
   const RAIL=[];
-  (DB.rail_movements||[]).forEach(m=>{ if(!m.departure_date||num(m.wagon_count)<=0) return; const dep=idx(m.departure_date);
+  (DB.rail_movements||[]).forEach(m=>{ if(!m.departure_date||num(m.wagon_count)<=0||!okP(m.product_id)) return; const dep=idx(m.departure_date);
     RAIL.push({from:m.from_facility_id,to:m.to_facility_id,pid:m.product_id,dep,arr:dep+Math.trunc(num(m.transit_days)),q:num(m.total_capacity_t)||num(m.wagon_count)*num(m.wagon_capacity_t),cars:Math.trunc(num(m.wagon_count))}); });
   const VES=[];
   (DB.vessel_calls||[]).forEach(v=>{ ((v.legs&&v.legs.length)?v.legs:[v]).forEach(leg=>{ const be=EL[leg.berth_element_id||v.berth_element_id];
-    if(!leg.arrival_date||num(leg.quantity_t)<=0) return;
+    if(!leg.arrival_date||num(leg.quantity_t)<=0||!okP(v.product_id)) return;
     VES.push({to:be?facof(be):v.facility_id,pid:v.product_id,arr:idx(leg.arrival_date),q:num(leg.quantity_t),name:v.name||'vessel',status:leg.status||v.status||''}); }); });
   const STOP=new Map(); (SR.stopEvents||[]).forEach(x=>STOP.set(x.element_id+'|'+(x.day-1),[x.element_id,x.day-1,x.type||'',x.cause||'']));
   // end-of-day stock per silo: a real reading for that day wins over the simulated value, as on the
@@ -45033,6 +45056,9 @@ function _wrBuild(asofStr, regions){
   const setCover=(gp,daily)=>{ gp.cover=daily>1?R(gp.now/daily*10)/10:null; };
   const nf=v=>R(v).toLocaleString('en-US');
 
+  // mill tonnes of the picked products: the simulation keeps one product per mill and day, so a real day with two is split as recorded
+  const MIX=new Map(); if(opt.pids) (DB.real_production_daily||[]).forEach(r=>{ const t=num(r.volume_t); if(t<=0) return; const k=r.element_id+'|'+String(r.date||'').slice(0,10), m=MIX.get(k)||[0,0]; m[1]+=t; if(okP(r.product_id)) m[0]+=t; MIX.set(k,m); });
+  const millT=(e,i)=>{ const o=num(hist('millOutputHistory',e.id,i)); if(!opt.pids) return o; const m=i<=NOW?MIX.get(e.id+'|'+iso(i)):null; return m?o*m[0]/m[1]:okP(hist('millProductHistory',e.id,i))?o:0; };
   function plant(f){
     const fid=f.id, els=DB.elements.filter(e=>facof(e)===fid&&active(e));
     const groups=new Map();
@@ -45040,7 +45066,7 @@ function _wrBuild(asofStr, regions){
     const cat=k=>PR[k]&&PR[k].category, rank=k=>cat(k)==='clinker'?0:(k==='__packed__'?2:1);
     const order=[...groups.keys()].sort((a,b)=>rank(a)-rank(b)||sum(groups.get(b).map(siloCap))-sum(groups.get(a).map(siloCap)));
     const TR={kiln:0,finish_mill:1,packing_plant:2};
-    const units=els.filter(e=>e.type in TR).sort((a,b)=>TR[a.type]-TR[b.type]||cmp(a.name,b.name));
+    const units=els.filter(e=>e.type in TR&&unitOk(e)).sort((a,b)=>TR[a.type]-TR[b.type]||cmp(a.name,b.name));
     const DOWN={__down_repair__:'repair',__down_pm__:'pm',__down_inv__:'inv'}, camp={};
     (DB.production_campaigns||[]).forEach(c=>(camp[c.element_id]=camp[c.element_id]||[]).push(c));
     const caps=e=>(DB.element_product_capacities||[]).filter(c=>c.element_id===e.id);
@@ -45052,19 +45078,20 @@ function _wrBuild(asofStr, regions){
       else { o=num(hist('packOutputHistory',e.id,i)); p=hist('packProductHistory',e.id,i); }
       if(o<=0) p=null;
       if(o<=0&&!down&&(STOP.get(e.id+'|'+i)||[])[2]==='starved') down='starved';
-      return {p,o:R(o),d:down}; };
+      const own=e.type==='finish_mill'&&opt.pids?R(millT(e,i)):p&&!okP(p)?0:R(o);   // tonnes of the picked products
+      return {p,o:R(o),d:down,own,x:!!p&&!okP(p)}; };   // x = a day of a product outside the filter: drawn faint
     // % of rated over the last n real days = tonnes made ÷ tonnes possible at rated capacity on every one of those days. Each
     // day is rated for the product the unit made that day (a mill grinds IL slower than I/II); a stopped or idle day for the
     // unit's most-made product in the window, so stops count against it.
     const perf=(e,n)=>{ const rm={}; caps(e).forEach(c=>{ rm[c.product_id]=Math.max(rm[c.product_id]||0,num(c.capacity_tpd)); });
       const top=Math.max(0,...Object.values(rm)), cs=[]; for(let i=NOW-n+1;i<=NOW;i++) if(i>=0) cs.push(cell(e,i));
       const cnt={}; cs.forEach(c=>{ if(c.p) cnt[c.p]=(cnt[c.p]||0)+1; }); const usual=Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a])[0];
-      let made=0, pot=0; cs.forEach(c=>{ made+=c.o; pot+=rm[c.p||usual]||top; });
-      return {tpd:cs.length?made/cs.length:null, pct:pot>0?made/pot:null, n:cs.length}; };
+      let made=0, mine=0, pot=0; cs.forEach(c=>{ made+=c.o; mine+=c.own; pot+=rm[c.p||usual]||top; });
+      return {tpd:cs.length?mine/cs.length:null, pct:pot>0?made/pot:null, n:cs.length}; };
     const U=units.map(e=>{ const cells=IDX.map(i=>cell(e,i)), cp=caps(e).map(c=>num(c.capacity_tpd)), rated=cp.length?Math.max(...cp):0;
-      const fc7=sum(cells.slice(NK+1,NK+8).map(c=>c.o)), p7=perf(e,7), p15=perf(e,15), p365=perf(e,365);
-      return {name:e.name,type:e.type,cells:cells.map(c=>({s:(c.d&&c.o<=0)?c.d:(c.p||'idle'),pm:(c.d&&c.o>0)?c.d:null,o:c.o,lab:c.p?plabel(c.p):null,col:c.p?col(c.p):null})),
-        real7:R(sum(cells.slice(0,NK+1).map(c=>c.o))),fc7:R(fc7),rated,
+      const own=c=>c.own, fc7=sum(cells.slice(NK+1,NK+8).map(own)), p7=perf(e,7), p15=perf(e,15), p365=perf(e,365);
+      return {name:e.name,type:e.type,cells:cells.map(c=>({s:(c.d&&c.o<=0)?c.d:(c.p||'idle'),pm:(c.d&&c.o>0)?c.d:null,o:c.o,lab:c.p?plabel(c.p):null,col:c.p?col(c.p):null,...(c.x?{x:1}:{})})),
+        real7:R(sum(cells.slice(0,NK+1).map(own))),fc7:R(fc7),rated,
         tpd7:p7.tpd==null?null:R(p7.tpd),pct7:p7.pct==null?null:Math.round(p7.pct*100),pct15:p15.pct==null?null:Math.round(p15.pct*100),pct365:p365.pct==null?null:Math.round(p365.pct*100),n365:p365.n,tpdN:R(fc7/7)}; });
     const mills=units.filter(e=>e.type==='finish_mill'), kilns=units.filter(e=>e.type==='kiln');
     const made=(pid,i)=>sum(mills.filter(e=>hist('millProductHistory',e.id,i)===pid).map(e=>num(hist('millOutputHistory',e.id,i))));
@@ -45096,7 +45123,7 @@ function _wrBuild(asofStr, regions){
     if(small.length>1){ const o={label:'Other ('+small.length+' products)',col:'var(--clk)'}; ['next','last','int','ext','oth','uns'].forEach(k=>o[k]=sum(small.map(b=>b[k]))); dem=dem.filter(b=>!small.includes(b)).concat([o]); }   // fold the tail so the page keeps room for the charts
     dem.forEach(b=>['next','last','int','ext','oth','uns'].forEach(k=>b[k]=R(b[k])));   // feeds the demand KPI only; the per-product view is the summary table
     const clk=G.filter(x=>x.col==='var(--clk)'), cem=G.filter(x=>x.col!=='var(--clk)'&&x.col!=='var(--opc)'), UM=U.filter(u=>u.type==='finish_mill');
-    let prodPrev=0; mills.forEach(e=>{ for(let i=W0-7;i<W0;i++) prodPrev+=num(hist('millOutputHistory',e.id,i)); });
+    let prodPrev=0; mills.forEach(e=>{ for(let i=W0-7;i<W0;i++) prodPrev+=millT(e,i); });
     const s=(a,k)=>sum(a.map(x=>x[k]));
     const k=[['Clinker stock',s(clk,'now'),'t',s(clk,'wk'),true,(clk.length&&clk[0].cover)?clk[0].cover+' days of mill feed':''],
       ['Bulk cement stock',s(cem,'now'),'t',s(cem,'wk'),true,cem.length+' products'],
@@ -45114,13 +45141,15 @@ function _wrBuild(asofStr, regions){
     let loading=null;
     if(disp.length){
       const realDays=new Set((DB.real_rail_daily||[]).filter(r=>r.type==='loading'&&r.facility_id===fid).map(r=>String(r.date).slice(0,10)));
-      const dayOf=i=>{ const by={}; disp.forEach(d=>{ const h=hist('railHistory',d.id,i)||{}; Object.keys(h.carsLoadedByProduct||{}).forEach(pid=>{ by[pid]=(by[pid]||0)+num(h.carsLoadedByProduct[pid]); }); });
+      const dayOf=i=>{ const by={}; disp.forEach(d=>{ const h=hist('railHistory',d.id,i)||{}; Object.keys(h.carsLoadedByProduct||{}).filter(okP).forEach(pid=>{ by[pid]=(by[pid]||0)+num(h.carsLoadedByProduct[pid]); }); });
         return {c:R(sum(Object.values(by))),by:Object.keys(by).filter(pid=>by[pid]>0).map(pid=>({lab:plabel(pid),col:col(pid),c:R(by[pid])})),real:realDays.has(iso(i))}; };
-      const yard=sum(disp.map(d=>sum(Object.values((hist('railHistory',d.id,NOW)||{}).carsInYardByProduct||{}).map(num))));
+      const yard=sum(disp.map(d=>sum(Object.entries((hist('railHistory',d.id,NOW)||{}).carsInYardByProduct||{}).filter(x=>okP(x[0])).map(x=>num(x[1])))));
       const dd=IDX.map(dayOf), carT=num(props(disp[0]).car_capacity_t);
       loading={days:dd,std:sum(disp.map(d=>num(props(d).std_loading_cars_day))),max:sum(disp.map(d=>num(props(d).max_loading_cars_day))),carT,yard:R(yard),
         last7:sum(dd.slice(0,NK+1).map(x=>x.c)),next7:sum(dd.slice(NK+1,NK+8).map(x=>x.c)),foll7:sum(dd.slice(NK+8,NK+15).map(x=>x.c))};
+      if(opt.pids&&!yard&&!dd.some(x=>x.c)) loading=null;
     }
+    if(opt.pids){ if(!UM.length) k.splice(2,1); if(!cem.length) k.splice(1,1); if(!clk.length) k.splice(0,1); }   // no tile for what the filter leaves out
     return {name:f.name,desc:f.notes||'',inv:G,units:U,rail:dests.map(d=>({...d,last:R(d.last),next:R(d.next),foll:R(d.foll)})),loading,kpis:k,stops};
   }
 
@@ -45144,7 +45173,7 @@ function _wrBuild(asofStr, regions){
     const ship=new Map(), prod=new Map(); let hasShip=false;
     (DB.real_shipments_daily||[]).forEach(r=>{ if(!String(r.date||'').startsWith(pre)) return; hasShip=true; const k=String(r.product||'').trim().toUpperCase(); ship.set(k,(ship.get(k)||0)+num(r.volume)); });
     (DB.real_production_daily||[]).forEach(r=>{ if(!String(r.date||'').startsWith(pre)) return; const e=EL[r.element_id]; if(!e) return;
-      const kind=e.type==='kiln'?'clk':(e.type==='finish_mill'?'cem':null); if(!kind) return; const k=facof(e)+'|'+kind; prod.set(k,(prod.get(k)||0)+num(r.volume_t)); });
+      const kind=e.type==='kiln'?'clk':(e.type==='finish_mill'?'cem':null); if(!kind||(kind==='cem'&&!okP(r.product_id))) return; const k=facof(e)+'|'+kind; prod.set(k,(prod.get(k)||0)+num(r.volume_t)); });
     return {ship, prod, hasShip, label:MON[A.getUTCMonth()]+' '+y}; })();
 
   // rows of the summary table for one facility: demand per product and channel, and the product's inventory.
@@ -45168,7 +45197,7 @@ function _wrBuild(asofStr, regions){
       r.inv=[inv(NOW-7),inv(NOW),inv(NOW+7),inv(NOW+15),hasHist(mend)?inv(mend):null]; r.spark=[]; for(let i=NOW-7;i<NOW+16;i++) r.spark.push(inv(i)); r.cap=R(sum(ss.map(siloCap))); r.floor=R(sum(ss.map(siloFloor))); };
     // channel sub-rows, EXT then INT (the report has already folded IND into EXT and LKHT into INT)
     const chOf=list=>{ const out=[]; [...new Set(list.map(d=>d.ch))].sort((a,b)=>(({EXT:0,INT:1,IND:2})[a]??3)-(({EXT:0,INT:1,IND:2})[b]??3)||cmp(a,b)).forEach(ch=>{ const m=met(list.filter(d=>d.ch===ch)); if(Object.values(m).some(v=>v)) out.push({name:ch,...m}); }); return out; };
-    const prodOf=(list,h,ly)=>metOf(i=>sum(list.map(e=>num(hist(h,e.id,i)))),ly);
+    const prodOf=(list,h,ly)=>metOf(i=>sum(list.map(e=>h==='millOutputHistory'?millT(e,i):num(hist(h,e.id,i)))),ly);
     return {metOf,met,invRow,chOf,prodOf};
   }
   const isCemP=pid=>/^cement_/.test((PR[pid]||{}).category||'');
@@ -45186,7 +45215,7 @@ function _wrBuild(asofStr, regions){
     rows.sort((a,b)=>o(a)-o(b)||b.r30-a.r30||(b.cap||0)-(a.cap||0));
     rows.forEach(r=>r.grp=(PR[r.pid]||{}).category==='clinker'?'supply':'demand');
     if(FAC[fid]&&FAC[fid].type==='plant'){
-      const units=DB.elements.filter(e=>facof(e)===fid), kilns=units.filter(e=>e.type==='kiln'), mills=units.filter(e=>e.type==='finish_mill');
+      const units=DB.elements.filter(e=>facof(e)===fid&&unitOk(e)), kilns=units.filter(e=>e.type==='kiln'), mills=units.filter(e=>e.type==='finish_mill');
       const lyP=k=>LYM.prod.has(fid+'|'+k)?LYM.prod.get(fid+'|'+k):null;
       const clk=rows.find(r=>(PR[r.pid]||{}).category==='clinker');
       if(kilns.length&&clk){ clk.prod=prodOf(kilns,'kilnProdHistory',lyP('clk')); if(!clk.ch.length) clk.label='CLK prod.'; }
@@ -45206,7 +45235,7 @@ function _wrBuild(asofStr, regions){
   // from the region's plants and terminals), which shares the cement stock cell.
   function regionSummary(list){
     const K=sumKit(), ids=new Set(list.map(f=>f.id)), plants=list.filter(f=>f.type==='plant'), rows=[];
-    const units=DB.elements.filter(e=>ids.has(facof(e))&&FAC[facof(e)]&&FAC[facof(e)].type==='plant');
+    const units=DB.elements.filter(e=>ids.has(facof(e))&&unitOk(e)&&FAC[facof(e)]&&FAC[facof(e)].type==='plant');
     const kilns=units.filter(e=>e.type==='kiln'), mills=units.filter(e=>e.type==='finish_mill');
     const lyR=k=>{ const v=plants.map(f=>LYM.prod.get(f.id+'|'+k)).filter(v=>v!=null); return v.length?sum(v):null; };
     const siloCat=c=>DB.elements.filter(e=>ids.has(facof(e))&&active(e)&&(e.type==='bulk_silo'||e.type==='packed_silo')&&siloProducts(e).length&&(PR[siloProducts(e)[0]]||{}).category===c);
@@ -45221,12 +45250,15 @@ function _wrBuild(asofStr, regions){
   }
 
   const OUT=[];
-  regions.forEach(region=>{ COLMAP=new Map();
-    const facs=DB.facilities.filter(f=>SUB[f.sub_region_id]===region&&(f.status||'active')==='active'); if(!facs.length) return;
-    const reg={region,plants:facs.filter(f=>f.type==='plant').map(plant),terms:facs.filter(f=>f.type==='terminal').map(terminal)};
+  regions.forEach(region=>{ COLMAP=new Map((opt.cols||{})[region]||[]);
+    const all=DB.facilities.filter(f=>SUB[f.sub_region_id]===region&&(f.status||'active')==='active'), facs=all.filter(f=>okF(f.id)); if(!facs.length) return;
+    const reg={region,plants:want('plant')?facs.filter(f=>f.type==='plant').map(plant):[],terms:want('term')?facs.filter(f=>f.type==='terminal').map(terminal):[]};
+    if(!want('sum')){ OUT.push(reg); return; }
     const order=facs.filter(f=>f.type==='plant').concat(facs.filter(f=>f.type==='terminal'));
-    const rr=regionSummary(order);
-    reg.summary=(rr.length?[{name:region,type:'region',rows:rr}]:[]).concat(order.map(f=>({name:f.name,type:f.type,rows:summary(f.id)})));
+    // with a site filter the region block adds up the picked sites only, and says so; one site alone needs no block above it
+    const part=opt.facs&&order.length<all.filter(f=>f.type==='plant'||f.type==='terminal').length, rr=part&&order.length<2?[]:regionSummary(order);
+    if(opt.want) reg.cols=[...COLMAP];
+    reg.summary=(rr.length?[{name:region,type:part?order.length+' sites picked':'region',rows:rr}]:[]).concat(order.map(f=>({name:f.name,type:f.type,rows:summary(f.id)})));
     OUT.push(reg); });
   const A=new Date(utc(asofStr)), maxDate=(rows,ok)=>(rows||[]).reduce((m,r)=>{ const d=String(r.date||'').slice(0,10); return (!ok||ok(r))&&d>m?d:m; },'');
   const runs=DB.simulation_runs||[];
@@ -45246,7 +45278,9 @@ function _wrBuild(asofStr, regions){
 //   mon = the month to yesterday + the simulation's demand to the month end (LY = the whole month a year earlier)
 // Clinker shipments are left out. Made at: slag and ash (SCM products) are purchased; a cement named after a plant
 // (BRS_IL(12) → BRS) was made there; any other cement is imported. Returns null when there are no shipments for the page.
-function _wrFlorida(asofStr, regions){
+// opt (Results pages only): {facs, pids: the shared filters, frame:{from,to}: the Time frame, shown as a fifth frame}
+function _wrFlorida(asofStr, regions, opt){
+  opt=opt||{};
   const p2=n=>String(n).padStart(2,'0'), num=v=>(v==null||v==='')?0:(parseFloat(v)||0), R=Math.round;
   const utc=ds=>{ const a=String(ds).slice(0,10).split('-'); return Date.UTC(+a[0],+a[1]-1,+a[2]); };
   const ymd=t=>{ const d=new Date(t); return d.getUTCFullYear()+'-'+p2(d.getUTCMonth()+1)+'-'+p2(d.getUTCDate()); };
@@ -45255,13 +45289,14 @@ function _wrFlorida(asofStr, regions){
   const MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
   const dl=ds=>+ds.slice(8)+' '+MON[+ds.slice(5,7)-1]+' '+ds.slice(0,4);
   const SUB={}, FAC={}, PR={}; (DB.sub_regions||[]).forEach(s=>SUB[s.id]=s); DB.facilities.forEach(f=>FAC[f.name]=f); DB.products.forEach(p=>PR[p.id]=p);
-  const areaOfFac=f=>f&&SUB[f.sub_region_id]&&regions.includes(SUB[f.sub_region_id].name)?SUB[f.sub_region_id].name:null;
+  const areaOfFac=f=>f&&(!opt.facs||opt.facs.has(f.id))&&SUB[f.sub_region_id]&&regions.includes(SUB[f.sub_region_id].name)?SUB[f.sub_region_id].name:null;
   const parent=[...new Set(regions.map(n=>{ const s=(DB.sub_regions||[]).find(x=>x.name===n); const r=s&&(DB.regions||[]).find(x=>x.id===s.region_id); return r?r.name:''; }))];
   const title=parent.length===1&&parent[0]?parent[0]:'Network';
   const PLANTS=new Set(DB.facilities.filter(f=>f.type==='plant').map(f=>f.name));
   // demand point name → product (the names are the INV_ROLL_NAME strings of the sales files)
   const segPid=new Map(); (DB.elements||[]).filter(e=>e.type==='demand_point').forEach(e=>{ const n=String(e.name||'').trim().toUpperCase().split('/'), pid=(e.props&&e.props.products&&e.props.products[0])||null;
     if(n.length>=4&&pid&&!segPid.has(n[2]+'/'+n[3])) segPid.set(n[2]+'/'+n[3],String(pid).split('=')[0]); });
+  const okSeg=seg=>!opt.pids||opt.pids.has(dmProductByName(seg)?.id), okPid=pid=>!opt.pids||opt.pids.has(_pidCanon(pid));
   const catOf=seg=>{ const pid=segPid.get(seg); return pid&&PR[pid]?PR[pid].category||'':''; };
   const isClk=seg=>catOf(seg)==='clinker'||/(^|_)CLK\b/.test(seg);
   const packed=seg=>catOf(seg)==='cement_packed'||(seg.split('/')[1]||'BLK')!=='BLK';
@@ -45280,27 +45315,29 @@ function _wrFlorida(asofStr, regions){
     {k:'r12',lab:'Roll 12',a:add(Y,-364),b:Y},
     {k:'ytd',lab:'YTD',a:Y.slice(0,4)+'-01-01',b:Y},
     {k:'mtd',lab:'MTD',a:m1,b:Y},
-    {k:'mon',lab:'Month',a:m1,b:Y,fc:true}];
-  FR.forEach(f=>{ f.la=f.k==='r12'?add(f.a,-365):ly(f.a); f.lb=f.k==='r12'?add(f.b,-365):f.fc?ly(mEnd):ly(f.b);
+    {k:'mon',lab:'Month',a:m1,b:Y,fc:true,fb:mEnd}];
+  if(opt.frame) FR.push({k:'sel',lab:'Time frame',a:opt.frame.from,b:opt.frame.to<Y?opt.frame.to:Y,fc:opt.frame.to>Y,fb:opt.frame.to});   // fb = last forecast day
+  const fEnd=FR.reduce((m,f)=>f.fc&&f.fb>m?f.fb:m,mEnd);
+  FR.forEach(f=>{ f.la=f.k==='r12'?add(f.a,-365):ly(f.a); f.lb=f.k==='r12'?add(f.b,-365):f.fc?ly(f.fb):ly(f.b);
     f.long=f.k==='mon'?MON[+Y.slice(5,7)-1]+' '+Y.slice(0,4)+': 1–'+(+Y.slice(8))+' real + forecast to '+(+mEnd.slice(8))+' '+MON[+mEnd.slice(5,7)-1]
-      :dl(f.a)+' – '+dl(f.b); });
+      :f.k==='sel'&&f.fc?dl(f.a)+' – '+dl(f.fb)+(f.a<=Y?': real to '+dl(Y)+', then forecast':': forecast'):dl(f.a)+' – '+dl(f.b); });
 
-  // rows: {d (date, or 'F' for the forecast), area, o (facility that shipped), seg (product), ch, t}
-  const rows=[];
-  (DB.real_shipments_daily||[]).forEach(r=>{ const d=String(r.date||'').slice(0,10); if(d<FR[0].la||d>Y) return;
-    const area=areaOfFac(FAC[r.origin]); if(!area) return; const seg=segOf(r.product); if(!seg||isClk(seg)) return;
+  // rows: {d (date), f (1 = forecast), area, o (facility that shipped), seg (product), ch, t}
+  const rows=[], D_MIN=FR.reduce((m,f)=>f.la<m?f.la:m,FR[0].la);
+  (DB.real_shipments_daily||[]).forEach(r=>{ const d=String(r.date||'').slice(0,10); if(d<D_MIN||d>Y) return;
+    const area=areaOfFac(FAC[r.origin]); if(!area) return; const seg=segOf(r.product); if(!seg||isClk(seg)||!okSeg(seg)) return;
     const t=num(r.volume); if(t) rows.push({d,area,o:r.origin,seg,ch:chOf(r.product),t}); });
   if(!rows.length) return null;
   // the simulation's demand from today to the month end (the Month frame)
   const SR=S.simResults||{}, D0=utc(S.simCfg.start_date), iOf=ds=>Math.round((utc(ds)-D0)/864e5), EL={}; (DB.elements||[]).forEach(e=>EL[e.id]=e);
   Object.keys(SR.demandFill||{}).forEach(eid=>{ const e=EL[eid], req=(SR.demandFill[eid]||{}).reqDaily||[]; if(!e) return;
     const f=DB.facilities.find(x=>x.id===(e.assigned_facility_id||e.facility_id)), area=areaOfFac(f); if(!area) return;
-    const seg=segOf(e.name); if(!seg||isClk(seg)) return;
-    for(let i=iOf(asofStr);i<=iOf(mEnd);i++){ const t=num(req[i]); if(t>0){ rows.push({d:'F',area,o:f.name,seg,ch:chOf(e.name),t}); } } });
-  const inF=(f,d)=>d==='F'?!!f.fc:(d>=f.a&&d<=f.b), inL=(f,d)=>d!=='F'&&d>=f.la&&d<=f.lb;
+    const seg=segOf(e.name); if(!seg||isClk(seg)||!okSeg(seg)) return;
+    for(let i=iOf(asofStr);i<=iOf(fEnd);i++){ const t=num(req[i]); if(t>0){ rows.push({d:ymd(D0+i*864e5),f:1,area,o:f.name,seg,ch:chOf(e.name),t}); } } });
+  const inF=(f,r)=>r.f?!!f.fc&&r.d>=f.a&&r.d<=f.fb:(r.d>=f.a&&r.d<=f.b), inL=(f,r)=>!r.f&&r.d>=f.la&&r.d<=f.lb;
 
   // product groups: the biggest bulk cements of the Roll 12, then slag, then packed / masonry; colours by the plant that made them
-  const segT=new Map(); rows.forEach(r=>{ if(inF(FR[0],r.d)&&!packed(r.seg)&&!scm(r.seg)) segT.set(r.seg,(segT.get(r.seg)||0)+r.t); });
+  const segT=new Map(); rows.forEach(r=>{ if(packed(r.seg)||scm(r.seg)) return; if(inF(FR[0],r)) segT.set(r.seg,(segT.get(r.seg)||0)+r.t); else if(opt.frame&&!segT.has(r.seg)&&inF(FR[4],r)) segT.set(r.seg,0); });
   const hasPk=rows.some(r=>packed(r.seg)), hasSc=rows.some(r=>scm(r.seg)&&!packed(r.seg)), bulk=[...segT].sort((a,b)=>b[1]-a[1]).map(x=>x[0]);
   let slots=6-(hasPk?1:0)-(hasSc?1:0); const keep=bulk.length>slots?bulk.slice(0,slots-1):bulk; const other=bulk.length>keep.length;
   const makerT=new Map(); bulk.forEach(s=>{ const m=madeAt(s); if(PLANTS.has(m)) makerT.set(m,(makerT.get(m)||0)+segT.get(s)); });
@@ -45324,10 +45361,10 @@ function _wrFlorida(asofStr, regions){
     const lo=s>a?s:a, hi=e<z?e:z; return ((utc(hi)-utc(lo))/864e5+1)/((utc(e)-utc(s))/864e5+1); };
   const AREA={}; Object.keys(FL_GEO.c).forEach(k=>AREA[k]=geoCountyArea('12'+k));
   const frames=FR.map(f=>{
-    const ty=rows.filter(r=>inF(f,r.d)), lyR=rows.filter(r=>inL(f,r.d)), S_=(a,fn)=>a.reduce((s,r)=>s+(fn?(fn(r)?r.t:0):r.t),0);
+    const ty=rows.filter(r=>inF(f,r)), lyR=rows.filter(r=>inL(f,r)), S_=(a,fn)=>a.reduce((s,r)=>s+(fn?(fn(r)?r.t:0):r.t),0);
     const tot=S_(ty), totLY=S_(lyR);
     const byArea={}; regions.forEach(a=>byArea[a]=S_(ty,r=>r.area===a));
-    const intl=S_(ty,r=>r.ch==='INT'), pur=S_(ty,r=>purchased(r.seg)), imp=S_(ty,r=>madeAt(r.seg)==='IMP')-pur, slg=S_(ty,r=>['SLG','ASH'].includes(madeAt(r.seg))), fct=S_(ty,r=>r.d==='F');
+    const intl=S_(ty,r=>r.ch==='INT'), pur=S_(ty,r=>purchased(r.seg)), imp=S_(ty,r=>madeAt(r.seg)==='IMP')-pur, slg=S_(ty,r=>['SLG','ASH'].includes(madeAt(r.seg))), fct=S_(ty,r=>!!r.f);
     // Sankey: total → origin area → where it was made → facility that shipped → product → customer type
     const L=new Map(), addL=(a,b,v)=>L.set(a+'>'+b,(L.get(a+'>'+b)||0)+v);
     ty.forEach(r=>{ const ar='A:'+r.area, m='M:'+madeAt(r.seg), ch='C:'+r.ch, g='G:'+grp(r.seg); const o='O:'+r.o; addL('T',ar,r.t); addL(ar,m,r.t); addL(m,o,r.t); addL(o,g,r.t); addL(g,ch,r.t); });
@@ -45336,11 +45373,11 @@ function _wrFlorida(asofStr, regions){
     const paths=[...PM].map(([k,v])=>[...k.split('\u001f'),R(v)]).filter(p=>p[5]>0);
     // cement made in the frame (finish mills of the selected sub-regions), and last year
     const mil=new Set((DB.elements||[]).filter(e=>e.type==='finish_mill'&&areaOfFac(DB.facilities.find(x=>x.id===(e.assigned_facility_id||e.facility_id)))).map(e=>e.id));
-    let cem=0, cemLY=0; (DB.real_production_daily||[]).forEach(r=>{ if(!mil.has(r.element_id)) return; const d=String(r.date||'').slice(0,10), v=num(r.volume_t); if(d>=f.a&&d<=f.b) cem+=v; if(d>=f.la&&d<=f.lb) cemLY+=v; });
-    if(f.fc) mil.forEach(id=>{ const a=(SR.millOutputHistory||{})[id]||[]; for(let i=iOf(asofStr);i<=iOf(mEnd);i++) cem+=num(a[i]); });
+    let cem=0, cemLY=0; (DB.real_production_daily||[]).forEach(r=>{ if(!mil.has(r.element_id)||!okPid(r.product_id)) return; const d=String(r.date||'').slice(0,10), v=num(r.volume_t); if(d>=f.a&&d<=f.b) cem+=v; if(d>=f.la&&d<=f.lb) cemLY+=v; });
+    if(f.fc) mil.forEach(id=>{ const a=(SR.millOutputHistory||{})[id]||[]; const mp=(SR.millProductHistory||{})[id]||[]; for(let i=Math.max(iOf(asofStr),iOf(f.a));i<=iOf(f.fb);i++) if(okPid(mp[i])) cem+=num(a[i]); });
     // counties (the Month frame maps the month to date)
     const cty={}, out={}, nsG={}; let ctT=0, unk=0;
-    C.forEach(r=>{ if(isClk(r.p)) return; const w=share(r.b,f.a,f.b); if(!w) return; const t=r.t*w, g=grp(r.p); ctT+=t;
+    C.forEach(r=>{ if(isClk(r.p)||!okSeg(r.p)) return; const w=share(r.b,f.a,f.b); if(!w) return; const t=r.t*w, g=grp(r.p); ctT+=t;
       if(r.f==='?'){ unk+=t; return; } if(r.f.startsWith('ST:')){ out[r.f.slice(3)]=(out[r.f.slice(3)]||0)+t; return; }
       const k=r.f.slice(2), c=cty[k]||(cty[k]={t:0,g:{}}); c.t+=t; c.g[g]=(c.g[g]||0)+t;
       const ns=nsG[g]||(nsG[g]={}); ns[AREA[k]||'?']=(ns[AREA[k]||'?']||0)+t; });
@@ -45355,7 +45392,7 @@ function _wrFlorida(asofStr, regions){
   const src=(DB.geo_sources||[]).filter(s=>s.active&&_geoHasXY(s)&&FAC[s.abbr]&&areaOfFac(FAC[s.abbr])).map(s=>{ const [x,y]=_geoXY(+s.lat,+s.lon); return [s.abbr,R(x*10)/10,R(y*10)/10,FAC[s.abbr].type==='plant'?1:0]; });
   return {title,areas:regions.slice(),G,MK,O,frames,plants:makers,
     geo:{view:FL_GEO.view,c:Object.fromEntries(Object.entries(FL_GEO.c).map(([k,c])=>[k,[c[0],c[1],AREA[k]||'']])),ns:nsLine,coast:FL_GEO.coast,src},
-    county:{file:cm.file||'',from:cm.date_min||'',to:cm.date_max||''}};
+    ...(opt.facs?{noCounty:1}:{}),county:{file:cm.file||'',from:cm.date_min||'',to:cm.date_max||''}};
 }
 // sub-regions that have at least one active plant or terminal, in the order of the org tree
 function _wrRegions(){
@@ -45431,6 +45468,68 @@ function _wrLitePage(DATA, tpl){
       ${facsOf(r).map(facCard).join('')}</section>`; }).join('')
     +`<p class="foot">Tap a product for its chart. This is the lite view: the full report with the summary table, production and rail pages is the Letter file. Scenario “${esc(DATA.scenario)}”, simulation run ${esc(DATA.simRun)} UTC.</p>`;
   return tpl.replace('/*EYEBROW*/',()=>'Week '+DATA.week+' · as of '+esc(DATA.asofLabel)+' · lite view').replace('/*NAV*/',()=>nav).replace('/*MAIN*/',()=>main);
+}
+// ── Results › Network overview · Summary · Plants · Terminals · Sourcing check ──
+// The Weekly report's own pages inside the Roll: same builder (_wrBuild, _wrFlorida, _wrSrcData) and same drawing (wr-template),
+// as of today, under the shared filters. Each is drawn in a frame of its own, so the report's styles stay out of the app.
+// The overview also follows the Time frame; the other pages keep the report's fixed windows (last 7 days, next 7 / 14, month).
+const WRP_TABS=[['wr-over','Network overview'],['wr-sum','Summary'],['wr-plant','Plants'],['wr-term','Terminals'],['wr-src','Sourcing check']];
+const WRP={flf:'sel',tf:'',src:null,cols:null};
+const _wrpOn=v=>/^wr-/.test(v||S.view);
+function _wrpFlf(k){ WRP.flf=k; }
+function _wrpCss(){
+  const c=n=>_tc(`var(--${n})`), f=_isPano()?"'Archivo','Segoe UI',system-ui,sans-serif":'', m=/^#([0-9a-f]{6})/i.exec(c('surface'))||[0,'ffffff'], lum=[0,2,4].reduce((a,i)=>a+parseInt(m[1].substr(i,2),16),0)/765;
+  return {theme:lum>.5?'light':'dark',css:`:root:root{--page:${c('bg')};--surf:${c('surface')};--ink:${c('text-bright')};--ink2:${c('text-dim')};--grid:${c('surface2')};--axis:${c('border2')};--line:${c('border')};${f?`--sans:${f};--mono:${f}`:''}}
+    body{padding:4px 16px 24px}.outer{max-width:816px;gap:0}.bar,.after,.tools,.foot,.lead{display:none!important}.scroll{overflow:visible}
+    .sheet{height:auto;overflow:visible;box-shadow:none;border:1px solid var(--line);border-radius:${f?10:2}px;padding:20px 24px;margin-bottom:14px}
+    .head{border-bottom:1px solid var(--axis)}.head h1{margin:0;font-size:19px}.fl .head h1,.fl .head .eyebrow{display:none}.tf{margin:0}
+    ${f?'*{text-transform:none!important;letter-spacing:0!important}.sh h3{font-size:13px}.eyebrow,.sum .fh th,.sum tr.gr td,.sum .fh1 span,.sum th.fn small{font-size:11px;font-weight:600}':''}
+    ::-webkit-scrollbar{width:14px;height:14px}::-webkit-scrollbar-thumb{background:var(--axis);border-radius:7px;border:2px solid var(--page)}`};
+}
+function _wrpData(kind){
+  const asof=new Date()._ymd(), facs=fltFacIdSet(), ps=fltAllowedProdIds(), pids=ps&&new Set([...ps].map(_pidCanon)), sub=Object.fromEntries((DB.sub_regions||[]).map(s=>[s.id,s.name]));
+  const regions=_wrRegions().filter(n=>!facs||DB.facilities.some(f=>facs.has(f.id)&&sub[f.sub_region_id]===n&&(f.type==='plant'||f.type==='terminal')));
+  if(!regions.length) return {msg:'No plant or terminal in this filter.'};
+  const i=dateToDayOffset(asof,S.simCfg.start_date), len=(Object.values(S.simResults.inventoryHistory||{})[0]||[]).length;
+  if(kind!=='src'&&(i<1||i>=len)) return {msg:'The simulation of this scenario does not include today, so there is nothing to compare with real days.'};
+  if(WRP.src!==S.simResults){ WRP.src=S.simResults; WRP.cols=Object.fromEntries(_wrBuild(asof,_wrRegions(),{want:1}).regions.map(r=>[r.region,r.cols])); }
+  const part={sum:'sum',plant:'plant',term:'term'}[kind]||'none', d=_wrBuild(asof,regions,{facs,pids,part,cols:WRP.cols});
+  if(kind==='over'){
+    const r=fltGetDateRange('res'), key=r.from+r.to; if(WRP.tf&&WRP.tf!==key) WRP.flf='sel'; WRP.tf=key;   // a new Time frame is shown at once
+    d.fl=_wrFlorida(asof,regions,{facs,pids,frame:r.from&&r.from<=r.to?{from:r.from,to:r.to}:null}); if(!d.fl) return {msg:'No cement or slag shipped in this filter.'};
+    d.fl.title=facs?'Picked sites':'Network';
+  }
+  if(kind==='src'){
+    if(!geoHasPlantData()) return {msg:geoPlantSlotStatus(),read:!!(DS.handles&&DS.handles.realDetail)};
+    const on=facs&&new Set(DB.facilities.filter(f=>facs.has(f.id)).map(f=>geoOriginAbbr(f.name)));
+    d.sourcing=_wrSrcData(asof,facs||pids?(o,p)=>{ if(on&&!on.has(o)) return false; if(!pids) return true; const x=geoProdParts(p); return pids.has(dmProductByName(x.product+(x.pres?'/'+x.pres:''))?.id); }:null,60);
+    if(!d.sourcing.missing&&!d.sourcing.evalT&&!d.sourcing.unloc.n) return {msg:'No internal plant was served in the last 7 days in this filter.'};
+  }
+  d.regions=d.regions.filter(r=>part==='sum'?r.summary?.some(b=>b.rows.length):part==='plant'?r.plants.length:part==='term'?(r.terms=r.terms.filter(t=>t.inv.length||t.arr.length)).length:false);
+  d.regions.forEach(r=>{ if(r.summary) r.summary=r.summary.filter(b=>b.rows.length); });
+  if(part==='plant') d.regions.forEach(r=>r.plants=r.plants.filter(p=>p.inv.length||p.units.length));
+  if(part!=='none'&&!d.regions.some(r=>part==='sum'||r.plants.length||r.terms.length)) return {msg:part==='plant'?'No plant in this filter.':part==='term'?'No terminal in this filter.':'Nothing to show in this filter.'};
+  // the names people read, as on the other Panorama pages
+  if(_isPano()){ const nm=n=>TD_SITES[n]||PN_REG[n]||n;
+    d.regions.forEach(r=>{ r.region=nm(r.region); r.plants.forEach(p=>{ p.name=nm(p.name); p.rail.forEach(x=>x.to=nm(x.to)); }); r.terms.forEach(t=>{ t.name=nm(t.name); t.arr.forEach(a=>a.what=a.what.replace(/from ([A-Z]{3})$/,(m,c)=>'from '+nm(c))); }); (r.summary||[]).forEach(b=>b.name=nm(b.name)); });
+    if(d.fl){ d.fl.areas=d.fl.areas.map(nm); d.fl.O.forEach(o=>{ o.name=o.name.replace(/^[A-Z]{3}/,nm); o.area=nm(o.area); });
+      d.fl.frames.forEach(F=>{ F.byArea=Object.fromEntries(Object.entries(F.byArea).map(([a,v])=>[nm(a),v])); const k=x=>x.startsWith('A:')?'A:'+nm(x.slice(2)):x; F.links=F.links.map(([a,b,v])=>[k(a),k(b),v]); F.paths.forEach(p=>p[0]=nm(p[0])); }); } }
+  d.app={kind,flf:d.fl&&d.fl.frames.some(f=>f.k===WRP.flf)?WRP.flf:'r12'};
+  return {d};
+}
+function renderWrPage(){
+  const box=document.getElementById('wrp-box'); if(!box||!_wrpOn()) return; const kind=S.view.slice(3); let r;
+  if(!S.simResults) r={msg:'Run the simulation to see this page.'};
+  else try{ r=_wrpData(kind); }catch(e){ console.error('results page '+kind,e); r={msg:'This page could not be drawn. The browser console has the detail.'}; }
+  if(r.msg){ box.innerHTML=`<div class="wrp-msg">${esc(r.msg)}${r.read?`<br><button class="tb-btn sec" style="margin-top:10px" onclick="this.disabled=true;this.textContent='Reading…';_wrSrcEnsurePlants().then(renderWrPage)">Read the Shipments Detail file</button>`:''}</div>`; return; }
+  const look=_wrpCss(), tpl=document.getElementById('wr-template').textContent.replace(/<(\/?)wr-script>/g,'<$1script>'), json=JSON.stringify(r.d).replace(/<\//g,'<\\/');
+  const f=document.createElement('iframe'), old=[...box.children], was=old[old.length-1], y=was?.dataset?.kind===kind?was.contentWindow?.scrollY||0:0;
+  f.dataset.kind=kind; f.title=WRP_TABS.find(t=>t[0]===S.view)?.[1]||''; f.style.visibility='hidden';
+  // the page before stays on screen until the new one is drawn, so a filter click does not flash
+  f.onload=()=>{ if(f.nextElementSibling){ f.remove(); return; } f.contentWindow.scrollTo(0,y); f.style.visibility=''; while(box.firstElementChild!==f) box.firstElementChild.remove(); };
+  f.srcdoc='<!doctype html><html lang="en" data-theme="'+look.theme+'"><head><meta charset="utf-8"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..110,400..750&display=swap" media="print" onload="this.media=\'all\'"><style>body{margin:0}[hidden]{display:none!important}</style></head><body>'
+    +tpl.replace('</style>',()=>look.css+'</style>').replace('/*DATA*/',()=>json)+'</body></html>';
+  box.append(f);
 }
 // The report as an HTML string — kept apart from the download so it can be checked on its own.
 // lite = the phone version: same numbers, one line per product.
@@ -45649,6 +45748,7 @@ svg text{font-family:var(--sans)}
 <wr-script>
 (function(){
 const DATA=/*DATA*/;
+const APP=DATA.app||null;   // set when a page is shown inside the Roll (Results): no report heads, no Letter size
 const days=DATA.days, K=days.length, NK=DATA.nk;
 const fmt=n=>n==null?'—':Math.round(n).toLocaleString('en-US');
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -45658,7 +45758,7 @@ const RANK={crit:0,warn:1,good:2};
 const worst=a=>a.reduce((s,x)=>RANK[x]<RANK[s]?x:s,'good');
 const dfull=k=>days[k].w+' '+days[k].lab;
 const delta=(d,goodUp,unit)=>{ if(!d) return '<span class="dn">◆ no change</span> vs 7 d ago'; const up=d>0,c=goodUp==null?'dn':(up===goodUp?'dg':'db'); return `<span class="${c}">${up?'▲ +':'▼ −'}${fmt(Math.abs(d))}</span> vs 7 d ago`; };
-const head=(eyebrow,title,page)=>`<div class="head"><div><div class="eyebrow">${eyebrow}</div><h1>${title}<small>Week ${DATA.week} · as of ${DATA.asofLabel}</small></h1></div><div class="r">AVILA Network weekly report<br>${page}</div></div>`;
+const head=(eyebrow,title,page)=>APP?(APP.kind==='plant'||(APP.kind==='term'&&DATA.regions.length>1)?`<div class="head"><h1>${APP.kind==='term'?esc(RG):title}</h1></div>`:''):`<div class="head"><div><div class="eyebrow">${eyebrow}</div><h1>${title}<small>Week ${DATA.week} · as of ${DATA.asofLabel}</small></h1></div><div class="r">AVILA Network weekly report<br>${page}</div></div>`;
 const foot=()=>`<div class="foot"><span>Generated from AVILA Roll scenario “${esc(DATA.scenario)}” · simulation run ${esc(DATA.simRun)} UTC · actuals through: production ${DATA.fresh.production}, shipments ${DATA.fresh.shipments}, inventory readings ${DATA.fresh.inventory}</span><span>Internal</span></div>`;
 const charts=[]; let RG='', SZ={H:150,RH:26}, uid=0;
 
@@ -45688,13 +45788,13 @@ function invChart(el,g0,H){
   const lab=(k,txt)=>{const cx=x(k),cy=y(g.series[k]),a=cx>W-50?'end':'middle',up=cy-8>m.t+6; return `<circle cx="${cx}" cy="${cy}" r="3.5" fill="${g.col}" stroke="var(--surf)" stroke-width="2"/><text x="${cx}" y="${up?cy-7:cy+14}" text-anchor="${a}" font-size="10" font-weight="600" fill="var(--ink)">${txt}</text>`;};
   if(g.series[g.lowK]<g.series[NK]) s+=lab(g.lowK,fmt(g.low)); else s+=lab(K-1,fmt(g.series[K-1]));
   // x axis: −7 d, the report date (where real ends and the forecast starts), then +7, +15 and end of month as faint dotted guides (merged when two fall within 2 days)
-  const tk=[[NK+7,'+7'],[NK+15,'+15']], ek=ext?DATA.eomK:null; if(ek!=null&&ek>NK&&ek<K){ const near=tk.find(t=>Math.abs(t[0]-ek)<=2); if(near){ near[1]+=' · EOM'; } else tk.push([ek,'EOM']); }
+  const tk=[[NK+7,'+7'],[NK+15,'+15']], ek=ext?DATA.eomK:null; if(ek!=null&&ek>NK&&ek<K){ const near=tk.find(t=>Math.abs(t[0]-ek)<=2); if(near){ near[1]+=' · EOM'; } else tk.push([ek,ek-NK<=3?'':'EOM']); }   // at month end the date label sits there already
   s+=`<text x="${m.l}" y="${H-2}" font-size="9.5" fill="var(--ink2)">−7 d</text><text x="${x(NK)}" y="${H-2}" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--ink)"><title>Report date ${esc(DATA.asofLabel)}: real up to the day before, forecast from here</title>${esc(DATA.asofShort)}</text>`;
   tk.filter(t=>t[0]<K).sort((a,b)=>a[0]-b[0]).forEach(([k,t])=>{ const cx=x(k), a=cx>W-24?'end':'middle'; s+=`<line x1="${cx}" x2="${cx}" y1="${m.t}" y2="${base}" stroke="var(--axis)" stroke-width="1" stroke-dasharray="2 3" opacity=".8"/><text x="${cx}" y="${H-2}" text-anchor="${a}" font-size="9.5" fill="var(--ink2)"><title>${dfull(k)}</title>${t}</text>`; });
   s+=`<line class="xh" y1="${m.t}" y2="${base}" stroke="var(--ink2)" visibility="hidden"/><rect x="0" y="0" width="${W}" height="${H}" fill="transparent"/></svg><div class="tip" hidden></div>`;
   el.innerHTML=s;
   const svg=el.querySelector('svg'),tip=el.querySelector('.tip'),xh=svg.querySelector('.xh');
-  const show=ev=>{const r=svg.getBoundingClientRect(),k=Math.max(0,Math.min(K-1,Math.round((ev.clientX-r.left-m.l)/(W-m.l-m.r)*(K-1))));
+  const show=ev=>{const r=svg.getBoundingClientRect(),k=Math.max(0,Math.min(K-1,Math.round(((ev.clientX-r.left)*W/r.width-m.l)/(W-m.l-m.r)*(K-1))));
     xh.setAttribute('x1',x(k));xh.setAttribute('x2',x(k));xh.setAttribute('visibility','visible');
     tip.innerHTML=(k===NK?dfull(NK+1)+' · <b>'+fmt(g.series[k])+' t</b> report date, opening stock (end of the last real day)':dfull(k)+' · <b>'+fmt(g.series[k])+' t</b> '+(k<NK?'end of day':'forecast'))+(g.short.includes(k)?'<br>Demand not fully served':'');
     tip.hidden=false;tip.style.left=Math.max(70,Math.min(W-70,x(k)))+'px';tip.style.top=Math.max(22,y(g.series[k])-8)+'px';};
@@ -45722,8 +45822,8 @@ function gantt(units){
       const c=u.cells[i], x0=L+i*cw+1, w=(j-i)*cw-2, down=c.s in FILL, sum=u.cells.slice(i,j).reduce((a,b)=>a+b.o,0), avg=sum/(j-i);
       const nm=down?NAME[c.s]:c.lab, fill=down?FILL[c.s]:c.col, tx=c.s==='pm'||c.s==='starved'?'var(--ink)':(c.s==='repair'||c.s==='maint'?'var(--stoptx)':(down?'var(--ink2)':'#fff'));
       if(c.s!=='idle'){
-        let lab=down?nm:nm+' · '+fmt(avg)+' t/d'; if(lab.length*5.3>w-8) lab=nm; if(lab.length*5.3>w-6) lab='';
-        s+=`<g><title>${esc(u.name)} · ${dfull(i)}${j-i>1?' to '+dfull(j-1):''} · ${down?nm:nm+', '+fmt(sum)+' t ('+fmt(avg)+' t/day)'}${i<=NK?' · real':' · plan'}</title><rect x="${x0}" y="${cy-7.5}" width="${w}" height="15" rx="3" fill="${fill}" ${c.s==='inv'?'stroke="var(--ink2)" stroke-width="1"':''} ${i<=NK||down?'':'opacity=".72"'}/>`
+        let lab=down?nm:nm+' · '+fmt(avg)+' t/d'; if(lab.length*5.3>w-8) lab=nm; if(lab.length*5.3>w-6||c.x) lab='';
+        s+=`<g><title>${esc(u.name)} · ${dfull(i)}${j-i>1?' to '+dfull(j-1):''} · ${down?nm:nm+', '+fmt(sum)+' t ('+fmt(avg)+' t/day)'}${i<=NK?' · real':' · plan'}</title><rect x="${x0}" y="${cy-7.5}" width="${w}" height="15" rx="3" fill="${fill}" ${c.s==='inv'?'stroke="var(--ink2)" stroke-width="1"':''} ${c.x?'opacity=".2"':i<=NK||down?'':'opacity=".72"'}/>`
           +(lab?`<text x="${x0+5}" y="${cy+3.5}" font-size="9.5" font-weight="600" fill="${tx}">${esc(lab)}</text>`:'')+`</g>`; }
       i=j; }
     u.cells.forEach((c,k)=>{ if(c.pm) s+=`<g><title>${esc(u.name)} · ${dfull(k)} · ${NAME[c.pm]} (part of the day), ${fmt(c.o)} t made</title><rect x="${L+k*cw+cw/2-7}" y="${cy-11}" width="14" height="5" rx="1.5" fill="var(--ink)"/></g>`; });
@@ -45803,7 +45903,7 @@ function plantPage(p,pageNo){
   return `<div class="scroll"><div class="sheet">
     ${head(esc(RG)+' · Plant'+(p.desc?' · '+esc(p.desc):''),esc(p.name),'Page '+pageNo+' · '+esc(RG)+' plant')}
     <div class="kpis">${p.kpis.map(k=>`<div class="kpi"><div class="eyebrow">${k[0]}</div><div class="v">${fmt(k[1])}<small>${k[2]}</small></div><div class="s">${k[3]==null?'':delta(k[3],k[4])+'<br>'}${esc(k[5])}</div></div>`).join('')}</div>
-    <section class="sec"><div class="sh"><h3>Production · campaigns, outages, PM</h3><div class="legend">${lg}</div></div><div class="chart">${gantt(p.units)}</div></section>
+    ${p.units.length?`<section class="sec"><div class="sh"><h3>Production · campaigns, outages, PM</h3><div class="legend">${lg}</div></div><div class="chart">${gantt(p.units)}</div></section>`:''}
     <section class="sec"><div class="sh"><h3>Inventory · clinker and cement</h3><span>Tonnes · solid = real, dashed = forecast · ○ = stock reading · line = floor</span></div>
       <div class="inv">${p.inv.map(g=>invCard(g,SZ.H)).join('')}</div></section>
     ${(p.loading||p.rail.length)?`<div class="two">
@@ -45827,7 +45927,7 @@ function termPage(terms,pageNo){
     ['Arriving · next 7d',arr,'t','rail and vessel',terms.map(t=>t.name+' '+fmt(t.arr7)).join(' · ')],['Not served · 14d',uns,'t',uns>0?'<span class="db">forecast shortfall</span>':'<span class="dg">none</span>',issues.filter(i=>i[0]>0).length+' product(s)'],
     ['Shortest cover',shortest?shortest.cover:null,'d',shortest?esc(terms.find(t=>t.inv.includes(shortest)).name+' '+shortest.label):'','stock ÷ daily draw']];
   // arrivals strip
-  const W=736,L=62,RH=Math.min(24,SZ.RH),T=26,cw=(W-L)/K,H=T+terms.length*RH+2;
+  const W=736,L=APP?100:62,RH=Math.min(24,SZ.RH),T=26,cw=(W-L)/K,H=T+terms.length*RH+2;
   let s=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Rail arrivals by terminal">`;
   for(let k=0;k<K;k++){ if(days[k].off) s+=`<rect x="${L+k*cw}" y="${T}" width="${cw}" height="${terms.length*RH}" fill="var(--grid)" opacity=".6"/>`;
     s+=`<text x="${L+k*cw+cw/2}" y="10" text-anchor="middle" font-size="8.5" fill="var(--ink2)">${days[k].w[0]}</text><text x="${L+k*cw+cw/2}" y="21" text-anchor="middle" font-size="9.5" fill="var(--ink2)">${days[k].d}</text>`; }
@@ -45902,7 +46002,7 @@ function srcPage(S,pageNo){
 
 // Florida overview: KPIs, the flow sub-region → made at → shipped from → product → customer, and shipments by
 // ship-to county. The frame buttons redraw this page only.
-let FLF='r12', FLPATHS=[];   // the frame shown, and its flows as node chains (for the click-to-follow)
+let FLF=(APP&&APP.flf)||'r12', FLPATHS=[];   // the frame shown, and its flows as node chains (for the click-to-follow)
 const kt=v=>v>=1e6?(v/1e6).toFixed(2)+'<small>Mt</small>':v>=1e4?fmt(v/1e3)+'<small>kt</small>':fmt(v)+'<small>t</small>';
 const ktx=v=>kt(v).replace(/<\/?small>/g,' ').replace(/ +$/,'').replace(/ (\w+)$/,' $1');
 const pc=(a,b)=>b>0?Math.round(a/b*100):0;
@@ -45980,14 +46080,14 @@ function flPage(FL,pageNo){
   return `<div class="scroll"><div class="sheet fl">
     <div class="head"><div><div class="eyebrow">${esc(FL.title)} · overview</div><h1>${esc(FL.title)}<small>Week ${DATA.week} · as of ${DATA.asofLabel}</small></h1>
       <div class="tf" role="group" aria-label="Time frame">${FL.frames.map(f=>`<button type="button" data-flf="${f.k}" aria-pressed="${f.k===F.k}">${esc(f.lab)}</button>`).join('')}</div></div>
-      <div class="r">AVILA Network weekly report<br>Page ${pageNo} · ${esc(FL.title)} overview<br><b>${esc(F.long)}</b></div></div>
+      <div class="r">${APP?'':`AVILA Network weekly report<br>Page ${pageNo} · ${esc(FL.title)} overview<br>`}<b>${esc(F.long)}</b></div></div>
     <div class="kpis">${Kp.map(k=>`<div class="kpi"><div class="eyebrow">${k[0]}</div><div class="v">${k[1]}</div><div class="s">${k[2]}</div></div>`).join('')}</div>
     <section class="flsec"><div class="sh"><h3>Flow · sub-region → made at → shipped from → product → customer</h3><span>${esc(F.long)} · click a bar or a band to follow its flow</span></div>
-    <div class="flsk">${flSankey(F,FL,736,202)}</div></section>
-    <section class="flsec top"><div class="sh"><h3>Deliveries · tonnes by ship-to county</h3><span>${F.k==='mon'?'month to date · ':''}North / South = the sales area of the county</span></div>
+    <div class="flsk">${F.links.length?flSankey(F,FL,736,APP?260:202):'<p class="keys">Nothing shipped in these dates.</p>'}</div></section>
+    ${FL.noCounty?`<p class="keys">The county maps are hidden while a region or facility is picked: the county file does not say which site shipped. They follow the Family and Product filters.</p>`:`<section class="flsec top"><div class="sh"><h3>Deliveries · tonnes by ship-to county</h3><span>${F.k==='mon'?'month to date · ':F.k==='sel'?'real days only · ':''}North / South = the sales area of the county</span></div>
     <div class="flm"><div><div class="flsh"><span class="eyebrow">Main cement by county</span><span class="hint">darker = more tonnes</span></div>${bigMap}
       <div class="lg">${G.map(g=>`<span><i style="background:${g.col}"></i>${esc(g.name)}</span>`).join('')}<span><i class="sq"></i>plant</span><span><i class="ci"></i>terminal</span><span><i class="da"></i>north / south</span></div></div>
-      <div class="smg">${sm}</div></div></section>
+      <div class="smg">${sm}</div></div></section>`}
     <p class="keys">Shipped tonnes of cement and slag, clinker left out. ${esc(A.join(' / '))} = the sub-region of the origin (Real Sales). County maps = the ship-to's county (Shipments Detail file × Locations file)${FL.county.from?', '+esc(FL.county.from)+' to '+esc(FL.county.to):''}; N / S under each map = the sales area of the counties (Configuration › Locations). ${esc(FL.plants.join(' / ')||'Plant')} = the plant in the product's name; slag (SCM products) is imported, as is any other cement. RMX = our ready-mix plants (internal); External = all other customers.
       Roll 12 = last 365 days · YTD = 1 Jan to yesterday · MTD = month to yesterday · Month = month to yesterday + the simulation's demand to the month end; each against the same period last year.${cov.length?' <b>Note:</b> '+cov.join(' · ')+'.':''}</p>
     ${foot()}</div></div>`;
@@ -46024,7 +46124,7 @@ document.addEventListener('click',async ev=>{ const btn=ev.target.closest('[data
   catch(e){ const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=btn.getAttribute('data-copy')+'.png'; a.click(); msg.textContent='Copying was blocked, so the image was downloaded instead.'; } });
 function render(pg,i){ RG=pg.rg; SZ=pg.sz; charts.length=0; pg.el.innerHTML=`<div class="tools"><button type="button" data-copy="${esc(pg.tab)}">Copy page as image</button><span role="status"></span></div>`+pg.fn(i+1); pg.charts=charts.slice();
   pg.charts.forEach(([id,g,H])=>invChart(document.getElementById(id),g,H)); const sh=pg.el.querySelector('.sheet'); return sh.scrollHeight-sh.clientHeight; }
-pages.forEach((pg,i)=>{ pg.el=document.createElement('div'); pg.el.id='p'+(i+1); pg.el.className='pg'; root.appendChild(pg.el); pg.sz={H:150,RH:26,TP:5,TF:11.5}; let guard=0; if(pg.fixed) render(pg,i);
+pages.forEach((pg,i)=>{ pg.el=document.createElement('div'); pg.el.id='p'+(i+1); pg.el.className='pg'; root.appendChild(pg.el); pg.sz={H:150,RH:26,TP:5,TF:11.5}; let guard=0; if(APP){ render(pg,i); return; } if(pg.fixed) render(pg,i);
   while(!pg.fixed&&render(pg,i)>0&&guard++<60){ if(pg.sum){ if(pg.sz.TP>0.5) pg.sz.TP-=0.5; else if(pg.sz.TF>9) pg.sz.TF-=0.5; else break; } else if(pg.sz.H>100) pg.sz.H-=5; else if(pg.sz.RH>18) pg.sz.RH-=2; else if(pg.sz.H>72) pg.sz.H-=4; else break; } fitSheet(pg); });
 // last resort: a page whose notes still run past the sheet is scaled down to fit, so it prints on one sheet and nothing is cut off
 function fitSheet(pg){ const sh=pg.el.querySelector('.sheet'); if(!sh) return; const kids=[...sh.children]; kids.forEach(c=>c.style.zoom='');
@@ -46049,8 +46149,11 @@ document.addEventListener('click',ev=>{ const svg=ev.target.closest('.flsk svg')
   svg.querySelectorAll('.nd').forEach(g=>g.classList.toggle('on',nn.has(g.dataset.n)));
   svg.classList.add('hl'); svg.dataset.hl=key; });
 // the overview's time frame buttons redraw that page
-document.addEventListener('click',ev=>{ const b=ev.target.closest('[data-flf]'); if(!b) return; FLF=b.getAttribute('data-flf');
+document.addEventListener('click',ev=>{ const b=ev.target.closest('[data-flf]'); if(!b) return; FLF=b.getAttribute('data-flf'); if(APP) try{ parent._wrpFlf(FLF); }catch(e){}
   const i=pages.findIndex(p=>p.fl); if(i>=0){ render(pages[i],i); const n=pages[i].el.querySelector('[data-flf="'+FLF+'"]'); if(n) n.focus(); } });
+// inside the Roll: fill the width, and a click here closes the Roll's open menus
+if(APP){ const z=()=>{ document.body.style.zoom=Math.max(1,Math.min(1.7,innerWidth/848)); }; z(); window.addEventListener('resize',z);
+  document.addEventListener('click',()=>{ try{ parent.document.body.click(); }catch(e){} }); }
 let t; window.addEventListener('resize',()=>{clearTimeout(t);t=setTimeout(()=>pages.forEach(pg=>pg.charts.forEach(([id,g,H])=>invChart(document.getElementById(id),g,H))),150);});
 })();
 </wr-script>
