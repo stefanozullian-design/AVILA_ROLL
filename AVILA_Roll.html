@@ -45528,11 +45528,11 @@ function _wrLitePage(DATA, tpl){
     +`<p class="foot">Tap a product for its chart. This is the lite view: the full report with the summary table, production and rail pages is the Letter file. Scenario “${esc(DATA.scenario)}”, simulation run ${esc(DATA.simRun)} UTC.</p>`;
   return tpl.replace('/*EYEBROW*/',()=>'Week '+DATA.week+' · as of '+esc(DATA.asofLabel)+' · lite view').replace('/*NAV*/',()=>nav).replace('/*MAIN*/',()=>main);
 }
-// ── Results › Network overview · Summary · Plants · Terminals · Sourcing check ──
-// The Weekly report's own pages inside the Roll: same builder (_wrBuild, _wrFlorida, _wrSrcData) and same drawing (wr-template),
+// ── Results › Network overview · Summary · Plants · Terminals · Freight cost ──
+// The Weekly report's own pages inside the Roll: same builder (_wrBuild, _wrFlorida) and same drawing (wr-template),
 // as of today, under the shared filters. Each is drawn in a frame of its own, so the report's styles stay out of the app.
 // The overview also follows the Time frame; the other pages keep the report's fixed windows (last 7 days, next 7 / 14, month).
-const WRP_TABS=[['wr-over','Network overview'],['wr-sum','Summary'],['wr-plant','Plants'],['wr-term','Terminals'],['wr-src','Sourcing check']];
+const WRP_TABS=[['wr-over','Network overview'],['wr-sum','Summary'],['wr-plant','Plants'],['wr-term','Terminals'],['wr-frt','Freight cost']];   // Freight cost has its own data and template, see _frPage
 const WRP={flf:'sel',tf:'',src:null,cols:null};
 const _wrpOn=v=>/^wr-/.test(v||S.view);
 function _wrpFlf(k){ WRP.flf=k; }
@@ -45550,19 +45550,13 @@ function _wrpData(kind){
   const regions=_wrRegions().filter(n=>!facs||DB.facilities.some(f=>facs.has(f.id)&&sub[f.sub_region_id]===n&&(f.type==='plant'||f.type==='terminal')));
   if(!regions.length) return {msg:'No plant or terminal in this filter.'};
   const i=dateToDayOffset(asof,S.simCfg.start_date), len=(Object.values(S.simResults.inventoryHistory||{})[0]||[]).length;
-  if(kind!=='src'&&(i<1||i>=len)) return {msg:'The simulation of this scenario does not include today, so there is nothing to compare with real days.'};
+  if(i<1||i>=len) return {msg:'The simulation of this scenario does not include today, so there is nothing to compare with real days.'};
   if(WRP.src!==S.simResults){ WRP.src=S.simResults; WRP.cols=Object.fromEntries(_wrBuild(asof,_wrRegions(),{want:1}).regions.map(r=>[r.region,r.cols])); }
   const part={sum:'sum',plant:'plant',term:'term'}[kind]||'none', d=_wrBuild(asof,regions,{facs,pids,part,cols:WRP.cols});
   if(kind==='over'){
     const r=fltGetDateRange('res'), key=r.from+r.to; if(WRP.tf&&WRP.tf!==key) WRP.flf='sel'; WRP.tf=key;   // a new Time frame is shown at once
     d.fl=_wrFlorida(asof,regions,{facs,pids,frame:r.from&&r.from<=r.to?{from:r.from,to:r.to}:null}); if(!d.fl) return {msg:'No cement or slag shipped in this filter.'};
     d.fl.title=facs?'Picked sites':'Network';
-  }
-  if(kind==='src'){
-    if(!geoHasPlantData()) return {msg:geoPlantSlotStatus(),read:!!(DS.handles&&DS.handles.realDetail)};
-    const on=facs&&new Set(DB.facilities.filter(f=>facs.has(f.id)).map(f=>geoOriginAbbr(f.name)));
-    d.sourcing=_wrSrcData(asof,facs||pids?(o,p)=>{ if(on&&!on.has(o)) return false; if(!pids) return true; const x=geoProdParts(p); return pids.has(dmProductByName(x.product+(x.pres?'/'+x.pres:''))?.id); }:null,60);
-    if(!d.sourcing.missing&&!d.sourcing.evalT&&!d.sourcing.unloc.n) return {msg:'No internal plant was served in the last 7 days in this filter.'};
   }
   d.regions=d.regions.filter(r=>part==='sum'?r.summary?.some(b=>b.rows.length):part==='plant'?r.plants.length:part==='term'?(r.terms=r.terms.filter(t=>t.inv.length||t.arr.length)).length:false);
   d.regions.forEach(r=>{ if(r.summary) r.summary=r.summary.filter(b=>b.rows.length); });
@@ -45578,9 +45572,10 @@ function _wrpData(kind){
 }
 function renderWrPage(){
   const box=document.getElementById('wrp-box'); if(!box||!_wrpOn()) return; const kind=S.view.slice(3); let r;
+  if(kind==='frt'){ _frPage(box); return; }
   if(!S.simResults) r={msg:'Run the simulation to see this page.'};
   else try{ r=_wrpData(kind); }catch(e){ console.error('results page '+kind,e); r={msg:'This page could not be drawn. The browser console has the detail.'}; }
-  if(r.msg){ box.innerHTML=`<div class="wrp-msg">${esc(r.msg)}${r.read?`<br><button class="tb-btn sec" style="margin-top:10px" onclick="this.disabled=true;this.textContent='Reading…';_wrSrcEnsurePlants().then(renderWrPage)">Read the Shipments Detail file</button>`:''}</div>`; return; }
+  if(r.msg){ box.innerHTML=`<div class="wrp-msg">${esc(r.msg)}</div>`; return; }
   const look=_wrpCss(), tpl=document.getElementById('wr-template').textContent.replace(/<(\/?)wr-script>/g,'<$1script>'), json=JSON.stringify(r.d).replace(/<\//g,'<\\/');
   const f=document.createElement('iframe'), old=[...box.children], was=old[old.length-1], y=was?.dataset?.kind===kind?was.contentWindow?.scrollY||0:0;
   f.dataset.kind=kind; f.title=WRP_TABS.find(t=>t[0]===S.view)?.[1]||''; f.style.visibility='hidden';
@@ -45590,6 +45585,127 @@ function renderWrPage(){
     +tpl.replace('</style>',()=>look.css+'</style>').replace('/*DATA*/',()=>json)+'</body></html>';
   box.append(f);
 }
+// ── Results › Freight cost ──
+// What the last mile and the rail transfers cost: base, fuel surcharge and accessorials, against the year before.
+// Read from the RealValues folder: Freight/Freight_YYYYMM.csv (last mile, one row per load), Freight/Rail_Transfers.csv, and
+// Avila_SAP_Fletes.xlsx (why each accessorial was paid; SAP keeps only the last months). The totals live in this browser
+// (IndexedDB, next to the file handles): never in the scenario file, never in the repository.
+// Last-mile tons and transfer tons are the same cement, so only their dollars are ever added.
+const FRT={c:null,dir:null,busy:'',err:'',init:null,ix:null,sig:'',ui:{}};
+const FRT_RS=['Demurrage at destination','Redelivery','Demurrage at origin','Deadfreight','Diversion','Below minimum weight','Other'], FRT_RC={ZADE:0,ZARD:1,ZADO:2,ZADF:3,ZADC:4,ZAMW:5};
+const FRT_FAM=['Cement bulk','Cement sacks','Slag','Fly ash'], FRT_SP={9296:'HEI(PC)'};   // a ship point SAP uses that Locations may not list
+const _frCode=s=>String(s??'').trim().replace(/^0+/,'');
+function _frCsv(text,row){
+  const split=l=>{ if(!l.includes('"')) return l.split(','); const o=[]; let q=false,x=''; for(let i=0;i<l.length;i++){ const ch=l[i]; if(ch==='"'){ if(q&&l[i+1]==='"'){ x+='"'; i++; } else q=!q; } else if(ch===','&&!q){ o.push(x); x=''; } else x+=ch; } o.push(x); return o; };
+  const L=text.replace(/^\uFEFF/,'').split(/\r?\n/), H={}; split(L[0]).forEach((h,i)=>H[h.replace(/^.*\[|\]$/g,'')]=i);
+  const need=['ActualGoodsMovementDate','PlantId','ShipToId','ShipToName','Volume_RPT','SUBTOTAL1','SUBTOTAL2','SUBTOTAL3'].filter(k=>!(k in H)); if(need.length) throw new Error('column not found: '+need.join(', '));
+  for(let i=1;i<L.length;i++){ if(!L[i]) continue; const v=split(L[i]); row(k=>v[H[k]]??'',k=>+v[H[k]]||0); }
+}
+// The SAP file is one 70 MB sheet once unpacked: it is read as a stream, row by row, so the page does not freeze.
+async function _frXlsx(file,row){
+  const buf=await file.arrayBuffer(), dv=new DataView(buf), td=new TextDecoder(); let e=buf.byteLength-22; while(e>=0&&dv.getUint32(e,true)!==0x06054b50) e--;
+  if(e<0) throw new Error('not an Excel file');
+  const E={}; for(let i=0,p=dv.getUint32(e+16,true),n=dv.getUint16(e+10,true);i<n;i++){ const nl=dv.getUint16(p+28,true); E[td.decode(new Uint8Array(buf,p+46,nl))]={m:dv.getUint16(p+10,true),cs:dv.getUint32(p+20,true),us:dv.getUint32(p+24,true),o:dv.getUint32(p+42,true)}; p+=46+nl+dv.getUint16(p+30,true)+dv.getUint16(p+32,true); }
+  const open=x=>{ const s=x.o+30+dv.getUint16(x.o+26,true)+dv.getUint16(x.o+28,true), b=new Blob([new Uint8Array(buf,s,x.cs)]).stream(); return x.m?b.pipeThrough(new DecompressionStream('deflate-raw')):b; };
+  const un=s=>s.includes('&')?s.replace(/&#(x?)([0-9a-f]+);/gi,(m,h,d)=>String.fromCodePoint(parseInt(d,h?16:10))).replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,'&'):s;
+  const ss=E['xl/sharedStrings.xml']?[...(await new Response(open(E['xl/sharedStrings.xml'])).text()).matchAll(/<si>([\s\S]*?)<\/si>/g)].map(m=>un([...m[1].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(t=>t[1]).join(''))):[];
+  const sh=Object.keys(E).filter(k=>/^xl\/worksheets\/[^/]+\.xml$/.test(k)).sort((a,b)=>E[b].us-E[a].us)[0]; if(!sh) throw new Error('no sheet in the file');
+  const rd=open(E[sh]).getReader(), dec=new TextDecoder(); let t='',H=null;
+  for(;;){ const {done,value}=await rd.read(); t+=done?dec.decode():dec.decode(value,{stream:true}); const z=t.lastIndexOf('</row>');
+    if(z>=0){ for(const r of t.slice(0,z+6).matchAll(/<row [^>]*>([\s\S]*?)<\/row>/g)){ const v={}; for(const c of r[1].matchAll(/<c r="([A-Z]+)\d+"([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)){ const x=/<(?:v|t)[^>]*>([\s\S]*?)<\/(?:v|t)>/.exec(c[3]||''); if(x) v[c[1]]=/t="s"/.test(c[2])?ss[+x[1]]:un(x[1]); }
+        if(!H){ H={}; for(const k in v) H[String(v[k]).trim()]=k; const need=['Shipment','Ship Date','Plant','Ship To','Vendor Name','Condition','Pay $'].filter(k=>!H[k]); if(need.length) throw new Error('column not found: '+need.join(', ')); } else row(k=>v[H[k]]??''); }
+      t=t.slice(z+6); }
+    if(done) break; }
+}
+async function _frFiles(dir){   // the folder picked can be RealValues, the one above it, or Freight itself
+  const sub=async(d,n)=>{ try{ return await d.getDirectoryHandle(n); }catch(e){ return null; } };
+  const rv=await sub(dir,'RealValues')||dir, fd=await sub(rv,'Freight')||rv, M=[]; let rail=null, sap=null;
+  for await(const h of fd.values()){ if(h.kind!=='file') continue; const m=/^Freight_(\d{6})\.csv$/i.exec(h.name); if(m) M.push([m[1],h]); else if(/^Rail_Transfers\.csv$/i.test(h.name)) rail=h; }
+  try{ sap=await rv.getFileHandle('Avila_SAP_Fletes.xlsx'); }catch(e){}
+  return {M:M.sort((a,b)=>b[0]-a[0]).slice(0,36),rail,sap};
+}
+const _frStamp=async F=>Math.max(...await Promise.all([...F.M.slice(0,1).map(m=>m[1]),F.rail,F.sap].filter(Boolean).map(async h=>(await h.getFile()).lastModified)));
+async function _frRead(dir){
+  const F=await _frFiles(dir); if(!F.M.length) throw new Error('No Freight_YYYYMM.csv file in that folder. Pick the RealValues folder.');
+  // only finished days count; in the newest month, the same days are set apart in the years before (late), so the comparison is like for like
+  const today=new Date()._ymd().replace(/-/g,''), stamp=await _frStamp(F), rows=new Map(), nm={}, notes=[]; let last='';
+  const add=(M,k,n,v)=>{ let z=M.get(k); if(!z) M.set(k,z=Array(n).fill(0)); v.forEach((x,i)=>z[i]+=x); };
+  const texts=F.M.map(async m=>[m[0],await (await m[1].getFile()).text()]);
+  for(let i=0;i<texts.length;i++){
+    const [ym,text]=await texts[i]; FRT.busy=`Reading ${F.M[i][1].name} (${i+1} of ${texts.length})`; _frBusy(); await new Promise(r=>setTimeout(r));
+    if(!/\S/.test(text.replace(/\0/g,''))) throw new Error(F.M[i][1].name+' is empty on this computer. Open it once from SharePoint and try again.');
+    const day=[]; _frCsv(text,(g,n)=>{ const d=g('ActualGoodsMovementDate'); if(!/^\d{8}$/.test(d)||d>=today) return; if(d>last&&!i) last=d; day.push([d,_frCode(g('PlantId')),g('Plant_Name'),_frCode(g('ShipToId')),g('VendorName'),({'Grade 120':2,'Class F':3})[g('Prod Type')]??(g('ProdPresentation')==='Sack'?1:0),n('Volume_RPT'),n('SUBTOTAL1'),n('SUBTOTAL2'),n('SUBTOTAL3'),n('Distance')]); const s=_frCode(g('ShipToId')); if(!nm[s]) nm[s]=g('ShipToName'); });
+    if(!last) last=day.reduce((a,r)=>r[0]>a?r[0]:a,'');
+    day.forEach(r=>add(rows,[r[0].slice(0,6),r[1],r[2],r[3],r[4],r[5],r[0].slice(4,6)===last.slice(4,6)&&r[0].slice(6)>last.slice(6)?1:0].join('|'),7,[1,r[6],r[7],r[8],r[9],r[10]*r[6],r[9]>0?1:0]));
+  }
+  const rail=new Map(); if(F.rail) _frCsv(await (await F.rail.getFile()).text(),(g,n)=>{ const d=g('ActualGoodsMovementDate'); if(!/^\d{8}$/.test(d)||d>last) return; const s=_frCode(g('ShipToId'));
+    add(rail,[d.slice(0,6),_frCode(g('PlantId')),s,g('ShipToName').replace(/\|/g,' '),d.slice(4,6)===last.slice(4,6)&&d.slice(6)>last.slice(6)?1:0].join('|'),5,[1,n('Volume_RPT'),n('SUBTOTAL1'),n('SUBTOTAL2'),n('SUBTOTAL3')]); }); else notes.push('Rail_Transfers.csv was not found');
+  let sap=null; const S1={};
+  if(F.sap) try{ FRT.busy='Reading Avila_SAP_Fletes.xlsx (the accessorial reasons)'; _frBusy(); const dt=v=>/^\d+(\.\d+)?$/.test(v)?new Date(Date.UTC(1899,11,30+Math.floor(+v))).toISOString().slice(0,10):String(v).slice(0,10);
+    await _frXlsx(await F.sap.getFile(),g=>{ const d=dt(g('Ship Date')); if(d.replace(/-/g,'')>last||!g('Shipment')) return;
+      const s=S1[g('Shipment')]=S1[g('Shipment')]||{d,o:_frCode(g('Plant')),p:_frCode(g('Ship To')),n:g('Ship To Name'),v:g('Vendor Name'),m:String(g('Material Description')).toUpperCase(),k:g('Trans ID'),q:0,c:{}}, k=g('Condition'); s.c[k]=(s.c[k]||0)+(+g('Pay $')||0); if(k==='ZB00') s.q=+g('Quantity')||0; });
+    sap=Object.entries(S1).map(([id,s])=>{ const a={}; for(const k in s.c){ if(['ZB00','ZAFB','ZAFF','ZAFU'].includes(k)||(k==='ZB10'&&!('ZB00' in s.c))) continue; const r=FRT_RC[k]??6; a[r]=(a[r]||0)+s.c[k]; }   // ZB10 beside a ZB00 is an extra charge, alone it is the base
+      return [id,s.d,s.o,s.p,s.n,s.v,/SLAG/.test(s.m)?2:/ASH/.test(s.m)?3:/SACK|BAG|LB/.test(s.m)?1:0,s.k,s.q,Object.entries(a).filter(x=>Math.abs(x[1])>.01).map(x=>[+x[0],Math.round(x[1]*100)/100])]; });
+  }catch(e){ console.error('freight reasons',e); notes.push('The accessorial reasons could not be read: '+e.message); } else notes.push('Avila_SAP_Fletes.xlsx was not found, so there are no accessorial reasons');
+  return {v:1,stamp,last,read:_localStamp(),rows:[...rows].map(([k,z])=>[...k.split('|'),...z]),rail:[...rail].map(([k,z])=>[...k.split('|'),...z]),sap,nm,notes};
+}
+const _frLive=()=>S.view==='wr-frt';
+function _frBusy(){ if(!_frLive()) return; const w=document.querySelector('#wrp-box iframe[data-kind="frt"]')?.contentWindow; if(w?.frBar) w.frBar(); else renderWrPage(); }
+async function _frUpdate(dir,quiet){
+  if(FRT.busy) return; FRT.err=''; FRT.busy='Reading the freight files'; _frBusy();
+  try{ FRT.c=await _frRead(dir); FRT.dir=dir; FRT.sig=''; FRT.newer=false; dsSaveHandle('freightDir',dir); dsSaveHandle('freightData',FRT.c); }
+  catch(e){ console.error('freight cost',e); if(!quiet||!FRT.c) FRT.err=e.message||String(e); }
+  FRT.busy=''; if(_frLive()) renderWrPage();
+}
+// A click: the folder already known, or the picker the first time (or when the folder is gone)
+async function _frClick(pick){
+  if(FRT.busy) return; let h=FRT.dir;
+  try{ if(h&&!pick&&await h.requestPermission({mode:'read'})!=='granted') return;
+    if(!h||pick){ if(!window.showDirectoryPicker){ FRT.err='This browser cannot open folders. Use Chrome or Edge.'; renderWrPage(); return; } h=await window.showDirectoryPicker({id:'avila-freight',mode:'read'}); } }
+  catch(e){ if(e.name!=='AbortError'){ FRT.err=e.message; FRT.dir=null; renderWrPage(); } return; }
+  await _frUpdate(h);
+}
+function _frInit(){ return FRT.init=FRT.init||(async()=>{
+  const c=await dsLoadHandle('freightData'); if(c&&c.v===1) FRT.c=c; FRT.dir=await dsLoadHandle('freightDir'); if(_frLive()) renderWrPage();
+  if(FRT.dir) _frCheck(); })(); }
+// files newer than what is shown: read them at once when the browser still allows the folder
+async function _frCheck(){ try{ FRT.at=Date.now(); if(FRT.busy||await FRT.dir.queryPermission({mode:'read'})!=='granted') return; if(!FRT.c||await _frStamp(await _frFiles(FRT.dir))>FRT.c.stamp) await _frUpdate(FRT.dir,true); }catch(e){ console.warn('freight files',e); } }
+// codes → sites, ship-tos and carriers of this scenario. Months are absolute (year × 12 + month).
+function _frIndex(){
+  const c=FRT.c, own=new Map(DB.facilities.filter(f=>!/\/BUY$/i.test(f.name)).map(f=>[geoOriginAbbr(f.name),f])), sig=[c.read,c.stamp,(DB.geo_sources||[]).length,(DB.geo_shiptos||[]).length,(DB.geo_jobsites||[]).length,JSON.stringify(xlmapShipPoints()),DB.facilities.map(f=>f.name+f.sub_region_id).join()].join('~'); if(FRT.ix&&FRT.sig===sig) return FRT.ix;
+  const srcs=new Map((DB.geo_sources||[]).map(s=>[s.abbr,s])), sub=new Map((DB.sub_regions||[]).map(s=>[s.id,PN_REG[s.name]||s.name]));
+  const ab=pl=>xlmapShipPointByCode(pl)?.source||(srcs.has(FRT_SP[pl])?FRT_SP[pl]:'');
+  const O=[],P=[],V=[],oi=new Map(),pi=new Map(),vi=new Map(), loc=new Map(); (DB.geo_shiptos||[]).forEach(r=>loc.set(_frCode(r.code),r)); const int=new Set(); (DB.geo_jobsites||[]).forEach(r=>{ loc.set(_frCode(r.code),r); int.add(_frCode(r.code)); });
+  const nice=n=>{ const m=/^(CEM|MRT Slag|RMFlyAsh)\s*[-–]\s*(.*)$/i.exec(n||''); return (m?m[2]:n||'').replace(/^(ST|HW|BO) /,'').replace(/ +(TPV|TP|OC|Tra?d\w*)$/i,'').trim()+(m&&/slag/i.test(m[1])?' slag':m&&/ash/i.test(m[1])?' ash':''); };   // how SAP names a third party, without its codes
+  const org=(pl,n)=>{ const a=ab(pl)||pl; let i=oi.get(a); if(i==null){ const s=srcs.get(a), f=own.get(a); oi.set(a,i=O.length); O.push([a,f&&(TD_SITES[a]||s?.name)||nice(n)||s?.name||a,f?sub.get(f.sub_region_id)||'':'Other sources',s&&_geoHasXY(s)?+s.lat:null,s&&_geoHasXY(s)?+s.lon:null,f?1:0]); } return i; };
+  const shp=(st,n)=>{ let i=pi.get(st); if(i==null){ const r=loc.get(st), k=String(r?.fips||'').slice(-3); pi.set(st,i=P.length); P.push([st,c.nm[st]||n||r?.name||st,r?.city||'',r?.county||(FL_GEO.c[k]||[])[0]||'No county',r&&_geoHasXY(r)?+r.lat:null,r&&_geoHasXY(r)?+r.lon:null,int.has(st)||st.length<7?1:0]); } return i; };
+  const car=v=>{ let i=vi.get(v); if(i==null){ vi.set(v,i=V.length); V.push(String(v||'No carrier').replace(/[ ,]+(INC|LLC|CORP)\.?$/i,'').toLowerCase().replace(/(^|[\s(&-])([a-z])/g,(m,a,b)=>a+b.toUpperCase())); } return i; };
+  const am=ym=>+String(ym).slice(0,4)*12+ +String(ym).slice(4,6)-1;
+  const W=c.rows.map(r=>[am(r[0]),org(r[1],r[2]),shp(r[3]),car(r[4]),+r[5],...r.slice(7),r[1],+r[6]]);
+  const RL=c.rail.map(r=>[am(r[0]),ab(r[1])||r[1],ab(r[2])||r[3].replace(/^CEM - /,'').replace(/ TERMINAL$/i,'').toLowerCase().replace(/(^|\s)([a-z])/g,(m,a,b)=>a+b.toUpperCase()),...r.slice(5),+r[4]]);
+  const A=[],SL=new Map(); let from='';
+  (c.sap||[]).forEach(s=>{ if(/^CSX/i.test(s[5])||xlmapShipPointByCode(s[3])) return; if(!from||s[1]<from) from=s[1]; const k=[am(s[1].replace(/-/g,'')),org(s[2]),shp(s[3],s[4]),car(s[5]),s[6]], j=k.join('|'); let z=SL.get(j); if(!z) SL.set(j,z=[...k,0,0,0]); z[5]++; z[6]+=s[8]; if(s[9].length) z[7]++; s[9].forEach(([r,v])=>A.push([...k,r,v,s[0],s[1],s[7]||''])); });
+  const G={}; for(const k in FL_GEO.c) G[k]=[FL_GEO.c[k][0],FL_GEO.c[k][1]];
+  FRT.sig=sig; return FRT.ix={O,P,V,F:FRT_FAM,W,RL,RS:FRT_RS,A,SL:[...SL.values()],G,from,last:c.last,read:c.read,notes:c.notes,years:[...new Set(W.map(w=>Math.floor(w[0]/12)))].sort((a,b)=>b-a)};
+}
+// The filters every page shares, in the grain of the freight files: sites, and the four product families
+function _frFlt(){
+  const fs=fltFacIdSet(), ps=fltAllowedProdIds(), o={site:null,buy:[],fam:null};
+  if(fs){ o.site=[]; DB.facilities.filter(f=>fs.has(f.id)).forEach(f=>{ const m=/^LOC\/(\w+)\/BUY$/i.exec(f.name); if(m) o.buy.push(...({CEM:[0,1],SLG:[2],ASH:[3]}[m[1].toUpperCase()]||[])); else o.site.push(geoOriginAbbr(f.name)); }); }
+  if(ps) o.fam=[...new Set((DB.products||[]).filter(p=>ps.has(p.id)).map(p=>p.category==='cement_bulk'?0:p.category==='cement_packed'?1:p.category==='additive'?(/wht|white/i.test(p.name)?+/PAK$/i.test(p.name):/ash|fly/i.test((p.scm_type||'')+' '+p.name)?3:/sla?g/i.test((p.scm_type||'')+' '+p.name)?2:0):-1).filter(x=>x>=0))];
+  return o;
+}
+function _frPage(box){
+  _frInit();
+  if(!FRT.c){ box.innerHTML=`<div class="wrp-msg">${FRT.busy?esc(FRT.busy)+'…':`${FRT.err?`<b>${esc(FRT.err)}</b><br>`:''}This page reads the freight files of the shared folder. Pick the folder <b>_New_Roll › RealValues</b> once and this browser remembers it.<br><button class="tb-btn sec" style="margin-top:10px" onclick="_frClick(true)">Choose the RealValues folder</button>`}</div>`; return; }
+  if(FRT.dir&&!FRT.busy&&Date.now()-(FRT.at||0)>18e5) _frCheck();
+  const t=_wrpCss().theme, c=n=>_tc(`var(--${n})`), pano=_isPano(), css=`:root:root{--bg:${c('bg')};--sf:${c('surface')};--sf2:${c('surface2')};--bd:${c('border')};--bd2:${c('border2')};--tx:${c('text-bright')};--dim:${c('text-dim')};--blue:${c('blue')};--up:${c('red')};--dn:${c('green')}}${pano?"body{font-family:'Archivo','Segoe UI',system-ui,sans-serif}":''}`, look=t+css, old=box.querySelector('iframe[data-kind="frt"]');
+  if(old&&old.dataset.look===look&&old.contentWindow?.frShow){ [...box.children].forEach(x=>x!==old&&x.remove()); old.contentWindow.frShow(); return; }
+  const f=document.createElement('iframe'); f.dataset.kind='frt'; f.dataset.look=look; f.title='Freight cost';
+  f.srcdoc='<!doctype html><html lang="en" data-theme="'+t+'"><head><meta charset="utf-8"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..110,400..750&display=swap" media="print" onload="this.media=\'all\'"></head><body>'+document.getElementById('frt-template').textContent.replace(/<(\/?)wr-script>/g,'<$1script>').replace('</style>',()=>css+'</style>')+'</body></html>';
+  box.replaceChildren(f);
+}
+window._frApi={data:()=>_frIndex(),flt:()=>_frFlt(),click:p=>_frClick(p),state:()=>({busy:FRT.busy,err:FRT.err}),ui:FRT.ui,K:GEO_K};
 // The report as an HTML string — kept apart from the download so it can be checked on its own.
 // lite = the phone version: same numbers, one line per product.
 function _wrHTML(asofStr, regions, lite){
@@ -46215,6 +46331,151 @@ if(APP){ const z=()=>{ document.body.style.zoom=Math.max(1,Math.min(1.7,innerWid
   document.addEventListener('click',()=>{ try{ parent.document.body.click(); }catch(e){} }); }
 let t; window.addEventListener('resize',()=>{clearTimeout(t);t=setTimeout(()=>pages.forEach(pg=>pg.charts.forEach(([id,g,H])=>invChart(document.getElementById(id),g,H))),150);});
 })();
+</wr-script>
+</script>
+<!-- Results › Freight cost: the page _frPage() draws in a frame; it reads its numbers from window._frApi. Script tags are written wr-script. -->
+<script type="text/plain" id="frt-template">
+<style>
+:root{--bg:#e8ecf2;--sf:#fff;--sf2:#f4f6f9;--bd:#dbe1e9;--bd2:#c2cbd8;--tx:#0b1220;--dim:#566176;--blue:#1d64c9;--up:#c81e3a;--dn:#047857;
+  --nav:#0f2747;--tot:#0f2747;--b:#257de0;--f:#f47230;--a:#00b894;--r:#6a4ce2;--gl:var(--gl);--land:#eef2f7;--gr:#7c8698;--s0:#a9cbf5;--s1:#6fa6ec;--s2:#3f80da;--s3:#2258ab;--s4:#143a78;--s5:#0a1f45}
+:root[data-theme="dark"]{--nav:#2b4470;--tot:#8fa9d6;--b:#338ced;--f:#e76624;--a:#00a888;--r:#7a66e0;--gl:#2f3744;--land:#2a313c;--gr:#8792a5;--s0:#1f4a86;--s1:#2b65b5;--s2:#4287de;--s3:#6da5ee;--s4:#a2c8f8;--s5:#dbe9fd;color-scheme:dark}
+::-webkit-scrollbar{width:14px;height:14px}::-webkit-scrollbar-thumb{background:var(--bd2);border-radius:7px;border:3px solid var(--bg)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 "Segoe UI",system-ui,sans-serif}
+button,select,input{font:inherit;color:inherit}button{cursor:pointer}:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.bar{position:sticky;top:0;z-index:50;background:var(--sf);border-bottom:1px solid var(--bd);padding:10px 20px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.bar .ug{margin-left:auto;display:flex;gap:10px;align-items:center}.bar .in{color:var(--dim);font-size:12.5px;text-align:right}.bar .in b{color:var(--up);font-weight:600}.bar select,.bar input{height:34px;border:1px solid var(--bd2);border-radius:8px;background:var(--sf);padding:0 9px;max-width:158px}.bar select.on,.bar input.on{border-color:var(--blue);background:color-mix(in srgb,var(--blue) 14%,var(--sf));font-weight:600}
+.btn{height:34px;border:1px solid var(--bd2);border-radius:8px;background:var(--sf);padding:0 12px}.btn:hover{border-color:var(--blue)}
+main{padding:16px 20px 40px;display:grid;gap:14px;max-width:1720px;margin:auto}
+.card{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:16px 18px;min-width:0}.card h2{font-size:15px;margin:0}.hd{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+.top{display:grid;grid-template-columns:minmax(330px,1.15fr) 3fr;gap:14px}
+.hero{background:var(--nav);color:#fff;border-radius:12px;padding:20px 22px;display:flex;flex-direction:column;justify-content:space-between;gap:12px}.hero .n{font-size:50px;line-height:1;font-weight:650;letter-spacing:-1.5px}.hero .s{color:#c4d2e6}
+.split{display:flex;gap:2px;height:16px}.split i{display:block;min-width:2px}.split i:first-child{border-radius:4px 0 0 4px}.split i:last-child{border-radius:0 4px 4px 0}
+.lg{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--dim)}.hero .lg{color:#dbe5f3}.lg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
+.kp{display:grid;grid-template-columns:repeat(5,1fr);gap:12px}.k{text-align:left;background:var(--sf);border:1px solid var(--bd);border-top:4px solid var(--c);border-radius:0 0 12px 12px;padding:12px 14px;display:flex;flex-direction:column;justify-content:space-between;gap:2px;min-width:0}button.k:hover{border-color:var(--c);background:var(--sf2)}
+.k .t{color:var(--dim);font-size:13px}.k .v{font-size:25px;font-weight:650;letter-spacing:-.5px}.k .d{font-size:13px}.k .go{color:var(--blue);font-size:12.5px;font-weight:600}.up{color:var(--up)}.dn{color:var(--dn)}
+.mid{display:grid;grid-template-columns:minmax(380px,1fr) 1.35fr;gap:14px}.col{display:grid;gap:14px;align-content:start;min-width:0}
+svg{display:block;width:100%}svg text{font-family:inherit;fill:var(--dim);font-size:12px}svg .st{fill:var(--tx);font-weight:650}
+.seg{display:inline-flex;border:1px solid var(--bd2);border-radius:8px;overflow:hidden}.seg button{border:0;background:var(--sf);padding:6px 11px;font-size:13px}.seg button+button{border-left:1px solid var(--bd2)}.seg button.on{background:var(--nav);color:#fff}
+table{width:100%;border-collapse:collapse;font-size:13px}th{font-weight:500;color:var(--dim);text-align:right;padding:6px 8px;white-space:nowrap}td{padding:7px 8px;text-align:right;border-top:1px solid var(--bd);font-variant-numeric:tabular-nums;white-space:nowrap}th:first-child,td:first-child{text-align:left}td:first-child{white-space:normal;min-width:170px}tr.c{cursor:pointer}tr.c:hover td{background:var(--sf2)}tr.ch td{background:var(--sf2);font-size:12.5px}tr.ch td:first-child{padding-left:32px}tr.on td{background:color-mix(in srgb,var(--blue) 14%,var(--sf))}
+.wrap{overflow-x:auto}.x{border:0;background:none;width:20px;padding:0;color:var(--dim)}.nm{border:0;background:none;padding:0;text-align:left;font-weight:600}.nm:hover{color:var(--blue);text-decoration:underline}.ch .nm{font-weight:400}
+.mb{display:flex;gap:2px;height:12px;min-width:150px}.mb i{display:block}.mb i:last-child{border-radius:0 3px 3px 0}
+.trip{display:grid;grid-template-columns:110px 1fr auto;gap:12px;align-items:center;padding:9px 0;border-top:1px solid var(--bd)}.trip:first-of-type{border:0}.trip .p{display:flex;gap:2px}.trip .p span{color:#fff;font-size:12px;font-weight:600;padding:5px 8px;white-space:nowrap;overflow:hidden}.trip b{font-size:18px}
+#tip{position:fixed;z-index:60;background:var(--nav);color:#fff;border-radius:8px;padding:8px 11px;font-size:12.5px;pointer-events:none;white-space:pre-line;max-width:320px;display:none}
+#dw{position:fixed;inset:0;z-index:40;background:rgba(11,18,32,.45);display:none;justify-content:flex-end}#dw.o{display:flex}#dw>div{background:var(--bg);width:min(1180px,96vw);height:100%;overflow:auto;padding:18px 22px 40px;display:grid;gap:14px;align-content:start}
+.dh{display:flex;justify-content:space-between;align-items:center;gap:12px}.dh h2{font-size:21px;margin:0}.two{display:grid;grid-template-columns:1fr 1fr;gap:14px}.note{color:var(--dim);font-size:12.5px}
+.rs{display:grid;grid-template-columns:170px 1fr max-content;gap:10px;align-items:center;width:100%;border:0;background:none;padding:6px 8px;border-radius:8px;text-align:left}.rs:hover{background:var(--sf2)}.rs.on{background:color-mix(in srgb,var(--a) 18%,var(--sf))}.rs span:last-child{text-align:right;font-variant-numeric:tabular-nums}.rs i{display:block;height:14px;background:var(--a);border-radius:0 4px 4px 0;min-width:2px}
+
+@media(max-width:1250px){.top,.mid{grid-template-columns:1fr}}@media(max-width:820px){.bar{position:static}.kp{grid-template-columns:1fr 1fr}.two{grid-template-columns:1fr}main{padding:12px}.trip{grid-template-columns:1fr}}
+</style></head><body>
+<div class="bar"><select id="per" aria-label="Period"></select><select id="site" aria-label="Origin"></select><select id="fam" aria-label="Product"></select><select id="car" aria-label="Carrier"></select><select id="int" aria-label="Customer type"></select><input id="st" list="stl" placeholder="Ship-to…" aria-label="Ship-to"><datalist id="stl"></datalist><button class="btn" id="clr">Clear</button><span class="ug"><span class="in" id="inf"></span><button class="btn" id="upd">Update</button></span></div>
+<main id="main"></main><div id="dw" role="dialog" aria-modal="true"><div id="dwb"></div></div><div id="tip"></div>
+<wr-script>
+const API=parent._frApi,K=API.K;let D,Y,MY,ML,LD,YD,FL;const MN=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const $=q=>document.querySelector(q),esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const m$=v=>(v<0?'-':'')+(Math.abs(v)>=1e6?'$'+(Math.abs(v)/1e6).toFixed(Math.abs(v)>=1e7?1:2)+'M':Math.abs(v)>=1e3?'$'+Math.round(Math.abs(v)/1e3)+'k':'$'+Math.round(Math.abs(v))),pt=v=>(v<0?'-':'')+'$'+Math.abs(v).toFixed(2),n0=v=>Math.round(v).toLocaleString('en-US'),pc=v=>(v>0?'+':'')+(v*100).toFixed(1)+'%';
+const F0=()=>({a:0,b:ML,site:'',fam:'',car:'',int:'',st:''});let F,U={dim:'st',open:null,mt:'lm',met:'t',more:0,dr:null,rs:null,od:'st',shown:8,off:null};
+const dl=(x,y,f)=>!y?`<span class="d">no ${Y-1} data</span>`:`<span class="d ${x>y*1.001?'up':x<y*.999?'dn':''}">${x>y?'▲':'▼'} ${Math.abs((x/y-1)*100).toFixed(1)}% vs ${Y-1}${f?' ('+f(y)+')':''}</span>`;
+function setY(y){Y=y;ML=y===MY?+D.last.slice(4,6)-1:11;const pt=y===MY;YD={W:D.W.filter(w=>{const q=Math.floor(w[0]/12);return q===y||q===y-1&&!(pt&&w[13]);}),RL:D.RL.filter(w=>{const q=Math.floor(w[0]/12);return q===y||q===y-1&&!(pt&&w[8]);})};FIT=null;}
+const cur=w=>w[0]>=Y*12?1:0,inS=(a,own,f)=>!FL.site||FL.site.includes(a)||!own&&FL.buy.includes(+f);
+function ok(o,p,v,f){const O=D.O[o],P=D.P[p];return inS(O[0],O[5],f)&&(!FL.fam||FL.fam.includes(+f))&&(F.site===''||O[0]===F.site)&&(F.fam===''||f==F.fam)&&(F.car===''||v==F.car)&&(F.int===''||P[6]==F.int)&&(F.st===''||p==F.st);}
+let C={};
+function calc(){const R=[[],[]],T=[[],[]];C={all:[[],[]],r:R,rail:T,rall:[[],[]]};
+ for(const w of YD.W){if(!ok(w[1],w[2],w[3],w[4]))continue;const y=cur(w),m=w[0]%12;C.all[y].push(w);if(m>=F.a&&m<=F.b)R[y].push(w);}
+ C.railOn=F.car===''&&F.int===''&&F.st===''&&(F.fam===''||F.fam==0)&&(!FL.fam||FL.fam.includes(0));
+ if(C.railOn)for(const w of YD.RL){const s=[w[1],w[2]];if(F.site&&!s.includes(F.site))continue;if(FL.site&&!s.some(c=>FL.site.includes(c)))continue;const y=cur(w),m=w[0]%12;C.rall[y].push(w);if(m>=F.a&&m<=F.b)T[y].push(w);}
+}
+const Z=()=>({n:0,t:0,b:0,f:0,a:0,mi:0,h:0});const add=(z,w)=>{z.n+=w[5];z.t+=w[6];z.b+=w[7];z.f+=w[8];z.a+=w[9];z.mi+=w[10];z.h+=w[11];return z;};const sum=r=>r.reduce(add,Z()),tot=z=>z.b+z.f+z.a;
+const addR=(z,w)=>{z.n+=w[3];z.t+=w[4];z.b+=w[5];z.f+=w[6];z.a+=w[7];return z;},sumR=r=>r.reduce(addR,Z());
+const grp=(r,k)=>{const g=new Map();for(const w of r){const x=k(w);let z=g.get(x);if(!z)g.set(x,z=Z());add(z,w);}return g;};
+const per=()=>(F.a===F.b?MN[F.a]+(ML===0?' '+Y:''):F.a===0&&F.b===ML?(Y===MY&&LD!==31?Y+' to '+MN[ML]+' '+LD:''+Y):MN[F.a]+' to '+MN[F.b])+(F.a===0&&F.b===ML?'':' '+Y);
+const pn=p=>D.P[p][1],tip=t=>`data-tip="${esc(t)}"`;
+function spark(v,c){const mx=Math.max(...v,1),mn=Math.min(...v)*.85,W=150,H=30;return`<svg viewBox="0 0 ${W} ${H}" style="height:30px" preserveAspectRatio="none" aria-hidden="true"><polyline fill="none" stroke="${c}" stroke-width="2" vector-effect="non-scaling-stroke" points="${v.map((x,i)=>(i*W/11).toFixed(1)+','+(H-2-(x-mn)/(mx-mn||1)*(H-4)).toFixed(1)).join(' ')}"/></svg>`;}
+const mon=(rows,fn,ad)=>{const z=Array.from({length:12},Z);rows.forEach(w=>ad(z[w[0]%12],w));return z.map(fn);};
+function render(){calc();const x=sum(C.r[1]),y=sum(C.r[0]),rx=sumR(C.rail[1]),ry=sumR(C.rail[0]);const TT=tot(x)+tot(rx),TY=tot(y)+tot(ry),B=x.b+rx.b,FU=x.f+rx.f,AC=x.a+rx.a;
+ const k=(t,v,d,c,s,go,id)=>`<${id?'button':'div'} class="k" style="--c:${c}" ${id?`data-dr="${id}"`:''}><span class="t">${t}</span><span class="v">${v}</span>${d}${s}<span class="go">${go||'&nbsp;'}</span></${id?'button':'div'}>`;
+ const A1=C.all[1],pp=(z,f)=>z.t?f(z)/z.t:0;
+ const li=(c,n,v)=>`<span><i style="background:${c}"></i>${n} ${m$(v)} · ${TT?Math.round(v/TT*100):0}%</span>`;
+ $('#main').innerHTML=`<section class="top"><div class="hero"><div><div class="s">Total freight paid, ${per()}</div><div class="n">${m$(TT)}</div><div style="margin-top:8px">${TY?pc(TT/TY-1)+' vs '+(Y-1)+' · '+(TT>=TY?'+':'')+m$(TT-TY):''}</div></div><div><div class="split">${[[ 'var(--b)',B],['var(--f)',FU],['var(--a)',AC]].map(q=>`<i style="flex:${Math.max(q[1],1)};background:${q[0]}"></i>`).join('')}</div><div class="lg" style="margin-top:9px">${li('var(--b)','Base',B)}${li('var(--f)','Fuel',FU)}${li('var(--a)','Accessorials',AC)}</div></div></div>
+ <div class="kp">${k('Last mile, $/t',pt(pp(x,tot)),dl(pp(x,tot),pp(y,tot),pt),'var(--nav)',spark(mon(A1,z=>pp(z,tot),add),'var(--tot)'),`${m$(tot(x))} · ${n0(x.t/1e3)} kt · ${x.t?Math.round(x.mi/x.t):0} mi`)}
+ ${k('Rail transfers, $/t',C.railOn&&rx.t?pt(pp(rx,tot)):'–',C.railOn&&rx.t?dl(pp(rx,tot),pp(ry,tot),pt):'<span class="d">not in this filter</span>','var(--r)',C.railOn&&rx.t?spark(mon(C.rall[1],z=>pp(z,tot),addR),'var(--r)'):'',C.railOn&&rx.t?`${m$(tot(rx))} · ${n0(rx.t/1e3)} kt · ${n0(rx.n)} cars`:'')}
+ ${k('Base, last mile $/t',pt(pp(x,z=>z.b)),dl(pp(x,z=>z.b),pp(y,z=>z.b),pt),'var(--b)',spark(mon(A1,z=>pp(z,q=>q.b),add),'var(--b)'),'Lanes above the line ›','base')}
+ ${k('Fuel surcharge, last mile $/t',pt(pp(x,z=>z.f)),dl(pp(x,z=>z.f),pp(y,z=>z.f),pt),'var(--f)',spark(mon(A1,z=>pp(z,q=>q.f),add),'var(--f)'),'Where fuel hit ›','fsc')}
+ ${k('Accessorials, last mile $/t',pt(pp(x,z=>z.a)),dl(pp(x,z=>z.a),pp(y,z=>z.a),pt),'var(--a)',spark(mon(A1,z=>pp(z,q=>q.a),add),'var(--a)'),'Biggest offenders ›','acc')}</div></section>
+ <section class="mid"><div class="card">${map()}</div><div class="col"><div class="card">${trend()}</div><div class="card">${bridge(x,y)}</div><div class="card">${trips()}</div></div></section>
+ <section class="card">${rank()}</section><section class="card">${rail()}</section>`;
+ sync();if(U.dr)drawer();}
+const SC=[0,1,2,3,4,5].map(i=>`var(--s${i})`),BK=[12,18,25,35,45],col=v=>SC[BK.filter(b=>v>=b).length];
+const X=(la,lo)=>[lo*K*100,-la*100];
+function map(){const g=grp(C.r[1],w=>w[1]+'|'+w[2]),ps=grp(C.r[1],w=>w[2]),os=grp(C.r[1],w=>w[1]);const L=[...g].sort((a,b)=>tot(b[1])-tot(a[1])).slice(0,90),mx=Math.max(...L.map(l=>tot(l[1])),1),pmx=Math.max(...[...ps.values()].map(tot),1);const x0=-7440;
+ let h='';for(const k in D.G)h+=`<path d="${D.G[k][1]}" fill="var(--land)" stroke="var(--sf)" stroke-width="1"/>`;
+ for(const[k,z]of L.reverse()){const[o,p]=k.split('|').map(Number),O=D.O[o],P=D.P[p];if(O[3]==null||P[4]==null||O[3]==='')continue;const a=X(O[3],O[4]),b=X(P[4],P[5]),dx=b[0]-a[0],dy=b[1]-a[1],c=[(a[0]+b[0])/2-dy*.16,(a[1]+b[1])/2+dx*.16];h+=`<path d="M${a.map(v=>v.toFixed(1))}Q${c.map(v=>v.toFixed(1))} ${b.map(v=>v.toFixed(1))}" fill="none" stroke="${col(tot(z)/z.t)}" stroke-width="${(1+6*Math.sqrt(tot(z)/mx)).toFixed(1)}" stroke-opacity=".75" stroke-linecap="round" ${tip(`${O[1]} → ${P[1]}\n${pt(tot(z)/z.t)}/t · ${m$(tot(z))} · ${n0(z.t)} t · ${Math.round(z.mi/z.t)} mi`)}/>`;}
+ let out=0;for(const[p,z]of[...ps].sort((a,b)=>tot(b[1])-tot(a[1]))){const P=D.P[p];if(P[4]==null){out+=tot(z);continue;}const b=X(P[4],P[5]);if(b[0]<x0){out+=tot(z);continue;}h+=`<circle cx="${b[0].toFixed(1)}" cy="${b[1].toFixed(1)}" r="${(2.2+8*Math.sqrt(tot(z)/pmx)).toFixed(1)}" fill="${col(tot(z)/z.t)}" stroke="var(--sf)" stroke-width="1.2" data-st="${p}" style="cursor:pointer" ${tip(`${P[1]}, ${P[2]}\n${pt(tot(z)/z.t)}/t · ${m$(tot(z))}\nClick to filter`)}/>`;}
+ const LB={BRS:[-10,-9,'end'],SUT:[-10,4,'end'],ORL:[9,-7,'start'],JAX:[-11,4,'end'],MIA:[-10,4,'end'],PEV:[10,4,'start'],WPB:[10,4,'start']};
+ for(const[o,z]of[...os].sort((a,b)=>D.O[a[0]][5]-D.O[b[0]][5])){const O=D.O[o],l=LB[O[0]]||(O[5]?[10,4,'start']:null);if(O[3]==null||O[3]==='')continue;const a=X(O[3],O[4]);h+=`<rect x="${a[0]-(l?6:3.5)}" y="${a[1]-(l?6:3.5)}" width="${l?12:7}" height="${l?12:7}" rx="2" fill="${l?'var(--tot)':'var(--gr)'}" stroke="var(--sf)" stroke-width="1.5" data-site="${esc(O[0])}" style="cursor:pointer" ${tip(`${O[1]}\n${m$(tot(z))} last mile · ${pt(tot(z)/z.t)}/t\nClick to filter`)}/>`;if(l)h+=`<text class="st" x="${a[0]+l[0]}" y="${a[1]+l[1]}" text-anchor="${l[2]}" style="font-size:15px;paint-order:stroke;stroke:var(--sf);stroke-width:4px">${O[0]}</text>`;}
+ const T=tot(sum(C.r[1]));return`<div class="hd"><h2>Last mile lanes</h2><div class="lg">${SC.map((c,i)=>`<span><i style="background:${c}"></i>${i===0?'under $12':i===5?'$45+':'$'+BK[i-1]+'–'+BK[i]}</span>`).join('')}</div></div><svg viewBox="${x0} -3103 424 654" role="img" aria-label="Map of truck lanes coloured by cost per ton" style="max-height:760px">${h}</svg><div class="note">Line width and dot size are dollars paid; the 90 largest lanes are drawn.${out>T*.001?' '+m$(out)+' goes to places outside this view.':''}</div>`;}
+function trend(){const rl=U.mt==='tr',al=rl?C.rall:C.all,ad=rl?addR:add,val=(z,f)=>U.met==='t'?(z.t?f(z)/z.t:0):f(z);const c=mon(al[1],z=>[val(z,q=>q.b),val(z,q=>q.f),val(z,q=>q.a)],ad),l=mon(al[0],z=>val(z,tot),ad);const mx=Math.max(...c.map(v=>v[0]+v[1]+v[2]),...l,.01)*1.1,W=760,H=250,x=i=>48+i*(W-52)/12,bw=(W-52)/12,yy=v=>H-24-v/mx*(H-44);let h='';for(let i=0;i<=4;i++){const v=mx/1.1*i/4;h+=`<line x1="44" x2="${W}" y1="${yy(v)}" y2="${yy(v)}" stroke="var(--gl)"/><text x="38" y="${yy(v)+4}" text-anchor="end">${U.met==='t'?'$'+v.toFixed(0):m$(v)}</text>`;}
+ const fm=U.met==='t'?pt:m$;c.forEach((v,i)=>{const s=v[0]+v[1]+v[2],on=i>=F.a&&i<=F.b;let b=0;h+=`<g data-mo="${i}" style="cursor:pointer" opacity="${on?1:.3}" ${tip(`${MN[i]} ${Y}: ${fm(s)}${U.met==='t'?'/t':''}\nBase ${fm(v[0])} · Fuel ${fm(v[1])} · Accessorials ${fm(v[2])}\n${Y-1}: ${fm(l[i])}\nClick to look at this month only`)}><rect x="${x(i)}" y="0" width="${bw}" height="${H}" fill="transparent"/>`;['var(--b)','var(--f)','var(--a)'].forEach((cc,j)=>{if(v[j]>0){const y1=yy(b+v[j]),y0=yy(b);h+=`<rect x="${x(i)+bw/2-13}" y="${y1+1}" width="26" height="${Math.max(0,y0-y1-1)}" fill="${cc}"/>`;b+=v[j];}});h+=`<text x="${x(i)+bw/2}" y="${H-6}" text-anchor="middle">${MN[i]}</text>${s?`<text class="st" x="${x(i)+bw/2}" y="${yy(s)-6}" text-anchor="middle" style="font-size:11.5px">${U.met==='t'?s.toFixed(1):m$(s)}</text>`:''}</g>`;});
+ h+=l.map((v,i)=>v?`<line x1="${x(i)+bw/2-20}" x2="${x(i)+bw/2+20}" y1="${yy(v)}" y2="${yy(v)}" stroke="var(--tx)" stroke-width="2.5"/>`:'').join('');
+ const s=(a,k,o)=>`<div class="seg">${o.map(q=>`<button data-u="${k}" data-v="${q[0]}" class="${U[k]===q[0]?'on':''}">${q[1]}</button>`).join('')}</div>`;
+ return`<div class="hd"><h2>Month by month</h2><div style="display:flex;gap:8px;flex-wrap:wrap">${s(0,'mt',[['lm','Last mile'],['tr','Rail transfers']])}${s(0,'met',[['t','$/t'],['d','Dollars']])}</div></div><div class="lg"><span><i style="background:var(--b)"></i>Base</span><span><i style="background:var(--f)"></i>Fuel surcharge</span><span><i style="background:var(--a)"></i>Accessorials</span><span><i style="background:var(--tx);height:3px;width:16px;vertical-align:4px"></i>Same month ${Y-1}</span></div>${rl&&!C.railOn?'<p class="note">Rail transfers do not apply to this filter.</p>':`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Monthly freight by component">${h}</svg>`}`;}
+const LK=w=>w[1]+'|'+w[2]+'|'+w[4]+'|'+w[12];
+function eff(){const a=grp(C.r[0],LK),b=grp(C.r[1],LK),e={b:0,f:0,a:0,L:new Map()};for(const[k,z]of b){const q=a.get(k);if(!q||!q.t)continue;const r={b:z.b-z.t*q.b/q.t,f:z.f-z.t*q.f/q.t,a:z.a-z.t*q.a/q.t,z,q};e.b+=r.b;e.f+=r.f;e.a+=r.a;e.L.set(k,r);}return e;}
+function bridge(x,y){if(!x.t||!y.t)return'<h2>What moved the last-mile $/t</h2><p class="note">No shipments the year before to compare with in this filter.</p>';const e=eff(),p0=tot(y)/y.t,p1=tot(x)/x.t,s=[e.b/x.t,e.f/x.t,e.a/x.t],mix=p1-p0-s[0]-s[1]-s[2];const it=[[Y-1,p0,1],['Base rates',s[0],0,'var(--b)'],['Fuel surcharge',s[1],0,'var(--f)'],['Accessorials',s[2],0,'var(--a)'],['Lane mix',mix,0,'var(--gr)'],[Y,p1,1]];let r=0,lv=[];it.forEach(q=>{const a=q[2]?0:r;r=q[2]?q[1]:r+q[1];lv.push([a,r]);});const vals=lv.flat().filter(v=>v>0),lo=Math.max(0,Math.min(...vals)*.86),hi=Math.max(...vals)*1.03,W=760,H=190,yy=v=>H-30-(Math.max(v,lo)-lo)/(hi-lo)*(H-58),bw=W/6;let h='';it.forEach((q,i)=>{const[a,b]=lv[i],t=yy(Math.max(a,b)),d=Math.max(2,yy(Math.min(a,b))-t);h+=`<rect x="${i*bw+18}" y="${t}" width="${bw-36}" height="${d}" rx="3" fill="${q[2]?'var(--tot)':q[3]}"/>`+(i<5?`<line x1="${(i+1)*bw-18}" x2="${(i+1)*bw+18}" y1="${yy(b)}" y2="${yy(b)}" stroke="var(--dim)" stroke-dasharray="3 3"/>`:'')+`<text class="st" x="${(i+.5)*bw}" y="${t-7}" text-anchor="middle" style="font-size:14px">${q[2]?pt(q[1]):(q[1]>=0?'+':'')+pt(q[1])}</text><text x="${(i+.5)*bw}" y="${H-10}" text-anchor="middle" style="font-size:13px">${q[0]}</text>`;});
+ return`<div class="hd"><h2>What moved the last-mile $/t</h2><span class="note">Miles per ton: ${Math.round(y.mi/y.t)} → ${Math.round(x.mi/x.t)}. The scale starts at ${pt(lo)}.</span></div><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Bridge of cost per ton, year on year">${h}</svg>`;}
+const DM={site:['Site',w=>w[1],k=>D.O[k][1],w=>w[2],k=>pn(k)],st:['Ship-to',w=>w[2],k=>pn(k),w=>w[1],k=>'from '+D.O[k][1]],car:['Carrier',w=>w[3],k=>D.V[k],w=>w[2],k=>pn(k)],cty:['County',w=>D.P[w[2]][3],k=>k,w=>w[2],k=>pn(k)]};
+function rank(){const d=DM[U.dim],g=[...grp(C.r[1],d[1])].sort((a,b)=>tot(b[1])-tot(a[1])),l=grp(C.r[0],d[1]),mx=g.length?tot(g[0][1]):1,T=tot(sum(C.r[1]))||1;const row=(z,q,nm,cl,k,bm)=>`<tr class="${cl}" ${k!=null?`data-op="${esc(k)}"`:''}><td>${nm}</td><td><div class="mb">${[['var(--b)',z.b],['var(--f)',z.f],['var(--a)',z.a]].map(s=>`<i style="width:${Math.max(0,s[1])/bm*100}%;background:${s[0]}"></i>`).join('')}</div></td><td><b>${m$(tot(z))}</b></td><td>${(tot(z)/T*100).toFixed(1)}%</td><td>${n0(z.t)}</td><td>${Math.round(z.mi/z.t)||0}</td><td>${pt(z.b/z.t)}</td><td>${pt(z.f/z.t)}</td><td>${pt(z.a/z.t)}</td><td><b>${pt(tot(z)/z.t)}</b></td><td>${q&&q.t?`<span class="${tot(z)/z.t>tot(q)/q.t?'up':'dn'}">${(tot(z)/z.t>=tot(q)/q.t?'+':'')+pt(tot(z)/z.t-tot(q)/q.t)}</span>`:'new'}</td></tr>`;
+ let h='';const N=U.shown;for(const[k,z]of g.slice(0,N)){const op=String(U.open)===String(k);h+=row(z,l.get(k),`<button class="x" aria-label="Open detail">${op?'▾':'▸'}</button> ${U.dim==='cty'?`<b>${esc(d[2](k))}</b>`:`<button class="nm" data-flt="${esc(k)}" title="Filter the whole page">${esc(d[2](k))}</button>`}`,'c'+(op?' on':''),k,mx);if(op){const s=C.r[1].filter(w=>String(d[1](w))===String(k)),sl=grp(C.r[0].filter(w=>String(d[1](w))===String(k)),d[3]);[...grp(s,d[3])].sort((a,b)=>tot(b[1])-tot(a[1])).slice(0,8).forEach(([c,y])=>h+=row(y,sl.get(c),esc(d[4](c)),'ch',null,mx));}}
+ return`<div class="hd"><h2>Where the money goes</h2><div class="seg">${Object.entries(DM).map(([k,v])=>`<button data-u="dim" data-v="${k}" class="${U.dim===k?'on':''}">${v[0]}</button>`).join('')}</div></div><div class="wrap"><table><tr><th>${d[0]}</th><th style="text-align:left">Base, fuel, accessorials</th><th>Paid</th><th>Share</th><th>Tons</th><th>Miles</th><th>Base/t</th><th>Fuel/t</th><th>Acc/t</th><th>Total/t</th><th>vs ${Y-1}</th></tr>${h||'<tr><td>No shipments in this filter.</td></tr>'}</table></div>${g.length>N?`<button class="btn" data-more style="margin-top:10px">Show more (${g.length-N} left)</button>`:''}`;}
+const cn=c=>(D.O.find(o=>o[0]===c)||[])[1]||c;
+function trips(){let h='',mx=0,q=[];[...new Set(C.rail[1].map(w=>w[2]))].forEach(c=>{const r=sumR(C.rail[1].filter(w=>w[2]===c)),l=sum(C.r[1].filter(w=>D.O[w[1]][0]===c&&w[4]<2));if(r.t&&l.t)q.push([c,tot(r)/r.t,tot(l)/l.t,r,l]);});q.sort((a,b)=>b[1]+b[2]-a[1]-a[2]);mx=Math.max(...q.map(v=>v[1]+v[2]),1);q.forEach(v=>h+=`<div class="trip"><button class="nm" data-siteb="${v[0]}">${esc(cn(v[0]))}</button><div class="p"><span style="width:${v[1]/mx*100}%;background:var(--r);border-radius:4px 0 0 4px" ${tip(`Rail transfer ${pt(v[1])}/t\n${n0(v[3].t)} t moved in`)}>Rail ${pt(v[1])}</span><span style="width:${v[2]/mx*100}%;background:var(--nav);border-radius:0 4px 4px 0" ${tip(`Last mile ${pt(v[2])}/t\n${n0(v[4].t)} t delivered with freight paid by us`)}>Truck ${pt(v[2])}</span></div><b>${pt(v[1]+v[2])}</b></div>`);return`<div class="hd"><h2>Full trip through a terminal, cement $/t</h2></div>${h||'<p class="note">No terminal trip in this filter.</p>'}<div class="note">Indicative: it adds two averages. The truck part covers only the loads whose freight we paid.</div>`;}
+function rail(){const g=new Map(),l=new Map();C.rail.forEach((r,y)=>r.forEach(w=>{const m=y?g:l,k=w[1]+'|'+w[2];addR(m.get(k)||m.set(k,Z()).get(k),w);}));let h='';[...g].sort((a,b)=>tot(b[1])-tot(a[1])).forEach(([k,z])=>{const[a,b]=k.split('|'),q=l.get(k),d=q?tot(z)/z.t-tot(q)/q.t:null;h+=`<tr><td>${esc(cn(a))} → ${esc(cn(b))}</td><td>${n0(z.n)}</td><td>${n0(z.t)}</td><td>${pt(z.b/z.t)}</td><td>${pt(z.f/z.t)}</td><td><b>${pt(tot(z)/z.t)}</b></td><td>${d==null?'new':`<span class="${d>0?'up':'dn'}">${d>=0?'+':''}${pt(d)}</span>`}</td><td><b>${m$(tot(z))}</b></td></tr>`;});return`<div class="hd"><h2>Rail transfers by lane</h2></div><div class="wrap"><table><tr><th>Lane</th><th>Cars</th><th>Tons</th><th>Base/t</th><th>Fuel/t</th><th>Total/t</th><th>vs ${Y-1}</th><th>Paid</th></tr>${h||'<tr><td>Rail transfers do not apply to this filter.</td></tr>'}</table></div>`;}
+/* drill-downs */
+const OD={st:['Ship-to',2,k=>pn(k)],car:['Carrier',3,k=>D.V[k]],site:['Site',1,k=>D.O[k][1]]};
+const chips=()=>{const c=[per()];if(F.site)c.push(cn(F.site));if(F.fam!=='')c.push(D.F[F.fam]);if(F.car!=='')c.push(D.V[F.car]);if(F.int!=='')c.push(F.int==1?'Internal':'External');if(F.st!=='')c.push(pn(F.st));return c.map(esc).join(' · ');};
+const dh=t=>`<div class="dh"><div><h2>${t}</h2><span class="note">${chips()}</span></div><button class="btn" data-x>Close</button></div>`;
+function drawer(){const b=$('#dwb'),sc=b.scrollTop;b.innerHTML=U.dr==='acc'?acc():U.dr==='fsc'?fsc():base();$('#dw').style.top=Math.max(0,$('.bar').getBoundingClientRect().bottom)+'px';document.body.style.overflow='hidden';$('#dw').classList.add('o');b.scrollTop=sc;}
+const dn=d=>MN[+d.slice(5,7)-1]+' '+ +d.slice(8,10)+', '+d.slice(0,4),SW=()=>'since '+dn(D.from||D.last);
+function acc(){const inP=m=>m>=Y*12+F.a&&m<=Y*12+F.b,A=D.A.filter(w=>inP(w[0])&&ok(w[1],w[2],w[3],w[4])),SL=D.SL.filter(w=>inP(w[0])&&ok(w[1],w[2],w[3],w[4])),o=OD[U.od],x=sum(C.r[1]);const rs=D.RS.map((n,i)=>[i,n,0,new Set()]);A.forEach(w=>{rs[w[5]][2]+=w[6];rs[w[5]][3].add(w[7]);});rs.sort((a,b)=>b[2]-a[2]);const mx=Math.max(...rs.map(r=>r[2]),1),sapT=rs.reduce((s,r)=>s+r[2],0);
+ let R=new Map();const g=k=>R.get(k)||R.set(k,{a:0,h:0,n:0,t:0,r:Array(7).fill(0)}).get(k);if(U.rs==null)C.r[1].forEach(w=>{const z=g(w[o[1]]);z.a+=w[9];z.h+=w[11];z.n+=w[5];z.t+=w[6];});else{SL.forEach(w=>{const z=g(w[o[1]]);z.n+=w[5];z.t+=w[6];});const se=new Set();A.filter(w=>w[5]===U.rs).forEach(w=>{const z=g(w[o[1]]);z.a+=w[6];if(!se.has(w[7])){se.add(w[7]);z.h++;}});}
+ A.forEach(w=>{const z=R.get(w[o[1]]);if(z)z.r[w[5]]+=w[6];});let ta=0,tt=0;R.forEach(z=>{ta+=z.a;tt+=z.t;});const av=tt?ta/tt:0;const Q=[...R].filter(z=>z[1].a>0).map(([k,z])=>[k,z,z.a-av*z.t]).sort((a,b)=>b[1].a-a[1].a),qm=Q.length?Q[0][1].a:1,top5=Q.slice(0,5).reduce((s,q)=>s+q[1].a,0);
+ const rows=Q.slice(0,12).map(([k,z,e])=>{const tr=z.r.indexOf(Math.max(...z.r));return`<tr class="c ${String(U.off)===String(k)?'on':''}" data-off="${k}"><td><b>${esc(o[2](k))}</b></td><td><div class="mb"><i style="width:${z.a/qm*100}%;background:var(--a)"></i></div></td><td><b>${m$(z.a)}</b></td><td>${(z.a/(ta||1)*100).toFixed(1)}%</td><td>${z.n?(z.h/z.n*100).toFixed(0):0}%</td><td>${pt(z.a/Math.max(1,z.h))}</td><td>${z.t?pt(z.a/z.t):'–'}</td><td><span class="${e>0?'up':'dn'}">${e>0?'+':''}${m$(e)}</span></td><td style="text-align:left">${U.rs!=null?esc(D.RS[U.rs]):z.r[tr]>0?esc(D.RS[tr]):'–'}</td></tr>`;}).join('');
+ let det='';if(U.off!=null){const z=A.filter(w=>w[o[1]]==U.off&&(U.rs==null||w[5]===U.rs)),oth=U.od==='st'?'car':'st',oo=OD[oth],b=new Map();z.forEach(w=>b.set(w[oo[1]],(b.get(w[oo[1]])||0)+w[6]));const wd=Array(7).fill(0);z.forEach(w=>wd[new Date(w[8]+'T12:00').getDay()]+=w[6]);const wm=Math.max(...wd,1);const bt=[...b].sort((a,c)=>c[1]-a[1]).slice(0,6),bm=bt.length?Math.max(bt[0][1],1):1;
+ det=`<div class="card"><div class="hd"><h2>${esc(o[2](U.off))}: ${m$(z.reduce((s,w)=>s+w[6],0))} on ${n0(new Set(z.map(w=>w[7])).size)} loads ${SW()}</h2><button class="btn" data-fo>Filter the whole page to this</button></div><div class="two"><div><div class="note">By ${oo[0].toLowerCase()}</div>${bt.map(q=>`<div class="rs"><span>${esc(oo[2](q[0]))}</span><i style="width:${Math.max(0,q[1])/bm*100}%"></i><span>${m$(q[1])}</span></div>`).join('')||'<p class="note">No SAP detail in this period.</p>'}</div><div><div class="note">By day of the week</div>${['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map((n,i)=>`<div class="rs" style="padding:3px 8px"><span>${n}</span><i style="width:${Math.max(0,wd[i])/wm*100}%"></i><span>${m$(wd[i])}</span></div>`).join('')}</div></div><h2 style="margin:14px 0 4px">Most expensive loads</h2><div class="wrap"><table><tr><th>Reason</th><th>Ship date</th><th>Shipment</th><th style="text-align:left">Site</th><th style="text-align:left">Ship-to</th><th style="text-align:left">Carrier</th><th>Truck</th><th>Charge</th></tr>${z.sort((a,c)=>c[6]-a[6]).slice(0,10).map(w=>`<tr><td>${esc(D.RS[w[5]])}</td><td>${w[8]}</td><td>${esc(w[7])}</td><td style="text-align:left">${esc(D.O[w[1]][1])}</td><td style="text-align:left">${esc(pn(w[2]))}</td><td style="text-align:left">${esc(D.V[w[3]])}</td><td>${esc(w[9])}</td><td><b>${pt(w[6])}</b></td></tr>`).join('')}</table></div></div>`;}
+ return dh('Accessorials: who and why')+`<div class="two"><div class="card"><div class="hd"><h2>Why: reasons</h2><span class="note">${m$(sapT)} from SAP, loads ${SW()}</span></div>${sapT?rs.map(r=>`<button class="rs ${U.rs===r[0]?'on':''}" data-rs="${r[0]}" aria-pressed="${U.rs===r[0]}"><span>${esc(r[1])}</span><i style="width:${Math.max(0,r[2])/mx*100}%"></i><span>${m$(r[2])} · ${n0(r[3].size)} loads</span></button>`).join(''):'<p class="note">'+(D.from?'SAP keeps the reasons from '+dn(D.from)+' on. Pick a later period to see them.':'The SAP file with the reasons was not read.')+'</p>'}</div><div class="card"><div class="hd"><h2>When: $/t by month</h2></div>${cols(mon(C.all[1],z=>z.t?z.a/z.t:0,add),mon(C.all[0],z=>z.t?z.a/z.t:0,add),'var(--a)',pt)}</div></div>
+ <div class="card"><div class="hd"><h2>Who: biggest offenders</h2><div class="seg">${Object.entries(OD).map(([k,v])=>`<button data-u="od" data-v="${k}" class="${U.od===k?'on':''}">${v[0]}</button>`).join('')}</div></div><div class="note" style="margin-bottom:6px">${U.rs!=null?esc(D.RS[U.rs])+' only, loads '+SW()+'. ':''}The top five make up ${ta?Math.round(top5/ta*100):0}% of ${m$(ta)}. "Above average" is what they cost beyond the average of ${pt(av)}/t. Click a row for its loads.</div><div class="wrap"><table><tr><th>${o[0]}</th><th></th><th>Paid</th><th>Share</th><th>Loads charged</th><th>Per charged load</th><th>$/t</th><th>Above average</th><th style="text-align:left">Main reason</th></tr>${rows||'<tr><td>No accessorials in this filter.</td></tr>'}</table></div></div>${det}`;}
+function cols(a,b,c,f){const mx=Math.max(...a,...b,.001)*1.15,W=520,H=210,bw=(W-10)/12,yy=v=>H-22-v/mx*(H-40);return`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Monthly values, columns this year and marks the year before">${a.map((v,i)=>`<g ${tip(`${MN[i]} ${Y}: ${f(v)}\n${Y-1}: ${f(b[i])}`)}><rect x="${i*bw}" y="0" width="${bw}" height="${H}" fill="transparent"/><rect x="${i*bw+bw/2-11}" y="${yy(v)}" width="22" height="${H-22-yy(v)}" rx="3" fill="${c}"/><line x1="${i*bw+bw/2-16}" x2="${i*bw+bw/2+16}" y1="${yy(b[i])}" y2="${yy(b[i])}" stroke="var(--tx)" stroke-width="2.5"/><text class="st" style="font-size:11.5px" x="${i*bw+bw/2}" y="${yy(Math.max(v,b[i]))-6}" text-anchor="middle">${f(v).replace('$','')}</text><text x="${i*bw+bw/2}" y="${H-5}" text-anchor="middle">${MN[i]}</text></g>`).join('')}</svg><div class="note">Columns ${Y}, marks ${Y-1}.</div>`;}
+const ln=k=>{const[o,p,f]=k.split('|');return esc(D.O[o][1])+' → '+esc(pn(p))+(f>0?' <span class="note">'+D.F[f].toLowerCase()+'</span>':'');};
+function fsc(){const e=eff(),L=[...e.L].sort((a,b)=>b[1].f-a[1].f).slice(0,15),mx=L.length?Math.max(L[0][1].f,1):1,p=v=>(v*100).toFixed(1)+'%';const bk=[[0,25],[25,50],[50,100],[100,150],[150,999]],bz=bk.map(b=>[b,Z(),Z()]);C.r.forEach((r,y)=>{grp(r,LK).forEach(z=>{const m=z.mi/z.t;bz.find(b=>m<b[0][1])[y?1:2]&&(q=>{q.t+=z.t;q.f+=z.f;q.b+=z.b;})(bz.find(b=>m<b[0][1])[y?1:2]);});});
+ return dh('Fuel surcharge: where it hit')+`<div class="two"><div class="card"><div class="hd"><h2>Fuel as % of base, by month</h2></div>${cols(mon(C.all[1],z=>z.b?z.f/z.b:0,add),mon(C.all[0],z=>z.b?z.f/z.b:0,add),'var(--f)',p)}</div><div class="card"><div class="hd"><h2>By distance</h2></div><table><tr><th>Miles</th><th>Tons</th><th>Fuel/t ${Y}</th><th>Fuel/t ${Y-1}</th><th>Change</th></tr>${bz.map(b=>`<tr><td>${b[0][1]===999?'150+':b[0].join('–')}</td><td>${n0(b[1].t)}</td><td><b>${b[1].t?pt(b[1].f/b[1].t):'–'}</b></td><td>${b[2].t?pt(b[2].f/b[2].t):'–'}</td><td>${b[1].t&&b[2].t?`<span class="${b[1].f/b[1].t>b[2].f/b[2].t?'up':'dn'}">${(b[1].f/b[1].t>=b[2].f/b[2].t?'+':'')+pt(b[1].f/b[1].t-b[2].f/b[2].t)}</span>`:'–'}</td></tr>`).join('')}</table></div></div><div class="card"><div class="hd"><h2>Lanes that paid the most extra fuel</h2><span class="note">Extra = ${Y} tons × the change in that lane's fuel $/t. All lanes: ${m$(e.f)}</span></div><div class="wrap"><table><tr><th>Lane</th><th></th><th>Extra paid</th><th>Tons</th><th>Miles</th><th>Fuel/t ${Y-1}</th><th>Fuel/t ${Y}</th><th>% of base</th></tr>${L.map(([k,r])=>`<tr><td>${ln(k)}</td><td><div class="mb"><i style="width:${Math.max(0,r.f)/mx*100}%;background:var(--f)"></i></div></td><td><b>${m$(r.f)}</b></td><td>${n0(r.z.t)}</td><td>${Math.round(r.z.mi/r.z.t)}</td><td>${pt(r.q.f/r.q.t)}</td><td>${pt(r.z.f/r.z.t)}</td><td>${p(r.z.f/r.z.b)}</td></tr>`).join('')||'<tr><td>No lane ran in both years in this filter.</td></tr>'}</table></div></div>`;}
+let FIT;function fit(){if(FIT)return FIT;let s=[0,0,0,0,0];for(const w of YD.W)if(cur(w)&&w[10]>0&&w[6]>0){const x=w[10]/w[6],y=w[7]/w[6],t=w[6];s[0]+=t;s[1]+=t*x;s[2]+=t*y;s[3]+=t*x*x;s[4]+=t*x*y;}const m=(s[0]*s[4]-s[1]*s[2])/(s[0]*s[3]-s[1]*s[1]);return FIT=[(s[2]-m*s[1])/s[0],m];}
+function base(){const[c,m]=fit(),L=[...grp(C.r[1],LK)].filter(l=>l[1].t>0&&l[1].mi>0).map(([k,z])=>{const mi=z.mi/z.t,e=c+m*mi;return[k,z,mi,z.b/z.t,(z.b/z.t-e)*z.t,e];}),W=1080,H=380,mxX=Math.max(...L.map(l=>l[2]),50)*1.03,mxY=Math.max(...L.map(l=>l[3]),10)*1.05,xx=v=>46+v/mxX*(W-60),yy=v=>H-34-v/mxY*(H-48),mt=Math.max(...L.map(l=>l[1].b),1);let h='';for(let i=0;i<=4;i++){h+=`<line x1="46" x2="${W}" y1="${yy(mxY*i/4)}" y2="${yy(mxY*i/4)}" stroke="var(--gl)"/><text x="40" y="${yy(mxY*i/4)+4}" text-anchor="end">$${(mxY*i/4).toFixed(0)}</text><text x="${xx(mxX*i/4)}" y="${H-14}" text-anchor="middle">${Math.round(mxX*i/4)} mi</text>`;}
+ L.sort((a,b)=>b[1].b-a[1].b).forEach(l=>h+=`<circle cx="${xx(l[2]).toFixed(1)}" cy="${yy(l[3]).toFixed(1)}" r="${(3+13*Math.sqrt(l[1].b/mt)).toFixed(1)}" fill="${l[4]>0?'var(--up)':'var(--b)'}" fill-opacity=".5" stroke="var(--sf)" ${tip(`${D.O[l[0].split('|')[0]][1]} → ${pn(l[0].split('|')[1])}\n${pt(l[3])}/t base at ${Math.round(l[2])} mi · line says ${pt(l[5])}\n${l[4]>0?'Above':'Below'} by ${m$(Math.abs(l[4]))}`)}/>`);h+=`<line x1="${xx(0)}" x2="${xx(mxX)}" y1="${yy(c)}" y2="${yy(Math.min(mxY,c+m*mxX))}" stroke="var(--tx)" stroke-width="2" stroke-dasharray="6 4"/>`;
+ const Q=L.filter(l=>l[4]>0).sort((a,b)=>b[4]-a[4]).slice(0,15),q0=Q.length?Q[0][4]:1;return dh('Base: lanes above the network line')+`<div class="card"><div class="hd"><h2>Base $/t against distance, one dot per lane</h2><div class="lg"><span><i style="background:color-mix(in srgb,var(--up) 55%,var(--sf))"></i>Above the line</span><span><i style="background:color-mix(in srgb,var(--b) 55%,var(--sf))"></i>Below</span></div></div><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Base rate per ton against miles by lane">${h}</svg><div class="note">Network line for ${Y}: ${pt(c)} + ${pt(m)} per mile. Dot size is base paid. Lanes under 10 miles pay a minimum, so they tend to sit above it.</div></div><div class="card"><div class="hd"><h2>Lanes that cost the most above the line</h2></div><div class="wrap"><table><tr><th>Lane</th><th></th><th>Above the line</th><th>Tons</th><th>Miles</th><th>Base/t</th><th>Line says</th><th>Gap/t</th></tr>${Q.map(l=>`<tr><td>${ln(l[0])}</td><td><div class="mb"><i style="width:${l[4]/q0*100}%;background:var(--up)"></i></div></td><td><b>${m$(l[4])}</b></td><td>${n0(l[1].t)}</td><td>${Math.round(l[2])}</td><td>${pt(l[3])}</td><td>${pt(l[5])}</td><td>+${pt(l[4]/l[1].t)}</td></tr>`).join('')||'<tr><td>No lane is above the line in this filter.</td></tr>'}</table></div></div>`;}
+/* controls */
+const op=(v,t)=>`<option value="${esc(v)}">${esc(t)}</option>`;
+const FILL=()=>{const act=new Map();D.W.forEach(w=>act.set(w[2],(act.get(w[2])||0)+w[7]));SL=[...act].sort((a,b)=>b[1]-a[1]).map(x=>x[0]);$('#stl').innerHTML=SL.map(p=>`<option value="${esc(sn(p))}">`).join('');SI=new Map(SL.map(p=>[sn(p),p]));
+$('#fam').innerHTML=op('','All products')+D.F.map((f,i)=>op(i,f)).join('');$('#int').innerHTML=op('','Internal + external')+op(1,'Internal plants')+op(0,'External customers');const vs=new Set(D.W.map(w=>w[3]));$('#car').innerHTML=op('','All carriers')+D.V.map((v,i)=>[v,i]).filter(v=>vs.has(v[1])).sort((a,b)=>a[0].localeCompare(b[0])).map(v=>op(v[1],v[0])).join('');};
+let SL=[],SI=new Map();const sn=p=>pn(p)+' · '+D.P[p][0];
+function pers(){const g=D.years.filter(y=>D.years.includes(y-1)||y===Y).map(y=>{const m=y===MY?+D.last.slice(4,6)-1:11,o=[op(y+'-0-'+m,y===MY&&!(m===11&&LD===31)?y+' to '+MN[m]+' '+LD:''+y)];if(m>2)o.push(op(`${y}-${m-2}-${m}`,'Last 3 months'));if(m>5)o.push(op(`${y}-${m-5}-${m}`,'Last 6 months'));for(let i=m;i>=0;i--)o.push(op(`${y}-${i}-${i}`,MN[i]));return`<optgroup label="${y}">${o.join('')}</optgroup>`;});$('#per').innerHTML=g.join('');}
+function sync(){$('#site').innerHTML=op('','All origins')+D.O.filter(o=>o[0]===F.site||(o[5]?inS(o[0],1):!FL.site||FL.buy.length)).sort((a,b)=>a[2].localeCompare(b[2])||a[1].localeCompare(b[1])).map(o=>op(o[0],o[1])).join('');['site','fam','car','int'].forEach(k=>{const e=$('#'+k);e.value=F[k];e.classList.toggle('on',F[k]!=='');});pers();const p=$('#per');p.value=Y+'-'+F.a+'-'+F.b;p.classList.toggle('on',!(F.a===0&&F.b===ML));frBar();const s=$('#st');s.value=F.st===''?'':sn(F.st);s.classList.toggle('on',F.st!=='');}
+const go=()=>{U.shown=8;Object.assign(API.ui,{F,Y});render();};
+$('#per').onchange=e=>{const v=e.target.value.split('-').map(Number);if(v[0]!==Y)setY(v[0]);F.a=v[1];F.b=v[2];go();};['site','fam','car','int'].forEach(k=>$('#'+k).onchange=e=>{F[k]=e.target.value;go();});$('#upd').onclick=()=>API.click();$('#st').onchange=e=>{const v=e.target.value.trim();if(!v)F.st='';else if(SI.has(v))F.st=SI.get(v);else{const h=SL.find(p=>sn(p).toLowerCase().includes(v.toLowerCase()));if(h!=null)F.st=h;}go();};$('#clr').onclick=()=>{setY(YR());F=F0();U.open=U.off=U.rs=null;go();};
+const close=()=>{U.dr=null;document.body.style.overflow='';$('#dw').classList.remove('o');};
+document.addEventListener('click',e=>{const t=e.target.closest('[data-x],[data-fo],[data-rs],[data-off],[data-u],[data-dr],[data-flt],[data-more],[data-siteb],[data-site],[data-st],[data-mo],[data-op]');if(!t){if(e.target.id==='dw')close();return;}const d=t.dataset;
+ if('x'in d)return close();if('fo'in d){const k=U.od;F[k==='site'?'site':k]=k==='site'?D.O[U.off][0]:U.off;close();return go();}if(d.rs!=null){U.rs=U.rs===+d.rs?null:+d.rs;return drawer();}if(d.off!=null){U.off=U.off===+d.off?null:+d.off;return drawer();}
+ if(d.u){U[d.u]=d.v;if(d.u==='dim'){U.open=null;U.shown=8;}if(d.u==='od'){U.off=null;return drawer();}return render();}if(d.dr){U.dr=d.dr;U.off=null;$('#dwb').scrollTop=0;drawer();return $('[data-x]').focus();}
+ if(d.flt!=null){const k=U.dim;F[k]=k==='site'?D.O[d.flt][0]:+d.flt;U.open=null;return go();}if('more'in d){U.shown+=20;return render();}if(d.siteb){F.site=d.siteb;return go();}if(d.site){F.site=F.site===d.site?'':d.site;return go();}if(d.st!=null){F.st=F.st===+d.st?'':+d.st;return go();}if(d.mo!=null){const m=+d.mo;if(m>ML)return;if(F.a===m&&F.b===m){F.a=0;F.b=ML;}else F.a=F.b=m;return go();}if(d.op!=null){U.open=String(U.open)===d.op?null:d.op;return render();}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')close();});
+document.addEventListener('mousemove',e=>{const t=e.target.closest?.('[data-tip]'),T=$('#tip');if(!t){T.style.display='none';return;}T.textContent=t.dataset.tip;T.style.display='block';const r=T.getBoundingClientRect();T.style.left=Math.min(e.clientX+14,innerWidth-r.width-8)+'px';T.style.top=(e.clientY+r.height+20>innerHeight?e.clientY-r.height-10:e.clientY+14)+'px';});
+// the Roll calls these: new data, a new shared filter, or progress of a read
+window.frBar=()=>{const s=API.state(),i=$('#inf');i.innerHTML=s.busy?esc(s.busy)+'…':(s.err?`<b>${esc(s.err)}</b> `:'')+'Data to '+dn(D.last.slice(0,4)+'-'+D.last.slice(4,6)+'-'+D.last.slice(6))+(D.notes.length?`<br><b>${esc(D.notes.join('. '))}</b>`:'');i.title='Files read '+D.read.slice(0,16);$('#upd').disabled=!!s.busy;};
+// in the first weeks of a year there is nothing to judge yet: the page opens on the year before
+const YR=()=>+D.last.slice(4,6)===1&&LD<25&&D.years.includes(MY-1)?MY-1:MY;
+window.frShow=()=>{const n=API.data();FL=API.flt();if(n!==D){const o=D,k=F&&o?{car:F.car===''?'':o.V[F.car],st:F.st===''?'':o.P[F.st][0]}:null;D=n;MY=+D.last.slice(0,4);LD=+D.last.slice(6);if(F){if(k){F.car=k.car===''?'':(x=>x<0?'':x)(D.V.indexOf(k.car));F.st=k.st===''?'':(x=>x<0?'':x)(D.P.findIndex(p=>p[0]===k.st));}}
+  setY(Y||YR());if(!F)F=F0();F.b=Math.min(F.b,ML);F.a=Math.min(F.a,F.b);U.open=U.off=null;FILL();}render();};
+if(API.ui.F&&API.ui.D===API.data()){D=null;Y=API.ui.Y;F={...API.ui.F};}API.ui.D=API.data();
+document.addEventListener('click',()=>{try{parent.document.body.click();}catch(e){}});
+frShow();
 </wr-script>
 </script>
 <!-- Shell of the phone (lite) page of the Weekly Network Report: styles and three placeholders that _wrLitePage() fills. No script goes into the file. -->
