@@ -1848,7 +1848,7 @@ html[data-ui="panorama"] body.pn-side #pano-side{display:flex;flex-direction:col
 #logical-view{overflow:auto;background:var(--bg)}
 .lc-in{padding:0 22px 22px}
 .lc-bar{display:flex;gap:8px;align-items:center;margin-bottom:10px;font:400 14px var(--pano-font);color:var(--text-dim)}
-.lc-box{background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.lc-box{background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow-x:auto;overflow-y:hidden}
 .lc-box svg{display:block}.lc-box text{font-family:var(--pano-font);fill:var(--text-bright)}
 .lc-box .dim{fill:var(--text-dim)}.lc-box .on-b{fill:#fff;font-weight:700}
 .lc-box [onclick]{cursor:pointer}.lc-box [onclick]:hover .hv{stroke:var(--blue);stroke-width:2}
@@ -6070,6 +6070,8 @@ function renderSiloXferRegister(){
     });
   });
   box.innerHTML=h+`</tbody></table>`;
+  // Panorama: the same timeline as the Logistics page, above the list
+  if(_isPano()&&S.view==='schedules'&&S.activeSchedTab==='silo'){ const d=document.createElement('div'); d.id='silo-xfer-cal'; d.style.marginBottom='16px'; box.prepend(d); if(!_lcPage(d,{trucks:links.filter(_slValid).sort((a,b)=>(_elFac(getEl(a.from_silo_id))===_elFac(getEl(a.to_silo_id)))-(_elFac(getEl(b.from_silo_id))===_elFac(getEl(b.to_silo_id)))),w:Math.min(d.clientWidth,(box.closest('.view')||box).clientWidth)})) d.remove(); }
 }
 
 // ═══════════════════════════════════════════════════════
@@ -18392,6 +18394,7 @@ function rpRenderCharts(){
   section.style.display='';
 
   const {startDay,endDay}=rpGetRange();
+  if(_lcPage(inner,{trains:1,load:1},startDay,endDay)) return;
   const days=[]; for(let d=startDay;d<=endDay;d++) days.push(d);
   const labels=days.map(d=>rpDayDate(d).slice(5));
   const chartBuilders=[];
@@ -18801,6 +18804,8 @@ function vpRenderCharts(){
   section.style.display='';
 
   const {startDay,endDay}=vpGetRange();
+  inner.style.display='grid';
+  if(_isPano()){ inner.style.display='block'; if(_lcPage(inner,{ships:1},startDay,endDay)) return; inner.style.display='grid'; }
   const days=[]; for(let d=startDay;d<=endDay;d++) days.push(d);
   const labels=days.map(d=>vpDayDate(d).slice(5));
 
@@ -20188,6 +20193,7 @@ async function runSimulation(){
     if(S.view==='supply') renderSupplyView();
     if(S.view==='today') renderToday();
     if(S.view==='logical') renderLogiCal();
+    if(S.view==='schedules'&&S.activeSchedTab==='silo'&&_isPano()) renderSiloXferRegister();
     _panoSync();
     document.getElementById('mode-lbl').textContent='Planning';
     document.getElementById('sim-date-lbl').textContent=`Day ${effectiveHorizon} / ${effectiveHorizon}`;
@@ -36014,50 +36020,76 @@ document.addEventListener('click',e=>{
 },true);
 
 // ── Logistics calendar: ships, trains and the silos they fill, on one set of dates ──
-function renderLogiCal(){
-  const v=_pnId('logical-view'); if(!v) return; const M=_pnM();
+// The Vessel, Rail and Truck pages draw their own part of it (_lcPage) over their own time frame.
+function renderLogiCal(){ const v=_pnId('logical-view'); if(v) _lcDraw(v,{ships:1,trains:1,load:1}); }
+// Panorama only; false = the page keeps its Classic charts (also when the simulation does not reach today)
+function _lcPage(v,opt,startDay,endDay){
+  if(!_isPano()||!v) return false; const M=_pnM(); if(!M) return false;
+  const A=startDay==null?-7:startDay-1-M.T, B=endDay==null?Math.min(PN.days,M.H):endDay-1-M.T; if(!(B>=A)) return false;
+  _lcDraw(v,{...opt,page:1,A,B}); return true;
+}
+let _lcRsz=0; window.addEventListener('resize',()=>{ clearTimeout(_lcRsz); _lcRsz=setTimeout(()=>{ if(!_isPano()||S.view!=='schedules') return; const t=S.activeSchedTab, w=innerWidth; if(w===PN.lcW) return; PN.lcW=w; if(t==='vessels') vpRenderCharts(); else if(t==='rail') rpRenderCharts(); else if(t==='silo') renderSiloXferRegister(); },200); });
+function _lcDraw(v,opt){
+  const M=_pnM();
   if(!M){ v.innerHTML='<div class="lc-in"><div class="td-empty"><h2>No simulation yet</h2><p>The calendar draws the ships and trains of the last simulation.</p><button class="pn-btn pri" onclick="runSimulation()">Run simulation</button></div></div>'; return; }
-  const r=M.r, T=M.T, A=-2, B=Math.min(PN.days,M.H), L=206, W=Math.max(820,v.clientWidth-46), cw=(W-L-8)/(B-A+1), X=i=>L+(i-A)*cw, q=_pnScope(M), fs=fltFacIdSet(); PN.ships={};
+  const pg=!!opt.page, ps=fltAllowedProdIds(), okP=p=>!ps||ps.has(_pidCanon(p)), wid='lc-w-'+(v.id||'x');
+  const r=M.r, T=M.T, A=pg?opt.A:-2, B=pg?opt.B:Math.min(PN.days,M.H), now=A<=0&&B>=0, L=206, W=Math.max(700,(opt.w||v.clientWidth)-(pg?2:46)), cw=(W-L-8)/(B-A+1), X=i=>L+(i-A)*cw, q=_pnScope(M), fs=fltFacIdSet(); if(opt.ships) PN.ships={};
   let y=0; const o=[], txt=(x,yy,s,a='')=>o.push(`<text x="${(+x).toFixed(1)}" y="${yy}" ${a}>${esc(String(s))}</text>`);
   const lab=(t,s,yy)=>{ txt(16,yy,t,'font-size="14" font-weight="650"'); if(s) txt(16,yy+17,s,'font-size="12.5" class="dim"'); };
   const day=i=>{ const d=new Date(); d.setHours(12,0,0,0); d.setDate(d.getDate()+i); return d; };
   const title=t=>{ if(y>52) o.push(`<line x1="0" x2="${W}" y1="${y+6}" y2="${y+6}" stroke="var(--border2)"/>`); txt(16,y+32,t,'font-size="16.5" font-weight="700"');  y+=46; };
-  const silo=g=>{ const top=y+6, h=44, base=top+h, a=[]; for(let i=A;i<=B;i++) a.push(T+i>=0?g.stock(i):0); const mx=Math.max(g.cap,...a,1), Y=q=>base-h*q/mx, col=g.cat==='additive'?'var(--teal)':'var(--blue)', P=a.map((q,j)=>`${(X(A+j)+cw/2).toFixed(1)},${Y(q).toFixed(1)}`);
+  const silo=(g,name)=>{ const top=y+6, h=44, base=top+h, a=[]; for(let i=A;i<=B;i++) a.push(T+i>=0?g.stock(i):0); const mx=Math.max(g.cap,...a,1), Y=q=>base-h*q/mx, col=g.cat==='additive'?'var(--teal)':'var(--blue)', P=a.map((q,j)=>`${(X(A+j)+cw/2).toFixed(1)},${Y(q).toFixed(1)}`);
     const big=g.silos.slice().sort((p,q)=>q.cap-p.cap)[0].e.id;
     o.push(`<g onclick="_pnCalSilo(event,'${esc(big)}',${L},${cw},${A})"><title>${esc(g.site+' '+g.prod)}: click a day to see where its stock comes from</title><rect class="hv" x="${L}" y="${top-3}" width="${W-L-8}" height="${h+6}" fill="transparent"/><path d="M${P[0].split(',')[0]},${base}L${P.join('L')}L${P[P.length-1].split(',')[0]},${base}Z" fill="${col}" opacity=".16"/><path d="M${P.join('L')}" fill="none" stroke="${col}" stroke-width="2.2"/>`);
     if(g.cap) o.push(`<line x1="${L}" x2="${W-8}" y1="${Y(g.cap)}" y2="${Y(g.cap)}" stroke="var(--text-dim)" stroke-dasharray="4 3"/>`);
-    for(let i=1;i<=B;i++) if(g.has&&a[i-A]<1){ let j=i; while(j<B&&a[j+1-A]<1) j++; o.push(`<rect x="${X(i)}" y="${base-3}" width="${(j-i+1)*cw}" height="5" fill="var(--red)"/>`); if((j-i+1)*cw>44) txt((X(i)+X(j+1))/2,base-9,'Empty','font-size="13" font-weight="700" text-anchor="middle" style="fill:var(--red)"'); i=j; }
-    o.push('</g>'); lab(_tdCap1(g.prod)+' silo',`${_tdF(g.stock(0))} of ${_tdF(g.cap)} t`,top+19); y+=62; };
-  const chips=(get,cls,tip)=>{ for(let i=A;i<=B;i++){ const n=T+i>=0?Math.round(get(T+i)):0; if(n<1) continue; const w=Math.min(34,Math.max(19,cw-3)), x=X(i)+cw/2; o.push(`<g><title>${n} ${tip} on ${_tdDate(i)}</title><rect x="${x-w/2}" y="${y}" width="${w}" height="24" rx="5" ${cls==='o'?'fill="none" stroke="var(--text-dim)" stroke-width="1.5"':'fill="var(--pano-nav)" stroke="var(--border2)" stroke-width=".6"'}/>`); txt(x,y+17,n,`font-size="${w<22?11.5:13}" text-anchor="middle" ${cls==='o'?'font-weight="650"':'class="on-b"'}`); o.push('</g>'); } };
+    const fl=pg?g.silos.reduce((t,x)=>t+x.cap*(parseFloat(x.e.props?.critical_floor_pct)||10)/100,0):0; if(fl>0) o.push(`<line x1="${L}" x2="${W-8}" y1="${Y(fl)}" y2="${Y(fl)}" stroke="var(--red)" stroke-width="1.2" stroke-dasharray="2 3" opacity=".7"/>`);
+    for(let i=Math.max(1,A);i<=B;i++) if(g.has&&a[i-A]<1){ let j=i; while(j<B&&a[j+1-A]<1) j++; o.push(`<rect x="${X(i)}" y="${base-3}" width="${(j-i+1)*cw}" height="5" fill="var(--red)"/>`); if((j-i+1)*cw>44) txt((X(i)+X(j+1))/2,base-9,'Empty','font-size="13" font-weight="700" text-anchor="middle" style="fill:var(--red)"'); i=j; }
+    o.push('</g>'); lab(name||_tdCap1(g.prod)+' silo',`${_tdF(g.stock(0))} of ${_tdF(g.cap)} t`,top+19); y+=62; };
+  const bars=(yd,tip,op)=>{ const mx=Math.max(...yd); if(mx<1) return; yd.forEach((n,j)=>{ if(n<=0) return; const hh=34*n/mx; o.push(`<rect x="${X(A+j)+(cw>6?1.5:0)}" y="${y+38-hh}" width="${Math.max(1,cw-(cw>6?3:0))}" height="${hh}" rx="${cw>6?2:0}" fill="${op||'var(--amber)'}" opacity="${A+j<0?.4:.8}"><title>${tip(n)} on ${_tdDate(A+j)}</title></rect>`); }); };
+  const chips=(get,cls,tip)=>{ if(cw<10){ const a=[]; for(let i=A;i<=B;i++) a.push(T+i>=0?get(T+i):0); y-=8; bars(a,n=>`${Math.round(n)} ${tip}`,'var(--pano-nav)'); y+=8; return; }
+    for(let i=A;i<=B;i++){ const n=T+i>=0?Math.round(get(T+i)):0; if(n<1) continue; const w=Math.min(34,Math.max(19,cw-3)), x=X(i)+cw/2; o.push(`<g><title>${n} ${tip} on ${_tdDate(i)}</title><rect x="${x-w/2}" y="${y}" width="${w}" height="24" rx="5" ${cls==='o'?'fill="none" stroke="var(--text-dim)" stroke-width="1.5"':'fill="var(--pano-nav)" stroke="var(--border2)" stroke-width=".6"'}/>`); txt(x,y+17,n,`font-size="${w<22?11.5:13}" text-anchor="middle" ${cls==='o'?'font-weight="650"':'class="on-b"'}`); o.push('</g>'); } };
   // heads
   y=52;
   // ships, berth by berth
   const usable=id=>{ const f=(DB.facilities||[]).find(f=>f.id===_elFac(getEl(id))); return f&&f.type!=='purchased'&&!/\/BUY$/.test(f.name)&&(!fs||fs.has(f.id))?f:null; };
-  Object.entries(r.berthVesselHistory||{}).forEach(([bid,h])=>{ const f=usable(bid); if(!f) return; const V={};
+  const live=(f,ids)=>Object.values(M.groups).filter(g=>g.f===f&&ids.has(g.pid)&&okP(g.pid)&&(g.cap||g.stock(0)));
+  // on the ship and train pages, also the silos of that dock that customers draw from while nothing arrives
+  const fed=bid=>{ const x=new Set(); if(pg) rpGetDestSilos(getEl(bid)).forEach(e=>getSiloProducts(e).forEach(p=>{ const g=M.groups[_elFac(getEl(bid))+'|'+_pidCanon(p)]; if(g?.has) x.add(g.pid); })); return x; };
+  if(opt.ships) Object.entries(r.berthVesselHistory||{}).forEach(([bid,h])=>{ const f=usable(bid); if(!f||(pg&&(getEl(bid)?.props?.berth_type||'Ship Berth')!=='Ship Berth')) return; const V={};
     for(let i=A;i<=B;i++){ const b=h?.[T+i]; if(!b) continue; const put=(n,id,s,left)=>{ const k=id||n, z=V[k]=V[k]||{n,id,d:{},b:bid}; z.d[i]=s; if(left!=null) z.left=Object.assign(z.left||{},{[i]:left}); };
       if(b.docked) put(b.docked,b.dockedCallId,b.state==='unloading'?'u':'w',b.dockedLeft); (b.waitingList||[]).forEach(w=>put(w.name,w.vesselCallId||w.callId||w.id,'w')); }
-    const K=Object.entries(V); if(!K.length) return; const P=new Set(); title(`${_tdSite(f)}, ships`);
+    const pidOf=([k,z])=>{ const c=(DB.vessel_calls||[]).find(c=>c.id===z.id)||(DB.vessel_calls||[]).find(c=>c.name===z.n)||{}; return c.product_id; }, K=Object.entries(V).filter(e=>okP(pidOf(e))), P=fed(bid); if(!K.length&&!live(f,P).length) return; title(`${_tdSite(f)}, ships`);
+    if(!K.length){ lab('No ship in these dates','',y+17); y+=30; }
     K.forEach(([k,z])=>{ z.vc=(DB.vessel_calls||[]).find(c=>c.id===z.id)||(DB.vessel_calls||[]).find(c=>c.name===z.n)||{}; const pid=_pidCanon(z.vc.product_id)||z.vc.product_id; z.pid=pid; if(pid) P.add(pid); z.f=f; z.t=/^PROP/.test(z.n)?`Proposed ${_tdProd(pid)} ship`:z.n; PN.ships[bid+k]=z;
       const ds=Object.keys(z.d).map(Number).sort((a,b)=>a-b), e=ds[ds.length-1]; o.push(`<g onclick="_pnShip('${esc(bid+k)}')"><title>${esc(z.t)}: click for details</title>`);
-      for(let j=0;j<ds.length;j++){ let m=j; while(ds[m+1]===ds[m]+1&&z.d[ds[m+1]]===z.d[ds[j]]) m++; const x=X(ds[j])+1,w=(ds[m]-ds[j]+1)*cw-2,u=z.d[ds[j]]==='u',add=getProductCategory(pid)==='additive'; o.push(`<rect class="hv" x="${x}" y="${y}" width="${w}" height="26" rx="5" fill="${u?(add?'var(--teal)':'var(--blue)'):'url(#lc-w)'}" ${u?'':'stroke="var(--amber)" stroke-width="1.6"'}/>`); if(w>72) txt(x+w/2,y+18,u?'Unloading':'Waiting',`font-size="13" text-anchor="middle" ${u?'class="on-c"':'font-weight="700" style="fill:var(--amber)"'}`); j=m; }
+      for(let j=0;j<ds.length;j++){ let m=j; while(ds[m+1]===ds[m]+1&&z.d[ds[m+1]]===z.d[ds[j]]) m++; const x=X(ds[j])+1,w=Math.max(1.5,(ds[m]-ds[j]+1)*cw-2),u=z.d[ds[j]]==='u',add=getProductCategory(pid)==='additive'; o.push(`<rect class="hv" x="${x}" y="${y}" width="${w}" height="26" rx="5" fill="${u?(add?'var(--teal)':'var(--blue)'):`url(#${wid})`}" ${u?'':'stroke="var(--amber)" stroke-width="1.6"'}/>`); if(w>72) txt(x+w/2,y+18,u?'Unloading':'Waiting',`font-size="13" text-anchor="middle" ${u?'class="on-c"':'font-weight="700" style="fill:var(--amber)"'}`); j=m; }
       const right=X(ds[0])-L<z.t.length*7.6+12; txt(right?X(e+1)+8:X(ds[0])-8,y+18,z.t,`font-size="13.5" font-weight="650" text-anchor="${right?'start':'end'}"`); o.push('</g>'); y+=34; });
-    Object.values(M.groups).filter(g=>g.f===f&&P.has(g.pid)&&(g.cap||g.stock(0))).forEach(silo); y+=4; });
+    live(f,P).forEach(g=>silo(g)); y+=4; });
   // trains, terminal by terminal
-  Object.entries(r.railArrivedHistory||{}).forEach(([bid,h])=>{ const f=usable(bid); if(!f) return; const cc=_pnCC(bid), cars=(H,i)=>Object.values(H?.[i]||{}).reduce((s,v)=>s+(+v||0),0)/cc; let any=0; const P=new Set(); for(let i=A;i<=B;i++){ any+=cars(h,T+i)+cars(r.railYardHistory?.[bid],T+i); [h,r.railYardHistory?.[bid]].forEach(H=>Object.entries(H?.[T+i]||{}).forEach(([p,v])=>{ if(v>1) P.add(p); })); } if(any<1) return;
+  if(opt.trains) Object.entries(r.railArrivedHistory||{}).forEach(([bid,h])=>{ const f=usable(bid); if(!f) return; const cc=_pnCC(bid), cars=(H,i)=>Object.entries(H?.[i]||{}).reduce((s,[p,v])=>s+(okP(p)?+v||0:0),0)/cc; let any=0; const P=fed(bid); for(let i=A;i<=B;i++){ any+=cars(h,T+i)+cars(r.railYardHistory?.[bid],T+i); [h,r.railYardHistory?.[bid]].forEach(H=>Object.entries(H?.[T+i]||{}).forEach(([p,v])=>{ if(v>1) P.add(p); })); } if(any<1&&!live(f,P).length) return;
     title(`${_tdSite(f)}, trains`); lab('Cars arriving','',y+17); chips(i=>cars(h,i),'n','cars arrive'); y+=34;
-    const yd=[]; for(let i=A;i<=B;i++) yd.push(T+i>=0?cars(r.railYardHistory?.[bid],T+i):0); const mx=Math.max(...yd); if(mx>=1){ yd.forEach((n,j)=>{ const hh=34*n/mx; o.push(`<rect x="${X(A+j)+1.5}" y="${y+38-hh}" width="${Math.max(1,cw-3)}" height="${hh}" rx="2" fill="var(--amber)" opacity="${A+j<0?.4:.8}"><title>${Math.round(n)} loaded cars in the yard on ${_tdDate(A+j)}</title></rect>`); }); lab('Cars in the yard',`${Math.round(yd[-A])} today, ${Math.round(yd[yd.length-1])} on ${_tdDate(B)}`,y+17); y+=48; }
-    Object.values(M.groups).filter(g=>g.f===f&&P.has(g.pid)&&(g.cap||g.stock(0))).forEach(silo); y+=4; });
+    const yd=[]; for(let i=A;i<=B;i++) yd.push(T+i>=0?cars(r.railYardHistory?.[bid],T+i):0); if(Math.max(...yd)>=1){ bars(yd,n=>`${Math.round(n)} loaded cars in the yard`); lab('Cars in the yard',`${now?Math.round(yd[-A])+' today, ':''}${Math.round(yd[yd.length-1])} on ${_tdDate(B)}`,y+17); y+=48; }
+    live(f,P).forEach(g=>silo(g)); y+=4; });
   // loading
-  Object.entries(r.railHistory||{}).forEach(([id,h])=>{ const f=usable(id); if(!f) return; const n=i=>Object.values(h?.[i]?.carsLoadedByProduct||{}).reduce((s,v)=>s+(+v||0),0); let any=0; for(let i=A;i<=B;i++) any+=n(T+i); if(any<1) return; title(`${_tdSite(f)}, loading`); lab('Cars loaded','',y+17); chips(n,'o','cars loaded'); y+=38; });
-  const none=y===52; if(none){ txt(16,y+36,'No ship or train in this filter and time frame.','font-size="15"'); y+=60; } y+=8;
-  const bg=[]; for(let i=A;i<=B;i++){ const d=day(i), w=d.getDay(), x=X(i)+cw/2; if(!w||w===6) bg.push(`<rect x="${X(i)}" y="50" width="${cw+.5}" height="${y-50}" fill="rgba(var(--hi-rgb),.045)"/>`);
+  if(opt.load) Object.entries(r.railHistory||{}).forEach(([id,h])=>{ const f=usable(id); if(!f) return; const n=i=>Object.entries(h?.[i]?.carsLoadedByProduct||{}).reduce((s,[p,v])=>s+(okP(p)?+v||0:0),0); let any=0; for(let i=A;i<=B;i++) any+=n(T+i); if(any<1) return; title(`${_tdSite(f)}, loading`); lab('Cars loaded','',y+17); chips(n,'o','cars loaded'); y+=38; });
+  // trucks: every move between two silos, with the silo it leaves and the silo it fills
+  if(opt.trucks) opt.trucks.forEach(l=>{ const H=r.siloTransferHistory?.[l.id], mv=k=>{ const a=[]; for(let i=A;i<=B;i++) a.push(T+i>=0?Math.max(0,+H?.[T+i]?.[k]?.moved||0):0); return a; };
+    const end=id=>{ const e=getEl(id), h=r.inventoryHistory?.[id]; if(!e||!Array.isArray(h)) return null; const g=M.groups[_elFac(e)+'|'+_pidCanon(l.product_id)], x={e,h,cap:parseFloat(e.props?.max_capacity)||0}, fc=(DB.facilities||[]).find(f=>f.id===_elFac(e)); return {silos:[x],stock:i=>h[T+i]||0,cap:x.cap,cat:getProductCategory(l.product_id),prod:_tdProd(l.product_id),site:fc?_tdSite(fc):'',has:!!g?.has&&g.silos.length===1}; };
+    const a=end(l.from_silo_id), b=end(l.to_silo_id); if(!a||!b) return; const same=a.site===b.site; if(same&&mv('fwd').concat(mv('rev')).every(n=>n<1)) return; const sn=id=>_slShort(id);
+    title(same?`${a.site}, ${sn(l.from_silo_id)} to ${sn(l.to_silo_id)}`:`${a.site} to ${b.site}, ${_tdProd(l.product_id)}`);
+    [['fwd',a,b],...(l.two_way?[['rev',b,a]]:[])].forEach(([k,p,q])=>{ const m=mv(k), t=m.reduce((s,n)=>s+n,0); if(k==='rev'&&t<1) return; bars(m,n=>`${_tdF(n)} t moved`); lab(k==='rev'?'Moved back':'Tons moved',t<1?'none in these dates':`${_tdF(t)} t in these dates`,y+17); y+=48; });
+    const nm=(g,id)=>same?sn(id):`${g.site} silo`; silo(a,nm(a,l.from_silo_id)); silo(b,nm(b,l.to_silo_id)); y+=4; });
+  const none=y===52; if(none){ txt(16,y+36,opt.trucks?'No truck move in these dates and filters.':'No ship or train in this filter and time frame.','font-size="15"'); y+=60; } y+=8;
+  const bg=[]; for(let i=A;i<=B;i++){ const d=day(i), w=d.getDay(), x=X(i)+cw/2; if((!w||w===6)&&cw>=3) bg.push(`<rect x="${X(i)}" y="50" width="${cw+.5}" height="${y-50}" fill="rgba(var(--hi-rgb),.045)"/>`);
     if(!i) bg.push(`<rect x="${x-Math.min(17,cw/2+1)}" y="6" width="${Math.min(34,cw+2)}" height="42" rx="6" fill="var(--pano-nav)" stroke="var(--border2)"/>`);
-    if(cw>=20||!i||d.getDate()%5===0) bg.push(`<text x="${x}" y="40" font-size="13" text-anchor="middle" ${i?(!w||w===6?'class="dim"':''):'class="on-b"'}>${d.getDate()}</text>`);
-    if(i===A||d.getDate()===1) bg.push(`<text x="${x}" y="21" font-size="13" font-weight="700" text-anchor="middle">${d.toLocaleDateString('en-US',{month:'short'})}</text>`); }
+    if(cw>=20||!i||(d.getDate()%5===0&&cw>=5&&!(d.getDate()===30&&cw<20))) bg.push(`<text x="${x}" y="40" font-size="13" text-anchor="middle" ${i?(!w||w===6?'class="dim"':''):'class="on-b"'}>${d.getDate()}</text>`);
+    if((i===A&&d.getDate()<=31-34/cw)||d.getDate()===1) bg.push(`<text x="${x+(i===1?16:0)}" y="21" font-size="13" font-weight="700" text-anchor="middle">${d.toLocaleDateString('en-US',{month:'short'})}</text>`); }
   bg.push(`<text x="16" y="40" font-size="13" class="dim">Today is ${_tdDate(0)}</text><line x1="0" x2="${W}" y1="50" y2="50" stroke="var(--border2)"/>`);
-  v.innerHTML=`<div class="lc-in"><div class="lc-bar">${[30,45,60,90].map(n=>`<button class="pn-btn${PN.days===n?' on':''}" onclick="PN.days=${n};renderLogiCal()">${n} days</button>`).join('')}${q.all?'':`<span style="margin-left:8px">Filtered to ${esc(q.where)}</span><button class="pn-btn" onclick="_pnUnfilter()">Show all sites</button>`}</div>
-    <div class="lc-box"><svg width="${W}" height="${y}" role="group" aria-label="Ships, trains and silo levels by day"><defs><pattern id="lc-w" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="9" height="9" fill="rgba(var(--amber-rgb),.1)"/><rect width="4" height="9" fill="rgba(var(--amber-rgb),.2)"/></pattern></defs>${bg.join('')}<line x1="${X(0)+cw}" x2="${X(0)+cw}" y1="50" y2="${y}" stroke="var(--text-bright)" stroke-width="1.6"/>${o.join('')}</svg></div>
-    <div class="lc-leg"><span><i style="background:var(--blue)"></i>Unloading cement</span><span><i style="background:var(--teal)"></i>Unloading slag, ash or white</span><span><i style="background:rgba(var(--amber-rgb),.18);box-shadow:inset 0 0 0 1.5px var(--amber)"></i>Waiting</span><span><i style="background:rgba(var(--blue-rgb),.18)"></i>Silo level, dashed line is full</span><span><i style="background:var(--red)"></i>Empty while there is demand</span></div></div>`;
+  v.innerHTML=`<div class="lc-in"${pg?' style="padding:0 0 4px"':''}>${pg&&!opt.trucks?'':'<div class="lc-bar">'}${pg&&!opt.trucks?'':[30,45,60,90].map(n=>`<button class="pn-btn${PN.days===n?' on':''}" onclick="PN.days=${n};${pg?'renderSiloXferRegister':'renderLogiCal'}()">${n} days</button>`).join('')}${q.all||pg?'':`<span style="margin-left:8px">Filtered to ${esc(q.where)}</span><button class="pn-btn" onclick="_pnUnfilter()">Show all sites</button>`}${pg&&!opt.trucks?'':'</div>'}
+    <div class="lc-box"><svg width="${W}" height="${y}" role="group" aria-label="Ships, trains and silo levels by day"><defs><pattern id="${wid}" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="9" height="9" fill="rgba(var(--amber-rgb),.1)"/><rect width="4" height="9" fill="rgba(var(--amber-rgb),.2)"/></pattern></defs>${bg.join('')}${now?`<line x1="${X(0)+cw}" x2="${X(0)+cw}" y1="50" y2="${y}" stroke="var(--text-bright)" stroke-width="1.6"/>`:''}${o.join('')}</svg></div>
+    <div class="lc-leg">${opt.ships?'<span><i style="background:var(--blue)"></i>Unloading cement</span><span><i style="background:var(--teal)"></i>Unloading slag, ash or white</span><span><i style="background:rgba(var(--amber-rgb),.18);box-shadow:inset 0 0 0 1.5px var(--amber)"></i>Waiting</span>':''}<span><i style="background:rgba(var(--blue-rgb),.18)"></i>Silo level${pg?' at the end of each day':''}, dashed line is full</span>${pg?'<span><i style="height:0;border-top:2px dotted var(--red);vertical-align:4px"></i>Safety stock</span>':''}<span><i style="background:var(--red)"></i>Empty while there is demand</span></div></div>`;
+  // the page's scroll bar can appear after the width was read: fit once more
+  if(pg&&!opt.again) setTimeout(()=>{ const b=v.querySelector('.lc-box'), w=b?.clientWidth; if(w&&W>700&&Math.abs(w-W)>1) _lcDraw(v,{...opt,again:1,w:w+2}); },60);
 }
 function _pnUnfilter(){ Object.assign(window._flt,{subIds:[],facIds:[],fams:[],cats:[],prodIds:[]}); fltSave(); renderLogiCal(); _pnHead(); }
 function _pnCalSilo(e,id,L,cw,A){ const s=e.currentTarget.ownerSVGElement.getBoundingClientRect(), i=e.clientX?Math.floor((e.clientX-s.left-L)/cw)+A:0; _pnSilo(id,_otAdd(new Date()._ymd(),Math.max(A,i)+1)); }
@@ -36068,7 +36100,7 @@ function _pnShip(k){
   _pnShow({k:'ship',id:k},`<h2>${esc(z.t)} at ${esc(_tdSite(z.f))}</h2><div class="big">${_pnPl(w.length||u.length,'day')}</div><div class="note ${w.length?'a':''}">${w.length?`waiting in this view${e>w[0]?`, first ${_tdDate(w[0])} to ${_tdDate(e)}`:`, from ${_tdDate(w[0])}`}`:'unloading, no waiting in this view'}</div>
     <table><tr><td>Cargo, ${esc(_tdProd(z.pid))}</td><td>${qty?_tdF(qty)+' t':'not set'}</td></tr><tr><td>Arrives</td><td>${z.vc.arrival_date?_pnDs(z.vc.arrival_date):_tdDate(d[0])}</td></tr><tr><td>Days unloading</td><td>${u.length}</td></tr>${left!=null&&w.length?`<tr class="t"><td>On board when it first waits</td><td>${_tdF(left)} t</td></tr>`:''}</table>
     ${g?`<p>${w.length?(g.cap&&g.stock(w[0])>=g.cap*.9?`The ${esc(g.prod)} silo holds ${_tdF(g.stock(w[0]))} of ${_tdF(g.cap)} t that day, so there is little room.`:'The berth is taken by another ship.'):`The ${esc(g.prod)} silo holds ${_tdF(g.cap)} t.`}</p>`:''}</div>${g?_tdChart({g,d:Math.max(0,w[0]??d[0]),amber:1})+_tdDemand(g):''}
-    <div class="btns"><button class="pn-btn pri" onclick="_tdGo('vessels','${esc(z.f.id)}')">Open the vessel schedule</button></div>`);
+    <div class="btns"><button class="pn-btn pri" onclick="${S.view==='schedules'&&z.vc.id&&z.vc.arrival_date?`vpOpenArrivalDialog('${esc(z.b)}','${dateToDayOffset(z.vc.arrival_date,S.simCfg.start_date)+1}')">Open this ship`:`_tdGo('vessels','${esc(z.f.id)}')">Open the vessel schedule`}</button></div>`);
 }
 
 // ── The four filters in the top bar: Region · Facility · Family · Product ──
