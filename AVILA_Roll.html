@@ -1680,6 +1680,7 @@ html[data-theme="daylight"],html[data-theme="slate"]{--pv-il:#1f66d0;--pv-i8:#5b
 .td-sec h2{font-size:20px;font-weight:700;margin:0}.td-sec span{color:var(--text-dim)}
 .td-sec .td-btn{margin-left:auto}
 .td-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:14px}
+.td-reg{grid-column:1/-1;font-size:16px;font-weight:700;margin:10px 0 -4px}.td-reg:first-child{margin-top:0}
 .td-card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:16px 18px 14px;display:flex;flex-direction:column;min-width:0}
 .td-card.sel{border-color:var(--blue);box-shadow:0 0 0 2px var(--blue)}
 .td-card:is(.red,.amber) h3::before{content:'';display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px;background:var(--red)}.td-card.amber h3::before{background:var(--amber)}
@@ -35755,9 +35756,14 @@ function _tdCard(c,cls){
   return `<article class="td-card ${cls||''}"><h3>${esc(c.title)}</h3><p>${esc(c.text)}</p>${_tdChart(c)}${_tdDemand(c.g)}<button class="td-go" onclick="_tdGo('${tab}','${esc(c.g.f.id)}','${esc(c.g.pid)}')">${tab==='vessels'?'Open the vessel schedule':tab==='rail'?'Open the rail schedule':tab==='silo'?'Open the truck transfers':`Open ${esc(c.g.site)} in Supply`}</button></article>`;
 }
 // Inventory forecast: one item per site + product that holds or needs material, whatever the filters keep.
-// Clinker is one item per silo (each feeds its own mill). Items with a problem come first, worst first.
+// Clinker is one item per silo (each feeds its own mill). Order (user, 2026-12-31): region, then source site, then
+// tonnes moved out in the window, most first; a site's place in its region is its own total. Problems keep their colour.
+function _tdMoved(M,g){   // customers, railcars, mills, bags and transfers out: what the simulation really takes out
+  if(g.moved==null){ g.moved=0; for(let i=1;i<=M.N;i++){ const f=_pnFlows(g,M.T+i); g.moved+=f.used+f.bag+f.load+f.int+f.ext+f.moveOut; } }
+  return g.moved;
+}
 function _tdItems(M,q){
-  const N=M.N, out=[], order=new Map(M.sites.map((s,i)=>[s.f.id,i])), drawn=new Map(M.sites.flatMap(s=>s.L.map(x=>[x.e.id,x])));
+  const N=M.N, out=[], drawn=new Map(M.sites.flatMap(s=>s.L.map(x=>[x.e.id,x])));
   const add=(g,L,one)=>{
     const stock=one?i=>one.h[M.T+i]||0:g.stock, cap=one?one.cap:g.cap, v=[]; for(let i=0;i<=N;i++) v.push(stock(i));
     const a=v[0], b=v[N], lo=Math.min(...v), dl=v.indexOf(lo), hi=Math.max(...v);
@@ -35765,7 +35771,7 @@ function _tdItems(M,q){
     const miss=one?null:M.miss.find(m=>m.g===g), st=one?[]:M.stuck.filter(m=>m.g===g), name=`${g.site} ${one?one.lab.toLowerCase():g.prod}`;
     const calm=hi-lo<1?`Stays at ${_tdF(a)} t for the next ${N} days.`:`From ${_tdF(a)} t today to ${_tdF(b)} t on ${_tdDate(N)}.`+(lo<Math.min(a,b)-50?` Lowest on ${_tdDate(dl)}, ${_tdF(lo)} t.`:'');
     const also=st.map(m=>`${m.title}. ${m.text}`).join(' '), lead=st[0];
-    out.push({g,stock,cap,ids:L.map(x=>x.e.id),w:miss?1e9+miss.g.miss:lead?1e6+lead.w:0,ord:order.get(g.f.id)??99,
+    out.push({g,stock,cap,ids:L.map(x=>x.e.id),mv:_tdMoved(M,g),
       d:miss?miss.d:lead&&!lead.cars?lead.d:-1,amber:!miss,tab:miss?undefined:lead?.tab,supply:!miss&&lead?.supply,
       title:miss?miss.title:name,flag:miss?'red':lead?'amber':'',text:miss?miss.text+(also?' '+also:''):lead?`${also}`:calm});
   };
@@ -35773,13 +35779,15 @@ function _tdItems(M,q){
     const L=g.silos.filter(x=>drawn.has(x.e.id));
     if(g.cat==='clinker') L.forEach(x=>add(g,[x],drawn.get(x.e.id))); else add(g,L);
   });
-  const rank={clinker:0,cement_bulk:1,additive:2};
-  return out.sort((a,b)=>b.w-a.w||a.ord-b.ord||(rank[a.g.cat]??3)-(rank[b.g.cat]??3)||b.cap-a.cap);
+  const subs=DB.sub_regions||[], reg=c=>{ const i=subs.findIndex(x=>x.id===c.g.f.sub_region_id); return i<0?99:i; }, tot={};
+  new Set(out.map(c=>c.g)).forEach(g=>tot[g.f.id]=(tot[g.f.id]||0)+g.moved);
+  out.forEach(c=>{ const x=subs[reg(c)]; c.reg=x?PN_REG[x.name]||_pnCase(x.name):'No region'; });
+  return out.sort((a,b)=>reg(a)-reg(b)||tot[b.g.f.id]-tot[a.g.f.id]||(a.g.f.id<b.g.f.id?-1:a.g.f.id>b.g.f.id?1:0)||b.mv-a.mv||b.cap-a.cap);
 }
 function _tdCards(){
   const M=TD.m, box=document.getElementById('td-list'); if(!M||!M.sites||!TD.items||!box) return;
   const L=TD.items, n=L.filter(c=>c.flag).length;
-  box.innerHTML=L.length?`<div class="td-sec"><h2>Inventory forecast</h2><span>Next ${M.N} days, ${_pnPl(L.length,'item')}. ${n?`${n===1?'1 needs':n+' need'} attention and ${n===1?'comes':'come'} first`:'None needs attention'}</span></div><div class="td-cards">${L.map(c=>_tdCard(c,c.flag)).join('')}</div>`
+  box.innerHTML=L.length?`<div class="td-sec"><h2>Inventory forecast</h2><span>Next ${M.N} days, ${_pnPl(L.length,'item')}. ${n?`${n===1?'1 needs':n+' need'} attention`:'None needs attention'}. Sorted by region, source and tonnes moved out</span></div><div class="td-cards">${L.map((c,i)=>(i&&L[i-1].reg===c.reg?'':`<h3 class="td-reg">${esc(c.reg)}</h3>`)+_tdCard(c,c.flag)).join('')}</div>`
     :'<div class="td-empty"><h2>No inventory matches these filters</h2><p>Pick another product or site, or show everything.</p><button class="td-btn" onclick="fltClearAll(\'top\')">Clear the filters</button></div>';
   _tdMark(); _tdSetDay(TD.day);
 }
