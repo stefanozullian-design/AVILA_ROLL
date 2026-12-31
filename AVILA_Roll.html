@@ -1632,7 +1632,9 @@ body[data-view="today"] #second-row{display:none}
 #today-view button,#today-view input{font-family:inherit;font-size:inherit}
 .td-in{padding:16px 28px 28px;max-width:1880px;width:100%;margin:0 auto}
 
-.td-sites{display:flex;gap:14px;margin-top:14px}.td-sec+#td-sites>.td-sites:first-child{margin-top:0}
+.td-sites{display:flex;gap:14px;margin-top:14px}.td-rcol>.td-sites:first-child{margin-top:0}
+.td-regs{display:flex}.td-rcol+.td-rcol{margin-left:16px;padding-left:16px;border-left:1px solid var(--border2);box-sizing:content-box}
+.td-regs.stack{display:block}.td-regs.stack .td-rcol+.td-rcol{margin:16px 0 0;padding:16px 0 0;border-left:0;border-top:1px solid var(--border2)}
 .td-site{min-width:0;flex:none;box-sizing:border-box;padding:16px 18px 10px;background:var(--surface);border:1px solid var(--border);border-radius:10px}
 /* material colours: fill strong, the empty part a light tint of it */
 :root{--pv-il:#4da3ff;--pv-i8:#86c1ff;--pv-od:#7488ff;--pv-st:#b18cff;--pv-he:#35c6e8;--pv-clk:#7f8ba0;--pv-slg:#12c79b;--pv-ash:#c69a7c;--pv-wht:#e3eaf3;--pv-on:#07101f}
@@ -35595,8 +35597,8 @@ function _tdModel(){
     M.sites.push({f,name:_tdSite(f),L,still});
   });
   M.sites.sort((a,b)=>(b.f.type==='plant')-(a.f.type==='plant')||b.L.length-a.L.length||b.L.reduce((s,x)=>s+x.cap,0)-a.L.reduce((s,x)=>s+x.cap,0));
-  // the sites of one region stay together, regions in the order of the plants above (sort is stable)
-  const regs=[...new Set(M.sites.map(s=>s.f.sub_region_id))], rk=s=>regs.indexOf(s.f.sub_region_id);
+  // the sites of one region stay together, regions in the order of Configuration, as in the forecast below (sort is stable)
+  const rk=s=>{ const i=(DB.sub_regions||[]).findIndex(x=>x.id===s.f.sub_region_id); return i<0?99:i; };
   M.sites.sort((a,b)=>(b.f.type==='plant')-(a.f.type==='plant')||rk(a)-rk(b));
   _tdProblems(M,r);
   return M;
@@ -35665,7 +35667,7 @@ function renderToday(){
     ${TD.sites.length?`<div class="td-sec"><h2>Inventory outlook</h2><span>How full every silo is, and what is in it. Move the date to look ahead</span></div>`:''}
     <div id="td-sites"></div>
     <div id="td-list"></div></div>`;
-  _tdSites(); _tdCards();
+  _tdCards(); _tdSites();   // the cards first: they bring the scroll bar, and the sites measure the width that is left
 }
 // One block per site, like a Marimekko: flat top, no gaps, width = capacity, height = how full.
 // A strong line parts the products, a thin line the physical silos named in Configuration (invSilos).
@@ -35673,10 +35675,14 @@ function renderToday(){
 function _tdSites(){
   const M=TD.m, box=document.getElementById('td-sites'); if(!M||!M.sites||!TD.sites||!box) return;
   const GAP=14, PAD=38, W=box.clientWidth;   // PAD = the frame's side padding + border, see .td-site if(W<=0) return;
-  const row=L=>{
-    const wt=s=>Math.max(1.5,s.L.length+.4)+.12*s.L.reduce((a,x)=>a+invSilos(x.e).length,0), tot=L.reduce((a,s)=>a+wt(s),0), room=W-GAP*(L.length-1)-PAD*L.length;
+  const wt=s=>Math.max(1.5,s.L.length+.4)+.12*s.L.reduce((a,x)=>a+invSilos(x.e).length,0), wts=L=>L.reduce((a,s)=>a+wt(s),0);
+  const row=(L,W)=>{
+    const tot=wts(L), room=W-GAP*(L.length-1)-PAD*L.length;
+    // a card is never narrower than its site's name, when the row has the room
+    const low=new Map(L.map(s=>[s,s.name.length*9.4])), ws=new Map(L.map(s=>[s,room*wt(s)/tot])), thin=L.filter(s=>ws.get(s)<low.get(s)), wide=L.filter(s=>!thin.includes(s));
+    const left=room-thin.reduce((a,s)=>a+low.get(s),0); if(thin.length&&wide.every(s=>left*wt(s)/wts(wide)>=low.get(s))){ thin.forEach(s=>ws.set(s,low.get(s))); wide.forEach(s=>ws.set(s,left*wt(s)/wts(wide))); }
     return `<div class="td-sites">${L.map(s=>{
-      const w=room*wt(s)/tot, k=w/s.L.reduce((a,x)=>a+x.cap,0), cw=s.L.map(x=>k*x.cap);
+      const w=ws.get(s), k=w/s.L.reduce((a,x)=>a+x.cap,0), cw=s.L.map(x=>k*x.cap);
       let at=0; const mid=cw.map(c=>{ at+=c; return at-c/2; });
       let lw=s.L.map(x=>Math.max(50,x.lab.length*6.7+8)); const need=lw.reduce((a,b)=>a+b,0); if(need>w) lw=lw.map(v=>v*w/need);
       const x0=mid.map((m,i)=>m-lw[i]/2);
@@ -35688,7 +35694,13 @@ function _tdSites(){
         <div class="td-labs">${s.L.map((x,i)=>`<span data-lab="${esc(x.e.id)}" style="left:${x0[i].toFixed(1)}px;width:${lw[i].toFixed(1)}px" onclick="_tdPick('${esc(x.e.id)}')"><b class="td-q"></b>${esc(x.lab)}<small>of ${_tdK(x.cap)}</small></span>`).join('')}</div></section>`;
     }).join('')}</div>`;
   };
-  box.innerHTML=[TD.sites.filter(s=>s.f.type==='plant'),TD.sites.filter(s=>s.f.type!=='plant')].filter(L=>L.length).map(row).join('');
+  // One column per region, its plant above its terminals, a straight line between the regions (user, 2026-12-31).
+  // A column's width is its average share of the two rows. Too narrow for columns: the regions go one under the other.
+  const two=S=>[S.filter(s=>s.f.type==='plant'),S.filter(s=>s.f.type!=='plant')], all=two(TD.sites).filter(L=>L.length), RG=33;
+  const rk=s=>{ const i=(DB.sub_regions||[]).findIndex(x=>x.id===s.f.sub_region_id); return i<0?99:i; };
+  const cols=[...new Set(TD.sites.map(rk))].sort((a,b)=>a-b).map(k=>TD.sites.filter(s=>rk(s)===k)), room=W-RG*(cols.length-1);
+  const share=cols.map(C=>all.reduce((a,L)=>a+wts(L.filter(s=>C.includes(s)))/wts(L),0)/all.length), side=share.every(v=>v*room>=380);
+  box.innerHTML=`<div class="td-regs${side?'':' stack'}">${cols.map((C,i)=>{ const w=side?share[i]*room:W; return `<div class="td-rcol" style="width:${w.toFixed(1)}px">${two(C).filter(L=>L.length).map(L=>row(L,w)).join('')}</div>`; }).join('')}</div>`;
   _tdSetDay(TD.day);
 }
 // Tonnes per physical silo on day d: the reading taken silo by silo, else the inventory split by capacity.
