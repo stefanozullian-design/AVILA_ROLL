@@ -10290,6 +10290,7 @@ function saveProduct(){
     DB.products.push(prod);
   }
   _pmSaveDataModel(prod, old);
+  const carried=old&&old.name?_nmCarryProduct(old.name,name):{n:0,clash:[]};
   // Save recipes
   let ri=0;
   document.querySelectorAll('[id^="ing-mat-"]').forEach((sel,i)=>{
@@ -10301,7 +10302,7 @@ function saveProduct(){
   // so at save time when the code is missing — not weeks later when sales go unplaced.
   if(document.getElementById('cfg-panel-demandmap')?.offsetParent&&typeof xlmapRender==='function') xlmapRender();
   if(typeof _xlRulesChanged==='function') _xlRulesChanged();
-  statMsg(material_code?'Product saved':'Product saved — no SAP material code, so Demand Mapping cannot place its sales yet');
+  statMsg((material_code?'Product saved':'Product saved — no SAP material code, so Demand Mapping cannot place its sales yet')+_nmCarryMsg(carried));
 }
 
 
@@ -10315,7 +10316,7 @@ function saveProduct(){
 function renderDemandView(){
   if(!_IDX.depth) return _idxRun(()=>renderDemandView.apply(this,arguments)); // fast lookups for this whole block
   const wrap=document.getElementById('demand-table-wrap'); if(!wrap) return;
-  fltRender('dem');
+  fltRender('dem'); _nmWarn();
   let allDpEls=getFacElements().filter(e=>e.type==='demand_point');
   // Filter by active status unless user has toggled to show inactive
   if(!window._demShowInactive) allDpEls=allDpEls.filter(e=>e.is_active!==false);
@@ -34831,6 +34832,156 @@ function _xlReset(){
   XLMAP=xlmapDefaults(); xlmapSave('Demand mapping reset'); xlmapRender();
 }
 
+// ── One name everywhere (user 2027-01-01: "the topology and the demand mapping must be correct, no exceptions") ──
+// A demand point is found by its name, origin/DEM/product/pack/class. The origin is set in Locations and the product
+// in the catalog; those two are the masters and the names of the demand points follow them. Nothing here translates
+// one name into another at read time: a difference is listed with its tonnes and corrected where it is wrong.
+const _nmSeg=n=>String(n||'').trim().split('/');
+const _nmBase=s=>_xlNorm(s).replace(/\([^)]*\)/g,'');   // TIT(MIA) → TIT, CLI_IL(11) → CLI_IL: only to suggest, never to match
+const _nmDps=()=>(DB.elements||[]).filter(e=>e.type==='demand_point');
+// Points whose history the last sales file would have wiped (see dsWriteActualsToDemandGrid). This session only.
+let _nmHeldList=[];
+const _nmHeld=()=>_nmHeldList.filter(h=>(DB.elements||[]).some(e=>e.id===h.id&&e.name===h.name));
+// Renames one demand point wherever its name is kept. carry: the shipments already loaded under the old name too
+// (the origin or product itself was renamed, so they are the same shipments).
+function _nmRenameDp(el,to,carry){
+  const from=String(el.name||'').trim(); to=String(to||'').trim();
+  if(!to||from===to) return false;
+  if(_nmDps().some(e=>e!==el&&_xlNorm(e.name)===_xlNorm(to))) return false;
+  el.name=to;
+  if(el.props&&el.props.dp_code&&_xlNorm(el.props.dp_code)===_xlNorm(from)) delete el.props.dp_code;
+  (DB.demand_points||[]).forEach(d=>{ if(d.element_id===el.id) d.element_name=to; });
+  if(carry) (DB.real_shipments_daily||[]).forEach(r=>{ if(_xlNorm(r.product)===_xlNorm(from)){ r.product=to; r.origin=_nmSeg(to)[0]; } });
+  return true;
+}
+// An origin got another name in Locations: its demand points take it. Returns {n, clash:[names that were already taken]}.
+function _nmCarryOrigin(from,to){
+  const out={n:0,clash:[]};
+  _nmDps().forEach(e=>{ const s=_nmSeg(e.name); if(_xlNorm(s[0])!==_xlNorm(from)) return;
+    const nw=[to,...s.slice(1)].join('/'); if(_nmRenameDp(e,nw,true)) out.n++; else out.clash.push(e.name); });
+  return out;
+}
+// A product got another name in the catalog: same for the product (and pack) part, and for its rows in Materials.
+function _nmCarryProduct(oldName,newName){
+  const a=_xlSplitProduct(oldName), b=_xlSplitProduct(newName), out={n:0,clash:[]};
+  if(!a.product||!b.product||(_xlNorm(a.product)===_xlNorm(b.product)&&_xlNorm(a.pres)===_xlNorm(b.pres))) return out;
+  const hit=(prod,pres)=>_xlNorm(prod)===_xlNorm(a.product)&&(!a.pres||_xlNorm(pres)===_xlNorm(a.pres));
+  _nmDps().forEach(e=>{ const s=_nmSeg(e.name); if(s.length<4||!hit(s[2],s[3])) return;
+    s[2]=b.product; if(a.pres&&b.pres) s[3]=b.pres;
+    if(_nmRenameDp(e,s.join('/'),true)) out.n++; else out.clash.push(e.name); });
+  if(!XLMAP) xlmapLoad();
+  let m=0; (XLMAP.materials||[]).forEach(r=>{ if(hit(r.product,r.pres)){ r.product=b.product; if(a.pres&&b.pres) r.pres=b.pres; m++; } });
+  if(m) xlmapSave();
+  return out;
+}
+const _nmCarryMsg=o=>(o.n?` · ${o.n} demand point${o.n===1?'':'s'} renamed with it`:'')+(o.clash.length?` · ⚠ not renamed, the name is taken: ${o.clash.join(', ')}`:'');
+// A ship point has one origin: placing it takes it away from any other.
+function geoCodePlace(code,abbr){
+  geoEnsure(); const k=_xlNorm(code), s=DB.geo_sources.find(x=>_xlNorm(x.abbr)===_xlNorm(abbr)); if(!k||!s) return false;
+  let rec=null;
+  DB.geo_sources.forEach(o=>{ if(!Array.isArray(o.codes)) o.codes=[];
+    o.codes=o.codes.filter(c=>{ if(_xlNorm(c.code)!==k) return true; if(!rec||o===s) rec=c; return false; });
+    if(o!==s&&_xlNorm(o.code)===k) o.code=(o.codes.find(c=>String(c.code).trim())||{}).code||''; });
+  s.codes.push(rec||{code:String(code).trim(),family:'',note:''});
+  if(!String(s.code||'').trim()) s.code=String(code).trim();
+  _geoCodesChanged(); return true;
+}
+// Everything that does not agree, each with its tonnes. Pure: reads DB and the last SAP run report.
+function _nmAudit(){
+  const out={codes:[],dupes:[],wait:[],points:[],ships:[],rest:[],held:_nmHeld(),t:0,n:0};
+  if(typeof DB==='undefined'||!DB||!Array.isArray(DB.geo_sources)) return out;
+  const own=new Map(); DB.geo_sources.forEach(s=>(s.codes||[]).forEach(c=>{ const k=_xlNorm(c.code); if(k) own.set(k,[...(own.get(k)||[]),s.abbr]); }));
+  own.forEach((v,k)=>{ if(v.length>1) out.dupes.push({code:k,abbrs:v}); });
+  const st=_xlSapStatus();
+  if(st) st.idx.forEach((e,k)=>{ if(!(+e.rows>0)) return; const o=own.get(k);
+    if(!o) out.codes.push({code:k,t:+e.t||0,last:e.last||''});
+    else if(o.length===1&&_xlNorm(e.source)!==_xlNorm(o[0])) out.wait.push({code:k,from:e.source||'',to:o[0]}); });
+  out.codes.sort((a,b)=>b.t-a.t);
+  const dps=_nmDps(), names=new Set(dps.map(e=>_xlNorm(e.name))), origins=new Set(DB.geo_sources.map(s=>_xlNorm(s.abbr)));
+  dps.forEach(e=>{ if(e.props&&e.props.dp_code) names.add(_xlNorm(e.props.dp_code)); });
+  const memo=new Map(), nk=v=>{ let k=memo.get(v); if(k===undefined) memo.set(v,k=_xlNorm(v)); return k; };
+  const from=new Date(new Date().setFullYear(new Date().getFullYear()-1))._ymd(), un=new Map(), has=new Set();
+  (DB.real_shipments_daily||[]).forEach(r=>{ const k=nk(r.product); if(!k) return;
+    if(names.has(k)){ has.add(k); return; }
+    let u=un.get(k); if(!u) un.set(k,u={name:String(r.product).trim(),t:0,year:0,last:''});
+    u.t+=+r.volume||0; if(r.date>=from) u.year+=+r.volume||0; if(r.date>u.last) u.last=r.date; });
+  // a demand point whose origin Locations does not know, or that no shipment reaches while a near name has some
+  dps.forEach(e=>{ const s=_nmSeg(e.name); if(s.length<4) return;
+    const k=_xlNorm(e.name), bad=!origins.has(_xlNorm(s[0]));
+    if(!bad&&has.has(k)) return;
+    const tail=_xlNorm(s.slice(3).join('/')), near=[];
+    un.forEach((u,uk)=>{ const p=_nmSeg(u.name); if(_xlNorm(p[1])!==_xlNorm(s[1])||_xlNorm(p.slice(3).join('/'))!==tail) return;
+      const sameO=_xlNorm(p[0])===_xlNorm(s[0]), sameP=_xlNorm(p[2])===_xlNorm(s[2]);
+      if((sameP&&(bad||_nmBase(p[0])===_nmBase(s[0])))||(sameO&&_nmBase(p[2])===_nmBase(s[2]))) near.push(u); });
+    near.sort((a,b)=>b.t-a.t);
+    const opts=near.map(u=>u.name);
+    if(bad) DB.geo_sources.forEach(o=>{ const sells=(o.products||[]).some(x=>_xlNorm(x.product)===_xlNorm(s[2]));
+      const n=[o.abbr,...s.slice(1)].join('/'); if((sells||_nmBase(o.abbr)===_nmBase(s[0]))&&!opts.some(x=>_xlNorm(x)===_xlNorm(n))&&!names.has(_xlNorm(n))) opts.push(n); });
+    if(bad||near.length) out.points.push({id:e.id,name:e.name,bad,opts,t:near.length?near[0].t:0,active:e.is_active!==false}); });
+  out.points.sort((a,b)=>b.t-a.t);
+  un.forEach(u=>{ if(Math.round(Math.abs(u.year))>=20) out.ships.push(u); });
+  out.ships.sort((a,b)=>b.year-a.year);
+  out.t=Math.round(out.ships.reduce((n,u)=>n+u.year,0));
+  const sug=new Set(out.points.flatMap(p=>p.opts.map(_xlNorm)));
+  out.rest=out.ships.filter(u=>!sug.has(_xlNorm(u.name)));   // the others are solved by renaming a point
+  out.n=out.codes.length+out.dupes.length+out.points.length+out.rest.length+out.held.length;
+  return out;
+}
+function _nmApplyPoint(id){
+  const el=(DB.elements||[]).find(e=>e.id===id), to=document.getElementById('nm-to-'+id)?.value; if(!el||!to) return;
+  const was=el.name;
+  if(!_nmRenameDp(el,to,false)){ statMsg('⚠ '+to+' is already a demand point'); return; }
+  _xlUi.check=null; dsWriteActualsToDemandGrid();   // its shipments land now, from the file already loaded
+  if(typeof _xlRulesChanged==='function') _xlRulesChanged();
+  if(typeof _demandChanged==='function') _demandChanged();
+  xlmapRender(); statMsg(`${was} → ${to}`);
+}
+function _nmPlace(code){
+  let to=document.getElementById('nm-src-'+code)?.value; if(!to) return;
+  if(to==='__new__'){
+    to=String(prompt(`Name of the new origin for ship point ${code} (e.g. HEI(JAX)):`)||'').trim().toUpperCase(); if(!to) return;
+    if(!DB.geo_sources.some(s=>_xlNorm(s.abbr)===_xlNorm(to))) DB.geo_sources.push({abbr:to,code:'',name:to,active:true,type:'purchase',codes:[]});
+  }
+  if(geoCodePlace(code,to)){ xlmapRender(); statMsg(`Ship point ${code} → ${to}. Its sales arrive with the next run of the SAP script`); }
+}
+function _nmAccept(id){
+  const h=_nmHeld().find(x=>x.id===id); if(!h) return;
+  if(!confirm(`Replace the ${h.was.toLocaleString()} t on record for ${h.name} with the ${h.now.toLocaleString()} t in the sales file?`)) return;
+  dsWriteActualsToDemandGrid({accept:id}); if(typeof _demandChanged==='function') _demandChanged(); xlmapRender();
+}
+function _nmOpen(){ _secRow('configuration'); switchView('cfgpanel'); renderCfgPanel('demandmap'); if(typeof _cfgTab==='function') _cfgTab('demandmap'); }
+function _nmBodyHTML(a){
+  const n=v=>Math.round(v).toLocaleString(), mono='font-family:var(--mono);font-size:9px';
+  const head=(t,s)=>`<div style="${mono};font-weight:700;color:var(--text);padding:9px 12px 3px">${t}<span style="font-weight:400;color:var(--text-dim);margin-left:8px">${s}</span></div>`;
+  const row=x=>`<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:4px 12px;${mono};color:var(--text)">${x}</div>`;
+  const w=(t,px)=>`<span style="min-width:${px}px">${t}</span>`, dim=t=>`<span style="color:var(--text-dim)">${t}</span>`;
+  const sel=(id,opts)=>`<select class="fi" id="${id}" style="width:auto;padding:3px 24px 3px 6px;font-size:9px">${opts.map(o=>`<option value="${esc(o[0])}">${esc(o[1])}</option>`).join('')}</select>`;
+  const act=(js,t)=>`<span class="tbl-act" style="margin:0" onclick="${js}">${t}</span>`;
+  const srcs=DB.geo_sources.map(s=>[s.abbr,s.abbr+(s.name&&s.name!==s.abbr?' — '+s.name:'')]);
+  let h='';
+  if(a.dupes.length) h+=head('Ship point under two origins','only one can be right')+a.dupes.map(d=>row(w(`<b>${esc(d.code)}</b>`,60)+d.abbrs.map(x=>act(`geoCodePlace('${esc(d.code)}','${esc(x)}');xlmapRender()`,'keep in '+esc(x))).join(' '))).join('');
+  if(a.codes.length) h+=head('Ship points no origin has','SAP sends these sales and the script leaves them out')+a.codes.map(c=>row(w(`<b>${esc(c.code)}</b>`,60)+w(n(c.t)+' t',90)+dim('last '+esc(c.last))+sel('nm-src-'+c.code,[['','choose the origin…'],...srcs,['__new__','+ new origin']])+act(`_nmPlace('${esc(c.code)}')`,'place'))).join('');
+  if(a.points.length) h+=head('Demand points with a name nothing uses','the origin comes from Locations, the product from the catalog')+a.points.map(p=>row(w(`<b>${esc(p.name)}</b>`,250)+(p.opts.length?'→ '+sel('nm-to-'+p.id,[...(p.t?[]:[['','choose the name…']]),...p.opts.map(o=>[o,o])])+act(`_nmApplyPoint('${esc(p.id)}')`,'rename')+dim(p.t?n(p.t)+' t waiting for it':'no shipment carries this name yet'):dim('its origin is not in Locations, and no origin sells this product')))).join('');
+  if(a.held.length) h+=head('History kept','the sales file has far less than what was on record, so nothing was replaced')+a.held.map(x=>row(w(`<b>${esc(x.name)}</b>`,250)+`${n(x.was)} t on record · ${n(x.now)} t in the file`+act(`_nmAccept('${esc(x.id)}')`,'use the file'))).join('');
+  const rest=a.rest;
+  if(rest.length) h+=head('Shipped, with no demand point','last 12 months · add the demand point in the topology')+rest.map(u=>row(w(`<b>${esc(u.name)}</b>`,250)+w(n(u.year)+' t',90)+dim('last '+esc(u.last)))).join('');
+  if(a.wait.length) h+=head('Waiting for the SAP script','placed in Locations, the published files still have the old origin')+row(a.wait.map(x=>`${esc(x.code)}: ${esc(x.from||'none')} → ${esc(x.to)}`).join(' · '));
+  if(!h) h=row('<span style="color:var(--green)">✓ Every ship point, demand point and shipment carries the same name.</span>');
+  if(!_xlSapStatus()) h+=row(dim('Ship points are checked once the last SAP run is read.')+act('_xlLoadSapStatus(true)','read it'));
+  return `<div style="padding-bottom:9px">${h}</div>`;
+}
+// The line above the Demand table. Stays until the names agree, whoever opens the scenario.
+function _nmWarn(){
+  const el=document.getElementById('dem-actuals-warn'); if(!el) return;
+  const a=_nmAudit(), p=[];
+  if(a.ships.length) p.push(`${a.t.toLocaleString()} t shipped in the last 12 months under ${a.ships.length} name${a.ships.length===1?'':'s'} with no demand point`);
+  if(a.codes.length) p.push(`${a.codes.length} ship point${a.codes.length===1?'':'s'} with no origin (${Math.round(a.codes.reduce((n,c)=>n+c.t,0)).toLocaleString()} t)`);
+  if(a.dupes.length) p.push(`${a.dupes.length} ship point${a.dupes.length===1?'':'s'} under two origins`);
+  if(a.held.length) p.push(`${a.held.length} demand point${a.held.length===1?'':'s'} kept their history`);
+  el.style.display=p.length?'block':'none';
+  el.innerHTML=p.length?`<span style="color:var(--amber);font-weight:700">⚠ ${p.join(' · ')}</span> <span class="tbl-act" onclick="_nmOpen()">Fix the names →</span>`:'';
+}
+
 function xlmapPanelHTML(){
   if(!XLMAP) xlmapLoad();
   const nDp=(DB.elements||[]).filter(e=>e.type==='demand_point').length;
@@ -34875,6 +35026,7 @@ function xlmapPanelHTML(){
       ${chk.length>12?`<div style="font-family:var(--mono);font-size:9px;color:var(--text-dim);margin-top:3px">· and ${chk.length-12} more</div>`:''}
     </div>`:''}
 
+    ${(a=>_xlCard('names','Names','origins, products and demand points must carry one name',a.n?a.n+' to fix':'✓',_nmBodyHTML(a)))(_nmAudit())}
     ${_xlCard('src','Source file','the SAP sales export this reads, and what it would land',(window._dsDemandPreview?Number(window._dsDemandPreview.rows).toLocaleString()+' rows':'not bound'),_xlSourceBody())}
     ${_xlCard('test','Build a demand point','pick by name and see the code, the rules, and whether it exists',nDp+' demand points',_xlTestBody())}
     ${_xlCard('ship','SAP coverage','what the SAP script asks for and what it covers — ship points are edited in Locations',xlmapShipPoints().length,_xlShipBody())}
@@ -35061,7 +35213,7 @@ function aiSetModel(m){
 //   • DP whose origin the file never mentions → untouched (a partial export must not
 //     wipe another plant's plan)
 
-function dsWriteActualsToDemandGrid(){
+function dsWriteActualsToDemandGrid(opt){
   if(!DB.real_shipments_daily.length) return;
 
   const today = new Date()._ymd();
@@ -35120,6 +35272,18 @@ function dsWriteActualsToDemandGrid(){
     if(o && coveredOrigins.has(o)){ inScopeElIds.add(el.id); byOriginOnly++; }
   });
 
+  // ── A name that changed must not wipe history ─────────────────────────
+  // When the file has less than half of the actuals a point already has (and over 500 t less), the
+  // usual cause is a renamed or dropped origin, not returns. Its days stay as they are and it is
+  // listed under Demand Mapping › Names, where the file can still be accepted.
+  const was={}, now={}, held=[];
+  (DB.demand_values||[]).forEach(v=>{ if(v.source==='actual'&&inScopeElIds.has(v.element_id)&&v.date>=winMin&&v.date<=winMax) was[v.element_id]=(was[v.element_id]||0)+(+v.value_t||0); });
+  Object.entries(aggByDpDate).forEach(([key,vol])=>{ const id=dpNameMap[key.slice(0,key.lastIndexOf('|')).toUpperCase()]; if(id) now[id]=(now[id]||0)+vol; });
+  dpEls.forEach(el=>{ const a=was[el.id]||0, b=now[el.id]||0;
+    if(a-b>500&&b<a*.5&&!(opt&&opt.accept===el.id)){ held.push({id:el.id,name:el.name,was:Math.round(a),now:Math.round(b)}); inScopeElIds.delete(el.id); } });
+  _nmHeldList=held;
+  const heldIds=new Set(held.map(h=>h.id));
+
   // ── Snapshot the days that currently carry a forecast inside the window ─
   // These are the days the file is about to contradict. ship_to-level and dp-level
   // rows collapse to one key, so a DP gets at most one zero per day.
@@ -35147,7 +35311,7 @@ function dsWriteActualsToDemandGrid(){
     const dpName  = key.slice(0, pipeIdx);
     const date    = key.slice(pipeIdx + 1);
     const elId    = dpNameMap[dpName.toUpperCase()];
-    if(!elId) return;
+    if(!elId||heldIds.has(elId)) return;
     if(vol){   // below zero = returns exceeded shipments that day; the simulation draws nothing
       DB.demand_values.push({
         element_id: elId, date,
@@ -35171,21 +35335,7 @@ function dsWriteActualsToDemandGrid(){
     zeroed++;
   });
 
-  // ── Warn about Excel DPs with no topology match ───────────────────────
-  const warnEl = document.getElementById('dem-actuals-warn');
-  if(warnEl){
-    const unmatched = [...unmatchedDps].sort();
-    if(unmatched.length){
-      warnEl.style.display = 'block';
-      warnEl.innerHTML =
-        '<span style="color:var(--amber);font-weight:700">⚠ ' + unmatched.length +
-        ' demand point' + (unmatched.length > 1 ? 's' : '') +
-        ' in the sales file have no matching topology element — add them to the topology to see actuals:</span> ' +
-        '<span style="color:var(--text-dim);font-size:8px">' + unmatched.join(' · ') + '</span>';
-    } else {
-      warnEl.style.display = 'none';
-    }
-  }
+  _nmWarn();   // names with no demand point, and the history that was kept
 
   autoSave();
   console.log('dsWriteActualsToDemandGrid:', written, 'actuals written,', zeroed, 'days zeroed,',
@@ -43814,7 +43964,7 @@ function _geoCodesEnsure(){
   (DB.geo_sources||[]).forEach(s=>{
     if(!Array.isArray(s.codes)) s.codes=[];
     const c0=String(s.code||'').trim();
-    if(c0&&!s.codes.some(c=>String(c.code).trim()===c0)) s.codes.unshift({code:c0,family:'',note:''}); });
+    if(c0&&!s.codes.some(c=>String(c.code).trim()===c0)&&!(DB.geo_sources||[]).some(o=>o!==s&&(o.codes||[]).some(c=>_xlNorm(c.code)===_xlNorm(c0)))) s.codes.unshift({code:c0,family:'',note:''}); });
   if(fresh){
     let legacy=[];
     // only a table this browser really holds (saved, or read from the rules file) — never the built-in example list,
@@ -43895,7 +44045,11 @@ function geoCodeSet(abbr,i,field,val){
   val=String(val??'').trim(); if(field==='family') val=val.toUpperCase();
   if(field==='code'&&val){
     const k=_xlNorm(val);
-    if(DB.geo_sources.some(o=>(o.codes||[]).some((c,j)=>!(o===s&&j===i)&&_xlNorm(c.code)===k))){ statMsg('⚠ '+val+' is already a ship point of another origin'); geoRender(true); return; }
+    if(DB.geo_sources.some(o=>(o.codes||[]).some((c,j)=>!(o===s&&j===i)&&_xlNorm(c.code)===k))){
+      const o=DB.geo_sources.find(x=>(x.codes||[]).some((c,j)=>!(x===s&&j===i)&&_xlNorm(c.code)===k));
+      if(o===s||!confirm(`${val} is a ship point of ${o.abbr}. Move it to ${s.abbr}?`)){ geoRender(true); return; }
+      if(!String(s.codes[i].code||'').trim()) s.codes.splice(i,1);   // the empty row it was typed in
+      geoCodePlace(val,s.abbr); return; }
   }
   if(field==='code'&&String(s.code||'').trim()===String(s.codes[i].code).trim()) s.code=val;   // the origin's own code follows
   s.codes[i][field]=val;
@@ -44292,7 +44446,7 @@ function geoAddSource(){
   geoRender();
 }
 // Rename an origin: its ship points go with it, so SAP sales land on the new name from the next import / SAP run.
-// Demand points are not renamed here — their names start with the origin (TIT(MIA)/DEM/…) and are edited in the topology.
+// Its demand points take the new name with it: on 2026-12-12 they did not, and Titan's sales stopped landing.
 // SAP material code of a product, shown and edited under each origin. One master per product: the catalog
 // product's material code (Products & Recipes) when the product is in the catalog, otherwise the rows of
 // Demand Mapping › Materials (purchased products such as TIT_MIA or an ash).
@@ -44341,16 +44495,18 @@ function geoRenameSource(abbr,to){
   s.abbr=nw;
   (DB.distance_overrides||[]).forEach(o=>{ if(o.abbr===abbr) o.abbr=nw; });
   if(_geoUi.open[abbr]){ delete _geoUi.open[abbr]; _geoUi.open[nw]=true; }
-  const dps=(DB.elements||[]).filter(e=>e.type==='demand_point'&&String(e.name||'').startsWith(abbr+'/')).length;
-  _geoCodesChanged();
-  statMsg(`${abbr} → ${nw}`+(dps?` · ${dps} demand point(s) still start with ${abbr}/ — rename them in the topology`:''));
+  const c=_nmCarryOrigin(abbr,nw);
+  _geoCodesChanged(); _nmWarn();
+  statMsg(`${abbr} → ${nw}`+_nmCarryMsg(c));
 }
 function geoDelSource(abbr){
   geoEnsure();
-  if(!confirm('Remove the origin '+abbr+' from Locations?\n\nIts freight lanes stay loaded; it comes back with “Add them” or “+ Add origin”.')) return;
+  const dps=_nmDps().filter(e=>_xlNorm(_nmSeg(e.name)[0])===_xlNorm(abbr));
+  if(dps.length){ alert(`${abbr} has ${dps.length} demand point${dps.length===1?'':'s'}:\n${dps.map(e=>e.name).join('\n')}\n\nRename the origin, or move its demand points first.`); return; }
+  const lone=(DB.geo_sources.find(s=>s.abbr===abbr)?.codes||[]).map(c=>String(c.code).trim()).filter(c=>c&&!DB.geo_sources.some(o=>o.abbr!==abbr&&(o.codes||[]).some(x=>_xlNorm(x.code)===_xlNorm(c))));
+  if(!confirm('Remove the origin '+abbr+' from Locations?'+(lone.length?'\n\nShip point '+lone.join(', ')+' will have no origin, so the SAP script will leave its sales out until you place it under another one.':'')+'\n\nIts freight lanes stay loaded; it comes back with “Add them” or “+ Add origin”.')) return;
   DB.geo_sources=DB.geo_sources.filter(s=>s.abbr!==abbr); _geoCostIx=null; _geoCatMemo=null;
-  if(typeof autoSave==='function') autoSave();
-  geoRender();
+  _geoCodesChanged();
 }
 function geoAddJobsite(code,name){
   geoEnsure();
